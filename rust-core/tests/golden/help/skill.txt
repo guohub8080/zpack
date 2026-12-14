@@ -1,0 +1,7 @@
+输出/安装 Agent 技能文档（SKILL.md 内嵌于二进制，供消费端 agent 安装即学会）
+
+Usage:
+  zpack skill [--install [目录]] [flags]
+
+Flags:
+  -h, --help   help for skill

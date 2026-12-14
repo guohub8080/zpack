@@ -1,0 +1,36 @@
+# 构建产物
+bin/
+
+# IDE（WebStorm / VS Code）
+.idea/
+.vscode/
+*.iml
+*.swp
+
+# 电脑操控 / 浏览器操控插件在工作区根下留的会话产物
+.playwright-mcp/
+
+# macOS
+.DS_Store
+
+# 静态产线产物（源码树与安装前缀——数百 MB 不入库）
+build_cli/*/src/
+build_cli/*/prefix/
+docs/bandizip-*.md
+docs/unicoverter-reverse.md
+docs/360zip-*.md
+build_cli/windows/fftools-cli/
+ui/right-click/macos/build/
+ui/right-click/macos/xcode/build/
+
+# realEnvTest 真实环境测试数据（不入库）
+realEnvTest/
+
+# Cargo / NSH 构建产物与历史遗留目录
+node_modules/
+.nsh/
+rust-gui/.nsh/
+rust-core/target/
+rust-cli/target/
+target/
+dev_temp/

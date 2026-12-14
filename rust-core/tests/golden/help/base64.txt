@@ -1,0 +1,7 @@
+Base64 编码/解码（文本、文件或标准输入）
+
+Usage:
+  zpack base64 <encode|decode> [输入] [flags]
+
+Flags:
+  -h, --help   help for base64

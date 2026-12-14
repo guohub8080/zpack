@@ -1,0 +1,7 @@
+列出归档内容（名/尺寸/加密标记，不解压）
+
+Usage:
+  zpack list <归档> [flags]
+
+Flags:
+  -h, --help   help for list

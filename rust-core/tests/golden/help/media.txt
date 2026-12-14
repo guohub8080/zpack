@@ -1,0 +1,7 @@
+媒体转换（尽量无损）与压缩（业界主流压缩决策层 + 进程内 libav 引擎）
+
+Usage:
+  zpack media <convert|compress> [参数] [flags]
+
+Flags:
+  -h, --help   help for media

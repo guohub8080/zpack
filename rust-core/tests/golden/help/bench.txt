@@ -1,0 +1,7 @@
+本机压缩/解压性能基准（各格式速度 + 各级别比值）
+
+Usage:
+  zpack bench [--size MB] [--temp-dir 目录] [flags]
+
+Flags:
+  -h, --help   help for bench

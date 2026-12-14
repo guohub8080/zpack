@@ -1,0 +1,16 @@
+压缩目录或文件。写格式由 --output 扩展名决定：.zip（缺省）/ .tar / .tar.gz(.tgz) / .tar.xz / .tar.zst。
+
+示例:
+  zpack compress 目录/ --output out.zip           # 缺省 zip，level 6，条目级并行
+  zpack compress 目录/ --output out.tar.gz        # tar.gz（>256KB 文件 128KB 分块并行）
+  zpack compress a.txt b.txt --output 包.zip       # 多文件平铺进包根
+  zpack compress 目录/ --output out.zip --password 秘密   # WinZip AES-256 加密
+  zpack compress 大目录/ --output out.zip --volume-size dvd  # 4.7GB/卷 → out.zip.001/.002/...
+
+stdout 恒为一条 JSON：{"is_success":true,"data":{"archive":"...","file_count":N,"size_bytes":N}}；失败 {"is_success":false,"error_info":"..."} + exit 1。
+
+Usage:
+  zpack compress <目录|文件...> [--output out.zip|out.tar|out.tar.gz] [--exclude 名称]... [--level 0-9] [--jobs N] [--volume-size 100MB|cd|dvd|bd50] [--password 值] [--password-table 文件] [--quiet] [flags]
+
+Flags:
+  -h, --help   help for compress

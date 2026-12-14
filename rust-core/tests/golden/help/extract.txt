@@ -1,0 +1,16 @@
+解压任意可读归档（26 种：zip/7z/rar/wim/cab/iso/tar 系/单流压缩/.001 分卷…），格式靠魔数识别不靠扩展名。
+
+示例:
+  zpack extract 归档.zip                    # 智能解压：单根直落 CWD，散包自动包一层目录
+  zpack extract 归档.7z --output 目录/       # 指定目标目录
+  zpack extract 加密.zip --password 值       # WinZip AES / ZipCrypto
+  zpack extract 包.zip.001                  # 分卷首卷自动拼接
+
+缺省跳过已存在（skipped 计数保护已改动文件），--force 覆盖；GBK 文件名自动修复；路径穿越/符号链接逃逸防护内置。
+stdout 恒为一条 JSON：{"is_success":true,"data":{"output":"...","file_count":N,"size_bytes":N,"skipped":N}}；失败 {"is_success":false,"error_info":"..."} + exit 1。
+
+Usage:
+  zpack extract <归档 .zip|.7z|.rar|.tar*|.gz 等> [--output 目录] [--jobs N] [--force] [--password 值] [--temp-dir 目录] [--quiet] [flags]
+
+Flags:
+  -h, --help   help for extract

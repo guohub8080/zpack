@@ -1,0 +1,7 @@
+RSA 密钥生成 / 公钥加密 / 私钥解密（混合加密支持任意大小数据）
+
+Usage:
+  zpack crypto <genkey|encrypt|decrypt> [参数] [flags]
+
+Flags:
+  -h, --help   help for crypto

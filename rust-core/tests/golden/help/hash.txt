@@ -1,0 +1,7 @@
+文件哈希计算与校验（md5/sha1/sha224/sha256/sha384/sha512/crc32）
+
+Usage:
+  zpack hash <文件...> [--algorithm 算法] [--expect 值] [--output 清单] [--check 清单] [flags]
+
+Flags:
+  -h, --help   help for hash

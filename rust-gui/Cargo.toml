@@ -1,0 +1,49 @@
+# zpack 桌面壳：NSH（Native Shell）的 Rust 模式——整个界面是原生代码，不带 JS 虚拟机。
+# 同目录的 nsh.json 是 `nsh run` / `nsh package` 的入口；`cargo run` 直接跑在平台原生后端上。
+# 设计见 rust-gui/DESIGN.md，架构见 SPEC.md。
+[package]
+name = "zpack-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "zpack 桌面壳（NSH）"
+authors = ["guohub8080"]
+repository = "https://github.com/guohub8080/zpack"
+publish = false
+
+[lib]
+name = "zpack_gui"
+
+[dependencies]
+# NSH：与本机 nsh CLI（longbridge/tap/nsh）同一个版本——版本对不上是构建问题，不靠钉版本绕。
+# svg = 矢量图标（resvg）；nsh-core 没有缺省特性
+nsh-core = { version = "0.9.0", features = ["svg"] }
+# 编辑器 / 语法高亮 / 图表 / 富文本 / 终端一概不用：关掉省体积与编译时间
+nsh-base = { version = "0.9.0", default-features = false }
+# 带样式的组件库（Longbridge 官方，Apache-2.0）：按钮 / 输入 / 下拉 / 开关 / 表格 / 提示这一应用层。
+# 0.1.x 还没发 crates.io，按它的 README 走 git；Cargo.lock 钉着具体的提交
+nsh-longbridge = { git = "https://github.com/longbridge/nsh-longbridge" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+# 引擎子进程的读线程把结果送回界面线程用的通道（信号不是 Send，只能这样过线程）
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.9.0", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.9.0", default-features = false, features = ["svg", "net"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.9.0", default-features = false, features = ["svg", "net"] }
+
+# 取消任务 = 给引擎子进程发 SIGTERM
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+# 无头引擎：不开真窗口，经屏幕上的文字与选择器驱动界面（nsh-platform-macos 另给真字体度量）
+nsh-engine = { version = "0.9.0", default-features = false }
+nsh-testing = { version = "0.9.0", default-features = false }

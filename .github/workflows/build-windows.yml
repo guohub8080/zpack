@@ -1,0 +1,67 @@
+# Windows 云端产线：MSYS2/UCRT64 + 静态 FFmpeg → Rust release zpack.exe
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths:
+      - 'build_cli/windows/**'
+      - 'rust-core/**'
+      - 'rust-cli/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-windows
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          cache: true
+          install: >-
+            git
+            make
+            perl
+            diffutils
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libiconv
+            mingw-w64-ucrt-x86_64-rust
+
+      - name: deps prefix 缓存（编码器全家 + FFmpeg n9.0）
+        uses: actions/cache@v4
+        with:
+          path: build_cli/windows/prefix
+          key: deps-n9.0-fullcodecs-win-native-v1
+
+      - name: 依赖产线（编码器全家 + FFmpeg；缓存未命中时）
+        shell: msys2 {0}
+        run: bash build_cli/windows/build.sh deps
+
+      - name: Rust release 构建
+        shell: msys2 {0}
+        run: bash build_cli/windows/build.sh build
+
+      - name: 冒烟
+        shell: msys2 {0}
+        run: |
+          ./bin/zpack.exe --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zpack-windows-x64
+          path: bin/zpack.exe
+          if-no-files-found: error

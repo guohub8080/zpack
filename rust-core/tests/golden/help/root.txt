@@ -1,0 +1,34 @@
+zpack——压缩/解压专项 CLI（zip 并行架构 + tar/tar.gz；7z/rar 解压规划中）
+
+Usage:
+  zpack [command]
+
+Available Commands:
+  audio       音频格式转换与压缩（mp3/m4a/flac/wav/ogg/opus 互转；码率/采样率/声道控制）
+  base64      Base64 编码/解码（文本、文件或标准输入）
+  bench       本机压缩/解压性能基准（各格式速度 + 各级别比值）
+  burn        刻录光盘（设备枚举 / 镜像或目录刻录，多区段默认）
+  completion  Generate the autocompletion script for the specified shell
+  compress    压缩为 zip / tar / tar.gz（zip 并行架构；tar 单流顺序写）
+  convert     格式转换——读任意格式，写 zip/tar/tar.gz（缺省输出 .zip）
+  crypto      RSA 密钥生成 / 公钥加密 / 私钥解密（混合加密支持任意大小数据）
+  extract     解压 zip/7z/rar/tar 系与单流压缩（智能解压、GBK 文件名修复、路径穿越防护、.001 分卷）
+  ffmpeg      内置 ffmpeg CLI 全量直调（原版命令面；stdout 为 ffmpeg 原生输出）
+  hash        文件哈希计算与校验（md5/sha1/sha224/sha256/sha384/sha512/crc32）
+  help        Help about any command
+  image       图片格式转换与压缩（jpg/png/webp/bmp/tiff/gif 互转；纯 Go 零 cgo）
+  info        归档元数据（格式/条目数/总大小/压缩比/加密状态）
+  json        JSON 字段提取与信封判定（stdin 读入——零依赖消费 zpack 结果）
+  list        列出归档内容（名/尺寸/加密标记，不解压）
+  media       媒体转换（尽量无损）与压缩（业界主流压缩决策层 + 进程内 libav 引擎）
+  office      旧格式 Office 文档转换（doc/wps → docx）
+  pdf         PDF 合并/提取页/页面尺寸/旋转/元信息（纯 Go——pdfcpu 引擎）
+  skill       输出/安装 Agent 技能文档（SKILL.md 内嵌于二进制，供消费端 agent 安装即学会）
+  test        验证归档完整性（逐条 CRC 校验，不写盘）
+
+Flags:
+  -h, --help      help for zpack
+      --quiet     静默模式（抑制过程日志）
+  -v, --version   version for zpack
+
+Use "zpack [command] --help" for more information about a command.

@@ -1,0 +1,20 @@
+光盘刻录：镜像文件原样写进光盘；目录与文件先做成光盘镜像再刻。
+
+示例:
+  zpack burn devices                           # 枚举刻录机与介质状态
+  zpack burn 镜像.iso                          # 烧镜像，默认多区段可追加
+  zpack burn 目录/ --close                     # 目录直刻并封盘（最大兼容）
+  zpack burn a.txt b.txt 照片/ --volid PHOTOS  # 多个文件与文件夹一起刻，卷标自己起
+  zpack burn 镜像.iso --device 1 --speed 8     # 第二台刻录机，8x
+  zpack burn 目录/ --blank                     # 先擦除（RW 介质）再烧
+
+模式: multi（缺省，区段可追加）/ mastered（单区段定稿，烧完封盘）；live（优盘式 UDF 包写入）暂不支持。
+镜像文件（.iso / .img / .bin）只能单独刻录一个，不能与其他输入混排。
+卷标只收 A-Z、0-9 和下划线；没给时取文件夹的名字。Windows 上暂不支持（要系统的 IMAPI2，还没接）。
+stdout 恒为一条 JSON：{"is_success":true,"data":{"devices":[...]}} 或 {"is_success":true,"data":{"image":"...","size_bytes":N,"mode":"multi","close":false,"blank":false}}。
+
+Usage:
+  zpack burn devices | burn <镜像.iso|目录|文件...> [--device 0] [--speed 8] [--volid 卷标] [--mode multi|mastered] [--close] [--blank] [--no-eject] [--temp-dir 目录] [flags]
+
+Flags:
+  -h, --help   help for burn

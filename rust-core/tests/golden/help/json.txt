@@ -1,0 +1,7 @@
+JSON 字段提取与信封判定（stdin 读入——零依赖消费 zpack 结果）
+
+Usage:
+  zpack json <get|ok> [参数] [flags]
+
+Flags:
+  -h, --help   help for json

@@ -1,0 +1,7 @@
+PDF 合并/提取页/页面尺寸/旋转/元信息（纯 Go——pdfcpu 引擎）
+
+Usage:
+  zpack pdf <merge|extract|resize|rotate-left|rotate-right|rotate-180|info> [参数] [flags]
+
+Flags:
+  -h, --help   help for pdf

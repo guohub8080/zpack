@@ -1,0 +1,7 @@
+内置 ffmpeg CLI 全量直调（原版命令面；stdout 为 ffmpeg 原生输出）
+
+Usage:
+  zpack ffmpeg [原版任意参数...] [flags]
+
+Flags:
+  -h, --help   help for ffmpeg

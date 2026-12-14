@@ -1,0 +1,20 @@
+# zpack 的 Rust 工作区：rust-core（引擎库）+ rust-cli（CLI）+ rust-gui（GUI 壳，NSH）。
+# 成员共用一个 target/，依赖只编译一次。设计见 SPEC.md。
+[workspace]
+resolver = "3"
+members = ["rust-core", "rust-cli", "rust-gui"]
+
+# 开发构建里依赖包按优化档编（自己的代码仍是 debug）：纯 Rust 的图片编解码器与 deflate 在
+# debug 档下慢一到两个数量级，门禁与差分要等不起；首次全量编译多花几分钟，之后走缓存
+[profile.dev.package."*"]
+opt-level = 2
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.96"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

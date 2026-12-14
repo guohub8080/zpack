@@ -1,0 +1,7 @@
+图片格式转换与压缩（jpg/png/webp/bmp/tiff/gif 互转；纯 Go 零 cgo）
+
+Usage:
+  zpack image <convert|compress|info> [参数] [flags]
+
+Flags:
+  -h, --help   help for image

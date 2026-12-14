@@ -1,0 +1,7 @@
+音频格式转换与压缩（mp3/m4a/flac/wav/ogg/opus 互转；码率/采样率/声道控制）
+
+Usage:
+  zpack audio <convert|compress|info> [参数] [flags]
+
+Flags:
+  -h, --help   help for audio

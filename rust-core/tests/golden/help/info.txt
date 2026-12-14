@@ -1,0 +1,7 @@
+归档元数据（格式/条目数/总大小/压缩比/加密状态）
+
+Usage:
+  zpack info <归档> [flags]
+
+Flags:
+  -h, --help   help for info

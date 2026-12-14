@@ -1,0 +1,99 @@
+[package]
+name = "rust-core"
+version = "0.1.0"
+description = "zpack 引擎库：CLI 与 GUI 共用的命令实现（契约层 + 引擎）"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+chrono = "0.4"
+# Unicode 一般类别：strconv.Quote 的可打印判定要与 Go 的 unicode.IsPrint 一致
+unicode-general-category = "1"
+crc32fast = "1"
+# 摘要与 rsa 0.10 同用 RustCrypto 0.11 线（同一份 digest crate，不重复编译）
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
+# 随机源：ThreadRng（操作系统种子 CSPRNG）；rsa 的密钥生成与 OAEP 也吃这个类型
+rand = "0.10"
+rsa = "0.10"
+aes-gcm = "0.10"
+# WinZip AES-256 写入（读取侧由 zip crate 自带）：AES 块加密 + HMAC-SHA1 + PBKDF2-HMAC-SHA1。
+# 计数器是小端的（WinZip 规格如此），`ctr` crate 只有大端——计数器逻辑自己写，只用块加密原语
+aes = "0.9"
+hmac = "0.13"
+pbkdf2 = "0.13"
+# 7z 直调时接管 fd 2 捕获引擎输出（dup / dup2 / read / write）；它早已是依赖树里的传递依赖
+libc = "0.2"
+# ── 图片家族 ──
+# 图片解码 / 编码（纯 Rust）：jpeg（zune-jpeg）/ png / gif / webp（无损 VP8L）/ bmp / tiff
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+# 缩放重采样（纯 Rust，SIMD）：CatmullRom 滤镜，同 Go 侧 x/image/draw.CatmullRom。
+# `image` 特性让它直接吃 image 的像素缓冲（不用自己实现视图 trait）
+fast_image_resize = { version = "6", default-features = false, features = ["image"] }
+# TIFF 写入的 Deflate 压缩：image 的封装只写不压缩（Go 侧同样不压缩）；image 自己依赖的也是这一份
+tiff = "0.11"
+# TIFF 读取缺口的 LZW 解码：调色板与子采样 YCbCr 这两类 TIFF，image 与 tiff 两个库都解不了，
+# 自己补了读取器（image/tiffgap.rs）；weezl 早是依赖树里的传递依赖
+weezl = "0.1"
+# CCITT Group 3 传真（Compression=3 的 TIFF）：tiff 库只认 Group 4，一维编码的 Group 3 交给它
+# （tiff 自己的传递依赖，不新增版本）。它的 Group 3 解码器只认一维（MH）行
+fax = "0.2"
+# ── 归档家族 ──
+# 容器与压缩算法一律由成熟 crate 接管（SPEC §3.5：Rust 侧只求功能全覆盖，不求与 Go 逐字节一致）；
+# rust-core 自己只写编排、安全校验与对外文案
+# zip 容器读写：AES / ZipCrypto 解密、deflate / bzip2 / zstd / lzma / ppmd / deflate64 读取全内置
+zip = "9"
+# tar 容器读写：ustar / PAX / GNU（长名、sparse）
+tar = "0.4"
+# deflate（zip 条目、128KB 分块并行、gzip 壳）；后端 zlib-rs（纯 Rust），同步刷新与预置字典都齐
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# bzip2 读写（纯 Rust 的 libbz2-rs-sys）——Go 侧没有成熟的纯 Go 编码器，tar.bz2 只能读；这里能写
+bzip2 = "0.6"
+# zstd（C 库 libzstd）读写；xz 与 lzip 走 lzma-rust2（纯 Rust）——版本钉在与 zip crate 同一条线上
+zstd = "0.14"
+# lzip 读取与 xz / lzma 编码器默认不编进来，要显式开
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "lzip", "encoder", "xz"] }
+lz4_flex = "0.14"
+brotli = "9"
+# 7z 容器读取（写入走官方 C++ 引擎）：LZMA / LZMA2 / BZIP2 / PPMd / Deflate 全系与 AES-256 加密头。
+# 它钉的 lzma-rust2 0.26 比 zip crate 的 0.25 新一行，两版并存（纯 Rust，编译一次各用各的）
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["aes256", "bzip2", "ppmd", "deflate", "lz4", "zstd"] }
+# rar 容器读取：RAR 1.3–7 全系、AES 加密、多卷、链接。缺省特性带 `write`——必须关掉：
+# 「rar 永不写」（创建 rar 受 RARLAB 许可约束），写入特性一律不编入产物
+rars = { version = "0.13", default-features = false, features = ["encryption", "cjk-names", "parallel"] }
+# cab 文件夹压缩算法（LZX / Quantum）：微软公开规格的纯 Rust 实现，LGPL-2.1-or-later。
+# 只开读取要用的算法；编码器仅在 dev 构建里造夹具用（feature 是加法式的，关不掉）
+ms-compress = { version = "0.2.1", default-features = false, features = ["std", "lzx", "quantum"] }
+# wim 容器读取：头、查找表、镜像目录树与分块资源解码（LZX / XPRESS / LZMS，ESD 用的就是它们）。
+# 许可 LGPL-2.1-or-later OR GPL-3.0，按 LGPL 用；它钉的 ms-compress 与上面同一版
+wim-format = { version = "0.1.1", default-features = false, features = ["std"] }
+# iso9660 读取：卷描述符、目录、多区段文件、Joliet 与 Rock Ridge 的解析（纯 Rust，禁 unsafe，
+# 模糊测试过；MIT OR Apache-2.0）。库的名字优先级写死成 Rock Ridge 优先，适配层屏蔽根目录的
+# SP 条目改成 Joliet 优先——7-Zip / bsdtar / Linux 内核的口径（见 archive/isoread.rs）
+atlas-iso9660 = "26.0.2-a"
+# 它的公开类型（BlockSource / DirEntry / NodeId）定义在这个配套 crate 里，适配层要直接用
+atlas-fs-core = "26.0.2-a"
+# ── PDF 家族 ──
+# PDF 的读取 / 写出与对象模型（MIT）：交叉引用表坏了会扫描重建，加密文档能按密码解开。
+# 它没有合并、页码规格、纸型表、best-fit 缩放——这些在 pdf/ 里自己写。
+# 缺省特性里的 chrono-clock（给新建文档盖时间戳）与 rayon 都不要：产物要确定，也不用并行
+lopdf = { version = "0.48", default-features = false }
+# ── office 家族 ──
+# 旧格式 Office 文档（doc / xls / ppt）转 OOXML（MIT OR Apache-2.0，纯 Rust，自带读取上限与坏文件的宽容读取）。
+# Go 侧经 C ABI 链的是这个库的静态库 0.1.16，纯构建报「需完整版」；这里直接依赖 crate，不分构建形态。
+# `default-password` 开的是 Office 固定缺省密码那一种保护——只被结构 / 写保护、在 Office 里不问密码就能
+# 打开的文件（真要密码的照旧拒绝）；用到的摘要与分组加密原语都是依赖树里已有的 RustCrypto 同一条线
+office_oxide = { version = "0.1.17", features = ["default-password"] }
+# ── 刻录家族 ──
+# 光盘镜像制作（纯 Rust，MIT）：ISO9660 + Joliet + Rock Ridge 写入器；UDF 写入器的 bridge 特性把
+# UDF 叠在 ISO9660 同一份文件数据上——超 4 GiB 的文件只有这种形态 mac 内核与 Windows 才读得全
+# （纯 ISO 的多区段文件 mac 内核只认第一个区段，Apple 的 makehybrid 则静默截断）。
+# 版本是 3.0 的候选版：桥接写入器只在这一条线上，Cargo.lock 钉死
+hadris-iso = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync", "write"] }
+hadris-udf = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync", "write", "bridge"] }
+# 它们的输入树与输出块设备：多输入时自己拼树，输出设备包一层取消检查点与进度计数
+hadris-fs = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }
+hadris-storage = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }
+# StdIo 适配器：把 std::io 的读写与定位挪给 hadris 自己的同步接口（镜像输出端包了一层取消检查点）
+hadris-io = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }

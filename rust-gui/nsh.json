@@ -1,0 +1,18 @@
+{
+  "name": "zpack",
+  "id": "top.guohub.zpack-gui",
+  "version": "0.1.0",
+  "build": 1,
+  "nsh": "0.9",
+  "rust": ".",
+  "root": "App",
+  "theme": "theme.json",
+  "appearance": "system",
+  "window": {
+    "title": "zpack",
+    "defaultSize": { "width": 900, "height": 580 },
+    "minSize": { "width": 720, "height": 480 },
+    "titleBar": { "style": "hidden", "height": 52 },
+    "restoreBounds": true
+  }
+}

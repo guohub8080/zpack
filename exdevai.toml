@@ -1,0 +1,65 @@
+# exdevai 治理配置（针对 zpack 纯 Rust 工作区定制；未写的键使用内置默认值）
+
+[agents]
+root_max_lines = 180       # 根 AGENTS.md 行数上限
+root_max_bytes = 16384     # 根 AGENTS.md LF 规范化字节上限
+sub_max_lines = 100        # 子目录 AGENTS.md 行数上限
+sub_max_bytes = 8192       # 子目录 AGENTS.md LF 规范化字节上限
+skip_dirs = [
+  "node_modules",
+  "dev_temp",
+  "target",
+  "dist",
+  "dist-playground",
+  ".git",
+  "__pycache__",
+  ".venv",
+  "vendor",
+  "bin",
+  "realEnvTest",
+  ".playwright-mcp",
+]
+
+[guards]
+require_dev_temp_ignore = true   # 校验 .gitignore 含 dev_temp/ 且 git 未跟踪 dev_temp 任何文件
+block_ai_push = true             # hook pre-push / agent-guard 拦截 git push
+block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入
+# 当前启用 3 条全仓零违规内置规则（运行 `exdevai rules list` 查看全部规则）。
+# 暂未启用项备忘：
+# - rust-no-unwrap：Rust 生产代码当前 0 处 .unwrap()，但 5 个由父模块 #[cfg(test)] mod 引入的
+#   外置单测文件（rust-core/src/archive/*tests.rs、rust-gui/src/headless.rs，共 186 处）会被规则误报，待适配后开启。
+# - no-tmp-hardcode：历史存量主要在 verify/verify.sh 与 Rust #[cfg(test)] 路径断言中，待专项清理后开启。
+rules = ["git-lf", "no-tracked-bin", "py-utf8"]
+
+# 跨平台门禁目标：用 `exdevai verify <target>` 执行
+# 临时单条命令复用资源保护：`exdevai verify rust -- cargo test -p rust-core <case>`
+
+[verify.docs]
+steps = [
+  { cmd = "exdevai check" },
+]
+
+[verify.rust]
+lock = "rust-build"
+lock_timeout = "5m"
+low_priority = true
+timeout = "15m"
+env = { CARGO_BUILD_JOBS = "4", RUST_TEST_THREADS = "2" }
+steps = [
+  { cmd = "cargo clippy --workspace --all-targets -- -D warnings" },
+  { cmd = "cargo build -p zpack" },
+  { cmd = "cargo test --workspace" },
+]
+
+[verify.e2e]
+lock = "rust-build"
+lock_timeout = "5m"
+low_priority = true
+timeout = "15m"
+env = { CARGO_BUILD_JOBS = "4" }
+steps = [
+  { cmd = "cargo build -p zpack" },
+  { cmd = "ZPACK_BIN=\"$PWD/target/debug/zpack\" bash verify/verify.sh", os = ["macos", "linux"] },
+  { cmd = "ZPACK_BIN=\"$PWD/target/debug/zpack\" bash verify/verify-image.sh", os = ["macos", "linux"] },
+  { cmd = "ZPACK_BIN=\"$PWD/target/debug/zpack\" bash verify/verify-media.sh", os = ["macos", "linux"] },
+]

@@ -1,0 +1,7 @@
+旧格式 Office 文档转换（doc/wps → docx）
+
+Usage:
+  zpack office <convert|detect> [参数] [flags]
+
+Flags:
+  -h, --help   help for office

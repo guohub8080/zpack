@@ -1,0 +1,7 @@
+验证归档完整性（逐条 CRC 校验，不写盘）
+
+Usage:
+  zpack test <归档> [flags]
+
+Flags:
+  -h, --help   help for test

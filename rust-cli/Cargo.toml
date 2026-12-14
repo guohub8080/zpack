@@ -1,0 +1,23 @@
+[package]
+name = "zpack"
+version = "0.1.0"
+description = "zpack CLI（Rust 单二进制压缩/文档/媒体工具箱）"
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "zpack"
+path = "src/main.rs"
+
+[dependencies]
+rust-core = { path = "../rust-core" }
+# 只用一处：启动时把 SIGPIPE 恢复成缺省处置（见 main.rs）
+libc = "0.2"
+
+[dev-dependencies]
+# 集成测试里读输出图的像素，与引擎用的是同一份
+image = { version = "0.25", default-features = false, features = ["png"] }
+# 集成测试里读 office 转出来的 docx / xlsx / pptx（都是 zip 包），与引擎用的是同一份
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# 集成测试里读 office detect 出的 JSON（依赖树里已经有了，只给测试用）
+serde_json = "1"

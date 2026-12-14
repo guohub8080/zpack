@@ -1,0 +1,168 @@
+//! 构建期注入版本号：`git rev-parse --short HEAD` → 编译期环境变量 `ZPACK_VERSION`。
+//! 与 Go CLI 的 `-ldflags "-X main.version=$(git rev-parse --short HEAD)"` 同源同值。
+//!
+//! 另外按静态库在不在决定链接什么：官方 7-Zip（写 .7z）、官方 ffmpeg / ffprobe CLI 与 libav 家族
+//! （媒体家族与 `zpack ffmpeg` 透传）。库不在时对应的 `cfg` 不发，那些能力报「需完整版」。
+//!
+//! 仅当 git 的引用文件变化时重跑（新提交、切分支）；工作区内容有未提交改动时与 Go 侧一致——不加脏标记。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// 不在 git 仓库里（或 git 不可用）时的版本号
+const FALLBACK_VERSION: &str = "dev";
+
+/// 官方 7-Zip C++ 静态库与 ffmpeg / ffprobe CLI 对象库、libav 静态库统一落在产线前缀的 `lib/`
+/// （`build_cli/mac/{sevenzip,ffmpeg,ffprobe}_static.sh` 产出，不入库）；环境变量 `ZPACK_FFMPEG_PREFIX` 可覆盖
+const MAC_PREFIX_DIR: &str = "../build_cli/mac/prefix";
+const MAC_PREFIX_ENV: &str = "ZPACK_FFMPEG_PREFIX";
+
+fn mac_prefix_dir() -> PathBuf {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let package_dir = Path::new(&manifest_dir);
+    match std::env::var(MAC_PREFIX_ENV)
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        Some(prefix) => PathBuf::from(prefix),
+        None => package_dir.join(MAC_PREFIX_DIR),
+    }
+}
+
+/// 对象库要用到的 libav 家族与编码器（产线前缀里的静态库），按「谁依赖谁」排：调用方在前、
+/// 被依赖的在后（GNU ld 按序解析，mac 的 ld64 不挑）。avdevice 排头：ffmpeg CLI 引用它
+/// （-devices / -sources / -sinks），少了就是一串 `avdevice_*` 未定义
+const FFMPEG_LIBAV_LIBS: [&str; 20] = [
+    "avdevice",
+    "avfilter",
+    "avformat",
+    "avcodec",
+    "swscale",
+    "swresample",
+    "avutil",
+    "vpx",
+    "aom",
+    "jxl_cms",
+    "jxl_threads",
+    "jxl",
+    "hwy",
+    "brotlienc",
+    "brotlidec",
+    "brotlicommon",
+    "mp3lame",
+    "opus",
+    "x264",
+    "x265",
+];
+
+/// libav 静态库用到的系统框架（`pkg-config --static --libs` 各包 Requires 链的并集：avdevice 那一份
+/// 带 AVFoundation / Foundation / CoreAudio / CoreGraphics——ffmpeg CLI 引用它，少了就是一串 `avdevice_*` 未定义）
+const FFMPEG_FRAMEWORKS: [&str; 14] = [
+    "VideoToolbox",
+    "CoreFoundation",
+    "CoreMedia",
+    "CoreVideo",
+    "CoreServices",
+    "CoreImage",
+    "AppKit",
+    "AudioToolbox",
+    "Security",
+    "OpenGL",
+    "AVFoundation",
+    "Foundation",
+    "CoreAudio",
+    "CoreGraphics",
+];
+
+/// libav 静态库用到的系统库（出厂动态库）
+const FFMPEG_SYSTEM_LIBS: [&str; 7] = ["c++", "dl", "pthread", "m", "z", "bz2", "iconv"];
+
+fn main() {
+    for reference_path in [
+        "../.git/HEAD",
+        "../.git/packed-refs",
+        "../.git/refs/heads",
+        "../.git/refs/remotes",
+    ] {
+        println!("cargo:rerun-if-changed={reference_path}");
+    }
+    let version = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|head_text| !head_text.is_empty())
+        .unwrap_or_else(|| FALLBACK_VERSION.to_string());
+    println!("cargo:rustc-env=ZPACK_VERSION={version}");
+    link_sevenz_cli();
+    link_ffmpeg_tools();
+}
+
+/// 官方 7-Zip C++ 静态库在不在：在就链进来并发 `has_sevenz_cli`；不在（Windows / Linux 产线待铺）
+/// 时 `archive::sevenzcli` 走桩、7z 写入报「需完整版」。库是 `ld -r` 合并后的单一成员归档——
+/// 7z 的格式 / 编码器注册靠静态构造函数，普通按需拉取的 .a 拉不到这些注册对象（命令全 E_NOTIMPL）
+fn link_sevenz_cli() {
+    println!("cargo:rustc-check-cfg=cfg(has_sevenz_cli)");
+    // 这份库是 mac 产线铸的；别的目标平台即使目录里有它也不能链
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let libs_dir = mac_prefix_dir().join("lib");
+    let lib_path = libs_dir.join("libzpack_7zcli.a");
+    println!("cargo:rerun-if-env-changed={MAC_PREFIX_ENV}");
+    // 库出现 / 消失都要重跑（开发机上跑过产线前后行为不同）
+    println!("cargo:rerun-if-changed={}", lib_path.display());
+    if !lib_path.is_file() {
+        return;
+    }
+    println!("cargo:rustc-link-search=native={}", libs_dir.display());
+    println!("cargo:rustc-link-lib=static=zpack_7zcli");
+    println!("cargo:rustc-link-lib=c++");
+    println!("cargo:rustc-cfg=has_sevenz_cli");
+}
+
+/// 官方 ffmpeg / ffprobe CLI 与它们依赖的静态 libav 家族在不在：都在就链进来。
+/// 对象库发 `has_ffmpeg_cli` / `has_ffprobe_cli`（分别看两份库在不在）；libav 家族不在时两份都链不上——
+/// 那是「完整版」才有的东西（`build_cli/mac/build.sh` 产线），纯构建下媒体家族与 ffmpeg 透传报「需完整版」。
+/// 库是 mac 产线铸的，别的目标平台即使目录里有也不能链
+fn link_ffmpeg_tools() {
+    println!("cargo:rustc-check-cfg=cfg(has_ffmpeg_cli)");
+    println!("cargo:rustc-check-cfg=cfg(has_ffprobe_cli)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let libs_dir = mac_prefix_dir().join("lib");
+    println!("cargo:rerun-if-env-changed={MAC_PREFIX_ENV}");
+    let ffmpeg_lib = libs_dir.join("libzpack_ffmpeg_cli.a");
+    let ffprobe_lib = libs_dir.join("libzpack_ffprobe_cli.a");
+    let libavcodec_lib = libs_dir.join("libavcodec.a");
+    for lib_path in [&ffmpeg_lib, &ffprobe_lib, &libavcodec_lib] {
+        println!("cargo:rerun-if-changed={}", lib_path.display());
+    }
+    // 对象库引用的 libav 符号要靠静态库族解析：库族不在，对象库一份也链不了
+    if !libavcodec_lib.is_file() {
+        return;
+    }
+    if !ffmpeg_lib.is_file() && !ffprobe_lib.is_file() {
+        return;
+    }
+    println!("cargo:rustc-link-search=native={}", libs_dir.display());
+    if ffmpeg_lib.is_file() {
+        println!("cargo:rustc-link-lib=static=zpack_ffmpeg_cli");
+        println!("cargo:rustc-cfg=has_ffmpeg_cli");
+    }
+    if ffprobe_lib.is_file() {
+        println!("cargo:rustc-link-lib=static=zpack_ffprobe_cli");
+        println!("cargo:rustc-cfg=has_ffprobe_cli");
+    }
+    for lib in FFMPEG_LIBAV_LIBS {
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
+    for framework in FFMPEG_FRAMEWORKS {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    for lib in FFMPEG_SYSTEM_LIBS {
+        println!("cargo:rustc-link-lib={lib}");
+    }
+}

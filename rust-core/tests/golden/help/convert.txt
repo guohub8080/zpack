@@ -1,0 +1,7 @@
+格式转换——读任意格式，写 zip/tar/tar.gz（缺省输出 .zip）
+
+Usage:
+  zpack convert <源归档> [输出路径] [--level N] [--jobs N] [--password 值] [--temp-dir 目录] [--quiet] [flags]
+
+Flags:
+  -h, --help   help for convert
