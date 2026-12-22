@@ -13,6 +13,7 @@ use crate::paths::{parent_dir, resolve_beside};
 use crate::sizing::Sizer;
 use crate::ui::fields::LocationField;
 use crate::ui::parts::{self, BODY_SIZE};
+use crate::ui::scale::{self, sp, st};
 use crate::ui::toolkit::{self, PARAM_ROW_GAP};
 
 /// 段选「文本」的下标
@@ -484,8 +485,8 @@ fn feedback(side: Side) -> impl IntoElement {
             move || side.mode.with(|mode| *mode == MODE_TEXT) && side.has_text_feedback(),
             move || {
                 view()
-                    .mt(px(TEXT_BLOCK_TOP))
-                    .gap(px(TEXT_BLOCK_GAP))
+                    .mt(sp(TEXT_BLOCK_TOP))
+                    .gap(sp(TEXT_BLOCK_GAP))
                     .child(
                         when(
                             move || side.error.with(|error| !error.is_empty()),
@@ -497,10 +498,10 @@ fn feedback(side: Side) -> impl IntoElement {
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(PARAM_ROW_GAP))
+                                .gap(sp(PARAM_ROW_GAP))
                                 .child(
                                     text(side.direction.text_output_label())
-                                        .text_size(px(BODY_SIZE)),
+                                        .text_size(st(BODY_SIZE)),
                                 )
                                 .child(parts::copy_button(move || side.text_result.get()))
                                 .into_element()
@@ -536,6 +537,8 @@ fn text_area(
     label: &'static str,
     readonly: bool,
 ) -> impl IntoElement {
+    let min_h = scale::f(TEXT_MIN_HEIGHT);
+    let max_h = scale::f(TEXT_MAX_HEIGHT);
     textarea()
         .value(move || Some(value.get().into()))
         .on_change(move |text: &String| value.set(text.clone()))
@@ -543,7 +546,7 @@ fn text_area(
         .readonly(readonly)
         .accessibility_label(label)
         .app_class(Some(
-            format!("min-h-[{TEXT_MIN_HEIGHT:.0}px] max-h-[{TEXT_MAX_HEIGHT:.0}px]").into(),
+            format!("min-h-[{min_h:.0}px] max-h-[{max_h:.0}px]").into(),
         ))
 }
 

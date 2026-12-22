@@ -5,7 +5,7 @@
 //!
 //! 这里不碰文件：输入是规格原文与总页数，输出是页码列表与过程提示（由调用方决定怎么记日志）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::contract::args;
 
@@ -104,6 +104,55 @@ pub fn parse_pages_spec(spec: &str, page_count: i64) -> Result<(Vec<i64>, Vec<St
         }
     }
     Ok((selected.into_iter().collect(), notices))
+}
+
+/// 解析保序页码规格（供 `pdf reorder` 用）：严格保留用户给出的先后顺序，
+/// 支持单页与正/逆序闭区间（如 `3,1,2`、`5-3,1`），不允许重复页码或越界。
+pub fn parse_ordered_pages_spec(spec: &str, page_count: i64) -> Result<Vec<i64>, String> {
+    if spec.trim().is_empty() {
+        return Err("--pages 缺少值（如 3,1,2 或 5-3,1）".to_string());
+    }
+    let mut ordered = Vec::new();
+    let mut seen = HashSet::new();
+    for raw_token in spec.split(',') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            return Err(format!("页码规格非法: {spec}"));
+        }
+        let mut push_page = |number: i64| -> Result<(), String> {
+            if !seen.insert(number) {
+                return Err(format!("重排页码重复: 第 {number} 页"));
+            }
+            ordered.push(number);
+            Ok(())
+        };
+        if let Some((from_text, to_text)) = token.split_once('-') {
+            if from_text.is_empty() || to_text.is_empty() {
+                return Err(format!("重排页码区间需给出起止页: {token}"));
+            }
+            let Some(from) = parse_page_number(from_text, page_count) else {
+                return Err(format!("页码非法: {token}（共 {page_count} 页）"));
+            };
+            let Some(to) = parse_page_number(to_text, page_count) else {
+                return Err(format!("页码非法: {token}（共 {page_count} 页）"));
+            };
+            if from <= to {
+                for number in from..=to {
+                    push_page(number)?;
+                }
+            } else {
+                for number in (to..=from).rev() {
+                    push_page(number)?;
+                }
+            }
+        } else {
+            let Some(number) = parse_page_number(token, page_count) else {
+                return Err(format!("页码非法: {token}（共 {page_count} 页）"));
+            };
+            push_page(number)?;
+        }
+    }
+    Ok(ordered)
 }
 
 /// 页码列表的人读形态（「2、5、7」）；超过 10 个截断为「…等 N 页」
@@ -372,5 +421,15 @@ mod tests {
         // Go 的 ParseFloat 放行 NaN 与无穷大，写出来的页面尺寸是坏的；这里不认
         assert!(parse_page_size_spec("nanx5").is_err());
         assert!(parse_page_size_spec("infx5").is_err());
+    }
+
+    #[test]
+    fn ordered_pages_spec_preserves_order_and_rejects_duplicates() {
+        assert_eq!(parse_ordered_pages_spec("3,1,2", 5), Ok(vec![3, 1, 2]));
+        assert_eq!(parse_ordered_pages_spec("5-3,1", 5), Ok(vec![5, 4, 3, 1]));
+        assert_eq!(parse_ordered_pages_spec("2-4,1", 5), Ok(vec![2, 3, 4, 1]));
+        assert!(parse_ordered_pages_spec("2,1,2", 5).is_err());
+        assert!(parse_ordered_pages_spec("6,1", 5).is_err());
+        assert!(parse_ordered_pages_spec("", 5).is_err());
     }
 }

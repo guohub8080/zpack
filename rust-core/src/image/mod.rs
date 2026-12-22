@@ -6,7 +6,9 @@
 //! 这里不碰 stdout、不退出进程：错误经 [`EngineError`] 返回，过程日志经回调注入。
 
 mod codec;
+pub mod edit;
 mod exif;
+mod extra_codecs;
 mod geometry;
 mod headers;
 mod heifmeta;
@@ -79,6 +81,48 @@ pub(crate) fn tool_runner() -> Result<ToolRunner, EngineError> {
         Some(runner) => Ok(runner.clone()),
         None => ToolRunner::current().map_err(EngineError::Message),
     }
+}
+
+/// 跨引擎复用：按 EXIF 定向解码为观看态 RGBA8（供 PDF 图片合成等模块使用）
+pub(crate) fn decode_oriented_rgba(path: &str) -> Result<RgbaImage, EngineError> {
+    codec::read_oriented(path).map(|decoded| decoded.pixels)
+}
+
+/// 跨引擎复用：将 RGBA8 像素平铺在纯白底色上编码为 JPEG 字节（PDF 不透明贴图与重压用）
+pub(crate) fn encode_jpeg_over_white(
+    pixels: &RgbaImage,
+    quality: u8,
+) -> Result<Vec<u8>, EngineError> {
+    let (width, height) = pixels.dimensions();
+    let mut rgb = Vec::with_capacity((width as usize).saturating_mul(height as usize) * 3);
+    for pixel in pixels.pixels() {
+        let [red, green, blue, alpha] = pixel.0;
+        if alpha == u8::MAX {
+            rgb.extend_from_slice(&[red, green, blue]);
+        } else {
+            let alpha_u16 = u16::from(alpha);
+            let inv_alpha = 255u16 - alpha_u16;
+            rgb.push(((u16::from(red) * alpha_u16 + 255 * inv_alpha + 127) / 255) as u8);
+            rgb.push(((u16::from(green) * alpha_u16 + 255 * inv_alpha + 127) / 255) as u8);
+            rgb.push(((u16::from(blue) * alpha_u16 + 255 * inv_alpha + 127) / 255) as u8);
+        }
+    }
+    encode_rgb_jpeg(&rgb, width, height, quality)
+}
+
+/// 跨引擎复用：原始 RGB8 像素编码为 JPEG 字节
+pub(crate) fn encode_rgb_jpeg(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<Vec<u8>, EngineError> {
+    use image::ImageEncoder as _;
+    let mut buffer = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buffer, quality)
+        .write_image(rgb, width, height, image::ExtendedColorType::Rgb8)
+        .map_err(|encode_err| EngineError::Message(format!("JPEG 编码失败: {encode_err}")))?;
+    Ok(buffer)
 }
 
 /// 解 HEIC / HDR 的内置 ffmpeg / ffprobe 在不在（不在时开发期整条转给 Go，见 CLI 面）
@@ -294,19 +338,54 @@ impl MergeResult {
 
 /// 格式转换：读源图 → 按输出扩展名编码
 pub fn convert(input: &str, output: &str, quality: i64) -> Result<ImageResult, EngineError> {
+    convert_with_exif(input, output, quality, false)
+}
+
+/// 格式转换（可选保留 JPEG EXIF 元数据；动图 GIF → GIF 自动保留全部动画帧）
+pub fn convert_with_exif(
+    input: &str,
+    output: &str,
+    quality: i64,
+    keep_exif: bool,
+) -> Result<ImageResult, EngineError> {
     let decoded = codec::read_oriented(input)?;
-    write_output(
+    let out_ext = normalize_format(gopath::ext(output).trim_start_matches('.'));
+    if decoded.format == "gif" && out_ext == "gif" && extra_codecs::is_animated_gif(input) {
+        let original_size = file_size(input)?;
+        let raw_bytes = gopath::read_file(input).map_err(EngineError::Message)?;
+        codec::write_file(output, &raw_bytes, CREATE_FILE_MODE)?;
+        let (width, height) = decoded.pixels.dimensions();
+        return Ok(ImageResult::new(
+            input,
+            output,
+            decoded.format,
+            "gif",
+            (width, height),
+            (original_size, byte_count(&raw_bytes)),
+        ));
+    }
+    write_output_with_exif(
         input,
         output,
         &decoded,
         valid_quality(quality, DEFAULT_QUALITY),
         None,
+        keep_exif,
     )
 }
 
-/// 图片压缩：同格式重编码（JPEG 降质量；其余格式只重写容器）。
+/// 图片压缩：同格式重编码（JPEG / 有损 WebP 降质量；其余格式只重写容器）。
 /// 质量缺省 80；输出缺省由 CLI 定（同目录同名 = 就地覆盖）
 pub fn compress(input: &str, output: &str, quality: i64) -> Result<ImageResult, EngineError> {
+    compress_with_exif(input, output, quality, false)
+}
+
+pub fn compress_with_exif(
+    input: &str,
+    output: &str,
+    quality: i64,
+    keep_exif: bool,
+) -> Result<ImageResult, EngineError> {
     let quality = valid_quality(quality, COMPRESS_QUALITY);
     // 源文件的大小要在落盘之前量：就地压缩时输出就是输入自己
     let original_size = file_size(input)?;
@@ -318,7 +397,16 @@ pub fn compress(input: &str, output: &str, quality: i64) -> Result<ImageResult, 
             decoded.format
         )));
     }
-    let encoded = codec::encode_image(&decoded.pixels, &output_format, quality_byte(quality))?;
+    let exif_payload = (keep_exif && output_format == "jpg")
+        .then(|| exif::extract_normalized_jpeg_exif(input))
+        .flatten();
+    let encoded = codec::encode_image_for_output(
+        &decoded.pixels,
+        &output_format,
+        quality_byte(quality),
+        Some(output),
+        exif_payload.as_deref(),
+    )?;
     codec::write_file(output, &encoded, CREATE_FILE_MODE)?;
     let (width, height) = decoded.pixels.dimensions();
     let mut result = ImageResult::new(
@@ -389,10 +477,12 @@ pub struct ResizeOptions {
     pub max_height: i64,
     /// 输出编码质量（≤ 0 用缺省）
     pub quality: i64,
+    /// 保留 JPEG EXIF 元数据（Orientation 自动复位为 1）
+    pub keep_exif: bool,
 }
 
-/// 图片缩放：降像素保观感（CatmullRom 插值）。取值优先级：宽高都给 → 精确尺寸；
-/// 只给一侧 → 另一侧按比例；百分比；适配框（只降不升）。没有变化时等同纯格式转换
+/// 图片缩放：降像素保观感（CatmullRom 插值；动图 GIF 自动逐帧保动画缩放）。
+/// 取值优先级：宽高都给 → 精确尺寸；只给一侧 → 另一侧按比例；百分比；适配框（只降不升）。
 pub fn resize(
     input: &str,
     output: &str,
@@ -402,15 +492,54 @@ pub fn resize(
     let (source_width, source_height) = dimensions_i64(&decoded.pixels);
     let (target_width, target_height) = resize_dimensions(source_width, source_height, options);
     let quality = valid_quality(options.quality, DEFAULT_QUALITY);
+
+    // 动图 GIF → GIF：保动画多帧缩放（对标格式工厂 CGIFConverter）
+    let out_ext = gopath::ext(output).trim_start_matches('.');
+    let resolved_out_fmt = if out_ext.is_empty() {
+        normalize_format(decoded.format)
+    } else {
+        normalize_format(out_ext)
+    };
+    if decoded.format == "gif"
+        && resolved_out_fmt == "gif"
+        && extra_codecs::is_animated_gif(input)
+    {
+        let original_size = file_size(input)?;
+        let encoded = extra_codecs::resize_animated_gif(input, target_width, target_height)?;
+        codec::write_file(output, &encoded, CREATE_FILE_MODE)?;
+        return Ok(ImageResult::new(
+            input,
+            output,
+            decoded.format,
+            "gif",
+            (target_width as u32, target_height as u32),
+            (original_size, byte_count(&encoded)),
+        ));
+    }
+
     if (target_width, target_height) == (source_width, source_height) {
-        return write_output(input, output, &decoded, quality, Some(decoded.format));
+        return write_output_with_exif(
+            input,
+            output,
+            &decoded,
+            quality,
+            Some(decoded.format),
+            options.keep_exif,
+        );
     }
     let scaled = geometry::resize(&decoded.pixels, target_width, target_height)?;
     let resized = DecodedImage {
         pixels: scaled,
         format: decoded.format,
     };
-    write_output(input, output, &resized, quality, Some(decoded.format))
+    write_output_with_exif(
+        input,
+        output,
+        &resized,
+        quality,
+        Some(decoded.format),
+        options.keep_exif,
+    )
 }
 
 /// resize 最终会缩到多少像素：只读文件头（方向标签折算进观看态尺寸）。
@@ -486,6 +615,16 @@ pub fn transform(
     kind: &str,
     quality: i64,
 ) -> Result<ImageResult, EngineError> {
+    transform_with_exif(input, output, kind, quality, false)
+}
+
+pub fn transform_with_exif(
+    input: &str,
+    output: &str,
+    kind: &str,
+    quality: i64,
+    keep_exif: bool,
+) -> Result<ImageResult, EngineError> {
     let Some(kind) = geometry::Transform::from_name(kind) else {
         return Err(EngineError::Message(format!(
             "未知变换: {kind}（支持 rotate-left/rotate-right/rotate-180/mirror/flip）"
@@ -496,12 +635,13 @@ pub fn transform(
         pixels: geometry::transform(decoded.pixels, kind),
         format: decoded.format,
     };
-    write_output(
+    write_output_with_exif(
         input,
         output,
         &moved,
         valid_quality(quality, DEFAULT_QUALITY),
         Some(decoded.format),
+        keep_exif,
     )
 }
 
@@ -512,6 +652,18 @@ pub fn merge(
     output: &str,
     reference: &str,
     direction: &str,
+    quality: i64,
+) -> Result<MergeResult, EngineError> {
+    merge_with_gap(inputs, output, reference, direction, 0, quality)
+}
+
+/// 拼接多图（支持图片间距 `--gap` 像素）
+pub fn merge_with_gap(
+    inputs: &[String],
+    output: &str,
+    reference: &str,
+    direction: &str,
+    gap_px: u32,
     quality: i64,
 ) -> Result<MergeResult, EngineError> {
     const VERTICAL: &str = "vertical";
@@ -561,9 +713,10 @@ pub fn merge(
 
     // 每张图的落位：对齐轴取基准，另一轴累加
     let horizontal = direction == HORIZONTAL;
+    let gap = i64::from(gap_px);
     let mut cursor = 0i64;
     let mut placements = Vec::with_capacity(decoded.len());
-    for image in &decoded {
+    for (idx, image) in decoded.iter().enumerate() {
         let (image_width, image_height) = dimensions_i64(&image.pixels);
         let (rect_width, rect_height) = if horizontal {
             (
@@ -576,6 +729,9 @@ pub fn merge(
                 scale_on_axis(image_width, image_height, reference_dimensions.0),
             )
         };
+        if idx > 0 && gap > 0 {
+            cursor = cursor.saturating_add(gap);
+        }
         let origin = cursor;
         cursor += if horizontal { rect_width } else { rect_height };
         placements.push((origin, rect_width, rect_height));
@@ -698,12 +854,13 @@ pub fn physical_ppi(ppi: i64) -> i64 {
 // ── 小件 ──
 
 /// 解码结果的落盘：按输出扩展名定格式；没有扩展名时用 `fallback_format`（None = 报错）
-fn write_output(
+fn write_output_with_exif(
     input: &str,
     output: &str,
     image: &DecodedImage,
     quality: i64,
     fallback_format: Option<&str>,
+    keep_exif: bool,
 ) -> Result<ImageResult, EngineError> {
     let extension = gopath::ext(output).trim_start_matches('.');
     let output_format = match (fallback_format, extension.is_empty()) {
@@ -723,7 +880,16 @@ fn write_output(
     let output_format = normalize_format(&output_format);
     // 源文件的大小要在落盘之前量：输出可能就是输入自己
     let original_size = file_size(input)?;
-    let encoded = codec::encode_image(&image.pixels, &output_format, quality_byte(quality))?;
+    let exif_payload = (keep_exif && output_format == "jpg")
+        .then(|| exif::extract_normalized_jpeg_exif(input))
+        .flatten();
+    let encoded = codec::encode_image_for_output(
+        &image.pixels,
+        &output_format,
+        quality_byte(quality),
+        Some(output),
+        exif_payload.as_deref(),
+    )?;
     codec::write_file(output, &encoded, CREATE_FILE_MODE)?;
     let (width, height) = image.pixels.dimensions();
     Ok(ImageResult::new(

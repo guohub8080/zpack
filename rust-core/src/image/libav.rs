@@ -84,6 +84,115 @@ pub(crate) fn format_name(path: &str) -> Option<&'static str> {
     }
 }
 
+/// 内置/外置 ffmpeg 在不在（仅编码器用，不要求 ffprobe）
+pub(crate) fn ffmpeg_available() -> bool {
+    Tool::Ffmpeg.available()
+}
+
+/// 用 FFmpeg `libwebp` 通过零落盘内存管道编码有损 WebP（对应格式工厂 Optimize WebP）
+pub(crate) fn encode_webp_lossy(pixels: &RgbaImage, quality: u8) -> Result<Vec<u8>, EngineError> {
+    let runner = ffmpeg_only_runner()?;
+    let (width, height) = pixels.dimensions();
+    let args: Vec<String> = [
+        "-v",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s:v",
+        &format!("{width}x{height}"),
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libwebp",
+        "-quality",
+        &quality.clamp(1, 100).to_string(),
+        "-compression_level",
+        "4",
+        "-f",
+        "webp",
+        "pipe:1",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let run = runner
+        .run_with_stdin(Tool::Ffmpeg, &args, pixels.as_raw(), Some(decode_time_limit()))
+        .map_err(tool_error)?;
+    if run.exit_code != 0 || run.stdout.is_empty() {
+        return Err(EngineError::Message(format!(
+            "编码有损 WebP 失败: {}",
+            run.stderr_text()
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .unwrap_or("libwebp 不可用")
+        )));
+    }
+    Ok(run.stdout)
+}
+
+/// 用 FFmpeg `libaom-av1` 编码 AVIF（使用同目录临时文件落盘后读回，析构自动清理）
+pub(crate) fn encode_avif_beside(
+    pixels: &RgbaImage,
+    output_hint: &str,
+    quality: u8,
+) -> Result<Vec<u8>, EngineError> {
+    let runner = ffmpeg_only_runner()?;
+    let (width, height) = pixels.dimensions();
+    let scratch = crate::media::ffmpeg::ScratchFile::beside(output_hint, "avif");
+    // quality 1..100 线性映射到 AV1 CRF 62..8（越大画质越高）
+    let crf = (63 - ((u16::from(quality.clamp(1, 100)) * 55) / 100)).clamp(8, 62);
+    let args: Vec<String> = [
+        "-v",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-s:v",
+        &format!("{width}x{height}"),
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+        "-c:v",
+        "libaom-av1",
+        "-still-picture",
+        "1",
+        "-cpu-used",
+        "6",
+        "-crf",
+        &crf.to_string(),
+        "-pix_fmt",
+        "yuv420p",
+        "-f",
+        "avif",
+        scratch.path(),
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let run = runner
+        .run_with_stdin(Tool::Ffmpeg, &args, pixels.as_raw(), Some(decode_time_limit()))
+        .map_err(tool_error)?;
+    if run.exit_code != 0 {
+        return Err(EngineError::Message(format!(
+            "编码 AVIF 失败: {}",
+            run.stderr_text()
+                .lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .unwrap_or("libaom-av1 不可用")
+        )));
+    }
+    gopath::read_file(scratch.path()).map_err(EngineError::Message)
+}
+
 /// 内置的 ffmpeg / ffprobe 在不在
 pub(crate) fn tools_available() -> bool {
     Tool::Ffmpeg.available() && Tool::Ffprobe.available()
@@ -537,6 +646,17 @@ fn png_pipe(
 fn runner() -> Result<ToolRunner, EngineError> {
     if !tools_available() {
         return Err(EngineError::Message(NEEDS_FULL_BUILD_TEXT.to_string()));
+    }
+    super::tool_runner()
+}
+
+/// 仅需 FFmpeg（不要求 ffprobe）的编码运行器，供有损 WebP / AVIF 写出使用
+fn ffmpeg_only_runner() -> Result<ToolRunner, EngineError> {
+    if !ffmpeg_available() {
+        return Err(EngineError::Message(
+            "编码有损 WebP / AVIF 需可用 FFmpeg（完整版内置静态库，或配置 PATH / ZPACK_FFMPEG_DIR）"
+                .to_string(),
+        ));
     }
     super::tool_runner()
 }

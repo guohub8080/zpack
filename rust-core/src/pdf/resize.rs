@@ -570,6 +570,78 @@ fn resize_page(
     Ok(())
 }
 
+/// 单页观看态左右镜像（沿页面中心竖轴水平翻转）：
+/// 折算原有 `/Rotate` 进内容流，再在前后包裹 `q -1 0 0 1 right bottom cm` 与 `Q`，
+/// 原内容流字节不重编码，标注 `/Rect` 与 `/QuadPoints` 同步镜像。
+pub(super) fn mirror_page(
+    document: &mut Document,
+    info: &PageInfo,
+    page_number: i64,
+) -> Result<(), EngineError> {
+    let (view, normal) = source_geometry(info.crop_box, info.rotate);
+    if !(view.width() > 0.0 && view.height() > 0.0) {
+        return Err(EngineError::Message(format!(
+            "第 {page_number} 页的尺寸是 0，没法镜像"
+        )));
+    }
+    let mirror_transform = Affine {
+        a: -1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: view.right,
+        f: view.bottom,
+    };
+    let total = normal.then(mirror_transform);
+    let content_ids = document.get_page_contents(info.id);
+    let mut prefix = format!("q {} cm ", mirror_transform.content_stream_text());
+    let mut suffix = String::from(" Q");
+    if info.crop_box != info.media_box {
+        prefix.push_str(&format!(
+            "0 0 {} {} re W n ",
+            format_matrix_number(view.width()),
+            format_matrix_number(view.height())
+        ));
+    }
+    if normal != Affine::IDENTITY {
+        prefix.push_str(&format!("q {} cm ", normal.content_stream_text()));
+        suffix.insert_str(0, " Q");
+    }
+    let stream =
+        |content: String| Object::Stream(Stream::new(Dictionary::new(), content.into_bytes()));
+    let prefix_id = document.add_object(stream(prefix));
+    let suffix_id = document.add_object(stream(suffix));
+    let mut contents = vec![Object::Reference(prefix_id)];
+    contents.extend(content_ids.iter().copied().map(Object::Reference));
+    contents.push(Object::Reference(suffix_id));
+    let mut page_dict = document
+        .get_dictionary(info.id)
+        .cloned()
+        .map_err(|_| EngineError::Message(format!("第 {page_number} 页的页面字典读不出来")))?;
+    page_dict.set("Contents", Object::Array(contents));
+    page_dict.set("MediaBox", view.to_object());
+    page_dict.set("Rotate", Object::Integer(0));
+    for key in [
+        b"CropBox".as_slice(),
+        b"BleedBox".as_slice(),
+        b"TrimBox".as_slice(),
+        b"ArtBox".as_slice(),
+    ] {
+        page_dict.remove(key);
+        if pages::inherited_attribute(document, &page_dict, key)
+            .is_some_and(|value| !value.is_null())
+        {
+            page_dict.set(key, view.to_object());
+        }
+    }
+    *document
+        .get_object_mut(info.id)
+        .map_err(|_| EngineError::Message(format!("第 {page_number} 页的页面对象读不出来")))? =
+        Object::Dictionary(page_dict);
+    transform_annotations(document, info.id, total);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::testutil::{load, serialize};

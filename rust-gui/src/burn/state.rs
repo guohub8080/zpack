@@ -59,7 +59,10 @@ impl BurnState {
     pub fn add(&self, paths: Vec<PathBuf>) {
         let incoming: Vec<String> = paths
             .iter()
-            .map(|path| path.to_string_lossy().trim_end_matches('/').to_owned())
+            .map(|path| {
+                let text = path.to_string_lossy();
+                crate::paths::trim_trailing_separator(&text).to_owned()
+            })
             .filter(|path| !path.is_empty() && path != "/")
             .collect();
         if incoming.is_empty() {

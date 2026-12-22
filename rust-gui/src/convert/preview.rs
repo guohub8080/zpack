@@ -101,7 +101,7 @@ impl Preview {
     pub fn frame(self) -> impl IntoElement + 'static {
         let path = self.path;
         let load = self.load;
-        view().flex_row().mt(px(FRAME_TOP)).child(
+        view().flex_row().mt(crate::ui::scale::sp(FRAME_TOP)).child(
             button()
                 .variant(ButtonVariant::Ghost)
                 .accessibility_label(move || {
@@ -141,7 +141,7 @@ impl Preview {
                             move || {
                                 centred(
                                     text(LOADING_TEXT)
-                                        .text_size(px(parts::BODY_SIZE))
+                                        .text_size(crate::ui::scale::st(parts::BODY_SIZE))
                                         .text_color(colors::text_muted()),
                                 )
                             },
@@ -163,8 +163,11 @@ impl Preview {
 
 /// 画框的类：高定死、宽按 4:3 跟着走（`aspect-[4/3]`），内衬，手型
 fn frame_class() -> SharedString {
+    let height = crate::ui::scale::f(FRAME_HEIGHT);
+    let radius = crate::ui::scale::f(FRAME_RADIUS);
+    let inset = crate::ui::scale::f(FRAME_INSET);
     format!(
-        "h-[{FRAME_HEIGHT:.0}px] aspect-[4/3] shrink-0 cursor-pointer rounded-[{FRAME_RADIUS:.0}px] p-[{FRAME_INSET:.0}px]"
+        "h-[{height:.0}px] aspect-[4/3] shrink-0 cursor-pointer rounded-[{radius:.0}px] p-[{inset:.0}px]"
     )
     .into()
 }

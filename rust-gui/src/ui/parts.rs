@@ -13,6 +13,7 @@ use nsh_longbridge::{ButtonVariant, IconName, ToastKind, button, toast};
 
 use super::colors;
 use super::icons::Art;
+use super::scale::{self, sp, st};
 use crate::background::spawn_detached;
 
 /// 内容列的左右留白（页面内容与标题条共用）
@@ -90,8 +91,11 @@ pub(crate) fn pressed_shade() -> AdaptiveColor {
     )
 }
 
-/// 给组件库的根挂尺寸类：高、圆角、左右内边距，后面再跟几个类
+/// 给组件库的根挂尺寸类：高、圆角、左右内边距（按当前界面缩放换算），后面再跟几个类
 fn sized(height: f32, radius: f32, padding_x: f32, classes: &str) -> SharedString {
+    let height = scale::f(height);
+    let radius = scale::f(radius);
+    let padding_x = scale::f(padding_x);
     format!("h-[{height:.0}px] rounded-[{radius:.0}px] px-[{padding_x:.0}px] {classes}").into()
 }
 
@@ -101,10 +105,10 @@ fn sized(height: f32, radius: f32, padding_x: f32, classes: &str) -> SharedStrin
 pub(crate) fn page_column() -> View {
     view()
         .w_full()
-        .max_w(px(CONTENT_MAX_WIDTH))
-        .pt(px(CONTENT_PAD_TOP))
-        .px(px(CONTENT_PAD_X))
-        .pb(px(CONTENT_PAD_BOTTOM))
+        .max_w(sp(CONTENT_MAX_WIDTH))
+        .pt(sp(CONTENT_PAD_TOP))
+        .px(sp(CONTENT_PAD_X))
+        .pb(sp(CONTENT_PAD_BOTTOM))
 }
 
 /// 可滚动的页面：内容列垫在滚动区里。空态页不走这里——垂直居中要没有滚动容器承载
@@ -127,22 +131,22 @@ pub(crate) fn hero(
         .min_h(px(0.0))
         .justify_center()
         .items_start()
-        .px(px(CONTENT_PAD_X))
-        .pb(px(HERO_BOTTOM_PADDING))
+        .px(sp(CONTENT_PAD_X))
+        .pb(sp(HERO_BOTTOM_PADDING))
         .child(
             text(title)
-                .text_size(px(HERO_TITLE_SIZE))
+                .text_size(st(HERO_TITLE_SIZE))
                 .font_weight(FontWeight::BOLD),
         )
         .child(
             text(subtitle)
-                .text_size(px(BODY_SIZE))
+                .text_size(st(BODY_SIZE))
                 .text_color(colors::text_muted())
-                .mt(px(HERO_SUBTITLE_GAP)),
+                .mt(sp(HERO_SUBTITLE_GAP)),
         )
         .child(action.map(|action| {
             view()
-                .mt(px(HERO_ACTION_MARGIN))
+                .mt(sp(HERO_ACTION_MARGIN))
                 .child(action)
                 .into_element()
         }))
@@ -168,15 +172,15 @@ pub(crate) fn lead_row_with(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(LEAD_ROW_GAP))
-        .pt(px(LEAD_ROW_PADDING_TOP))
-        .pb(px(LEAD_ROW_PADDING_BOTTOM))
+        .gap(sp(LEAD_ROW_GAP))
+        .pt(sp(LEAD_ROW_PADDING_TOP))
+        .pb(sp(LEAD_ROW_PADDING_BOTTOM))
         .child(
             text(sentence)
-                .text_size(px(BODY_SIZE))
+                .text_size(st(BODY_SIZE))
                 .text_color(colors::text_muted())
                 .flex_1()
-                .basis(px(LEAD_SENTENCE_MIN_WIDTH)),
+                .basis(sp(LEAD_SENTENCE_MIN_WIDTH)),
         )
         .child(action)
         .children(trailing)
@@ -201,7 +205,7 @@ pub(crate) fn browse_button(
         .active(|s| s.bg(pressed_shade()).border_color(colors::accent()))
         .child(
             text(label)
-                .text_size(px(BODY_SIZE))
+                .text_size(st(BODY_SIZE))
                 .text_color(colors::accent()),
         )
 }
@@ -227,7 +231,7 @@ pub(crate) fn folder_button(
         .active(|s| s.bg(pressed_shade()))
         .child(
             text(label)
-                .text_size(px(BODY_SIZE))
+                .text_size(st(BODY_SIZE))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(colors::text_muted()),
         )
@@ -251,7 +255,7 @@ pub(crate) fn ghost_button(
         .active(|s| s.bg(pressed_shade()))
         .child(
             text(label)
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted()),
         )
 }
@@ -271,7 +275,7 @@ pub(crate) fn copy_button(content: impl Fn() -> String + 'static) -> impl IntoEl
         .active(|s| s.bg(pressed_shade()).border_color(colors::accent()))
         .child(
             text("复制")
-                .text_size(px(BODY_SIZE))
+                .text_size(st(BODY_SIZE))
                 .text_color(colors::accent()),
         )
 }
@@ -323,7 +327,7 @@ pub(crate) fn primary_cta_showing(
         })
         .child(
             text(label)
-                .text_size(px(BODY_SIZE))
+                .text_size(st(BODY_SIZE))
                 .font_weight(FontWeight::NORMAL),
         )
 }
@@ -345,7 +349,7 @@ pub(crate) fn outline_cta(label: &'static str, on_press: impl Fn() + 'static) ->
         )))
         .hover(|s| s.bg(colors::surface_hover()).border_color(colors::accent()))
         .active(|s| s.bg(pressed_shade()).border_color(colors::accent()))
-        .child(text(label).text_size(px(BODY_SIZE)).text_color(move || {
+        .child(text(label).text_size(st(BODY_SIZE)).text_color(move || {
             if hovered.get() {
                 colors::accent()
             } else {
@@ -376,7 +380,7 @@ pub(crate) fn cancel_button(
             s.bg(colors::danger_pressed())
                 .border_color(colors::danger())
         })
-        .child(text(label).text_size(px(BODY_SIZE)).text_color(move || {
+        .child(text(label).text_size(st(BODY_SIZE)).text_color(move || {
             if hovered.get() {
                 colors::danger()
             } else {
@@ -390,8 +394,8 @@ pub(crate) fn cta_row() -> View {
     view()
         .flex_row()
         .items_center()
-        .gap(px(CTA_ROW_GAP))
-        .mt(px(CTA_ROW_MARGIN))
+        .gap(sp(CTA_ROW_GAP))
+        .mt(sp(CTA_ROW_MARGIN))
 }
 
 /// 设置行的两列：左标签列（名 + 一行提示）、右控件。行内垂直居中
@@ -412,8 +416,8 @@ pub(crate) fn setting_row_with(
     view()
         .flex_row()
         .items_center()
-        .gap(px(SETTING_GAP))
-        .py(px(SETTING_PAD_Y))
+        .gap(sp(SETTING_GAP))
+        .py(sp(SETTING_PAD_Y))
         .child(label_column(label, hint, 0.0))
         .child(control)
 }
@@ -439,8 +443,8 @@ pub(crate) fn setting_row_top_with(
     view()
         .flex_row()
         .items_start()
-        .gap(px(SETTING_GAP))
-        .py(px(SETTING_PAD_Y))
+        .gap(sp(SETTING_GAP))
+        .py(sp(SETTING_PAD_Y))
         .child(label_column(label, hint, CONTROL_TOP_PADDING))
         .child(control)
 }
@@ -452,14 +456,14 @@ fn label_column(
     top_padding: f32,
 ) -> impl IntoElement {
     view()
-        .w(px(SETTING_LABEL_WIDTH))
+        .w(sp(SETTING_LABEL_WIDTH))
         .flex_none()
-        .gap(px(SETTING_LABEL_GAP))
-        .pt(px(top_padding))
-        .child(text(label).text_size(px(BODY_SIZE)))
+        .gap(sp(SETTING_LABEL_GAP))
+        .pt(sp(top_padding))
+        .child(text(label).text_size(st(BODY_SIZE)))
         .child(
             text(hint)
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted()),
         )
 }
@@ -489,13 +493,13 @@ fn issue_row(issue: Memo<String>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
-        .pt(px(4.0))
-        .px(px(2.0))
+        .gap(sp(6.0))
+        .pt(sp(4.0))
+        .px(sp(2.0))
         .child(Art::Error.view(ISSUE_ART_SIZE))
         .child(
             text(move || issue.get())
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .text_color(colors::danger())
                 .flex_1()
                 .min_w(px(0.0)),
@@ -508,12 +512,12 @@ pub(crate) fn card() -> View {
         .bg(colors::surface())
         .border_1()
         .border_color(colors::border())
-        .rounded(px(CARD_RADIUS))
+        .rounded(sp(CARD_RADIUS))
 }
 
 /// 清单行 / 卡片里的路径文字：完整显示，放不下就换行——不截断、不分色
 pub(crate) fn path_cell(path: String) -> impl IntoElement {
-    text(path).text_size(px(BODY_SIZE)).flex_1().min_w(px(0.0))
+    text(path).text_size(st(BODY_SIZE)).flex_1().min_w(px(0.0))
 }
 
 /// 文件管理器里「显示」动作的文案，按平台

@@ -27,7 +27,12 @@ ui/right-click/macos/xcode/build/
 realEnvTest/
 
 # Cargo / NSH 构建产物与历史遗留目录
+.local/
+internal/*/libs/
+office/libs/
 node_modules/
+gui-tauri/dist/
+gui-tauri/src-tauri/gen/
 .nsh/
 rust-gui/.nsh/
 rust-core/target/

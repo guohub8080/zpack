@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
 use sevenz_rust2::{Archive, BlockDecoder, Error as SevenzError, Password};
 
@@ -306,6 +307,9 @@ fn plan_sevenz_entries(
         };
         entry.size = file.size;
         entry.encrypted = encrypted;
+        if file.has_last_modified_date {
+            entry.modified = Some(SystemTime::from(file.last_modified_date));
+        }
         registry.register(&clean_name, entry.kind)?;
         if !has_password {
             plan.unverified_names.push(raw_name);

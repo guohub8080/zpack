@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use super::EngineError;
-use super::common::is_excluded_path;
+use super::common::{is_excluded_path, normalize_nfc_bytes};
 use super::zpackignore::{IgnoreSet, ZPACKIGNORE_FILENAME};
 use crate::contract::gopath;
 use crate::contract::gostr::{GoStr, os_str_to_bytes};
@@ -102,9 +102,10 @@ fn collect_inputs(
         let metadata = std::fs::metadata(&absolute_input)
             .map_err(|_| EngineError::Message(format!("路径不存在：{absolute_input}")))?;
         if !metadata.is_dir() {
+            let normalized_base = normalize_nfc_bytes(gopath::base(&absolute_input).as_bytes());
             tasks.push(CompressTask {
                 source_path: absolute_input.clone().into(),
-                entry_name: GoStr::from(gopath::base(&absolute_input)),
+                entry_name: normalized_base,
                 size: metadata.len(),
                 perm: perm_bits(&metadata),
                 modified: modified_time(&metadata),
@@ -118,7 +119,7 @@ fn collect_inputs(
         let root_name = if absolute_input == "/" {
             Vec::new()
         } else {
-            gopath::base(&absolute_input).into_bytes()
+            normalize_nfc_bytes(gopath::base(&absolute_input).as_bytes()).into_bytes()
         };
         walk_input_dir(
             &WalkContext {
@@ -180,7 +181,8 @@ fn walk_input_dir(
             .cmp(os_str_to_bytes(right_name).as_bytes())
     });
     for (child_name, child_type) in children {
-        let name_bytes = os_str_to_bytes(&child_name).into_bytes();
+        let raw_name_bytes = os_str_to_bytes(&child_name);
+        let name_bytes = normalize_nfc_bytes(raw_name_bytes.as_bytes()).into_bytes();
         let is_dir = child_type.is_dir();
         // 指向目录的符号链接不跟随（`is_dir` 取链接自身的类型）：当普通条目处理
         let mut relative_path = relative_dir.to_vec();
@@ -383,33 +385,36 @@ mod tests {
             EngineError::Message("路径不存在：/nonexistent-zpack-probe/dir".to_string())
         );
 
-        let source = ScratchDir::new("links");
-        source.put("a.txt", b"hello");
-        std::os::unix::fs::symlink("a.txt", source.0.join("a-link.txt")).unwrap();
-        std::os::unix::fs::symlink("../outside", source.0.join("dir-link")).unwrap();
-        let inputs = vec![source.path()];
-        let tasks = collect_compress_tasks(&inputs, &[], &IgnoreSet::default()).unwrap();
-        let by_name: std::collections::HashMap<String, &CompressTask> = tasks
-            .iter()
-            .map(|task| (task.entry_name.lossy_text(), task))
-            .collect();
-        let link = by_name
-            .get(&format!(
-                "{}/a-link.txt",
-                source.0.file_name().unwrap().to_string_lossy()
-            ))
-            .unwrap();
-        assert!(link.is_symlink && !link.is_irregular);
-        assert_eq!(link.size, "a.txt".len() as u64);
-        let dir_link = by_name
-            .get(&format!(
-                "{}/dir-link",
-                source.0.file_name().unwrap().to_string_lossy()
-            ))
-            .unwrap();
-        assert!(dir_link.is_symlink && !dir_link.is_irregular);
-        for task in tasks.iter().filter(|task| !task.is_symlink) {
-            assert_eq!(task.perm, 0o644, "{}", task.display_path());
+        #[cfg(unix)]
+        {
+            let source = ScratchDir::new("links");
+            source.put("a.txt", b"hello");
+            std::os::unix::fs::symlink("a.txt", source.0.join("a-link.txt")).unwrap();
+            std::os::unix::fs::symlink("../outside", source.0.join("dir-link")).unwrap();
+            let inputs = vec![source.path()];
+            let tasks = collect_compress_tasks(&inputs, &[], &IgnoreSet::default()).unwrap();
+            let by_name: std::collections::HashMap<String, &CompressTask> = tasks
+                .iter()
+                .map(|task| (task.entry_name.lossy_text(), task))
+                .collect();
+            let link = by_name
+                .get(&format!(
+                    "{}/a-link.txt",
+                    source.0.file_name().unwrap().to_string_lossy()
+                ))
+                .unwrap();
+            assert!(link.is_symlink && !link.is_irregular);
+            assert_eq!(link.size, "a.txt".len() as u64);
+            let dir_link = by_name
+                .get(&format!(
+                    "{}/dir-link",
+                    source.0.file_name().unwrap().to_string_lossy()
+                ))
+                .unwrap();
+            assert!(dir_link.is_symlink && !dir_link.is_irregular);
+            for task in tasks.iter().filter(|task| !task.is_symlink) {
+                assert_eq!(task.perm, 0o644, "{}", task.display_path());
+            }
         }
     }
 }

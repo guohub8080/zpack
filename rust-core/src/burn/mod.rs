@@ -6,7 +6,7 @@
 //! - **刻录本体没有 Rust 库**（唯一的候选 libburn-sys 是 GPL 的裸绑定，libburn 还不支持 mac）：各平台走
 //!   系统自己的引擎。每个平台一组同签名的函数（枚举 / 刻录），流程只按序调用，不认平台（[`Backend`]）——
 //!   macOS 的枚举直接调系统 DiscRecording.framework，刻录 / 擦除调 Apple 的 hdiutil / drutil；Linux 调
-//!   xorriso；Windows 还没接（要系统的 IMAPI2），如实报暂不支持
+//!   xorriso；Windows 直调系统内置的 IMAPI2 COM 接口（含多区段续刻、进度回调与安全取消）
 //!
 //! 比 Go 版多做对的：没有刻录机时先说清楚、不白做一遍镜像；刻录失败的原因进 `error_info`（Go 只有
 //! 「exit status 1」，原因落在可被整体丢弃的 stderr 里）；子进程的输出逐行带上时间戳走过程日志
@@ -16,12 +16,15 @@
 //! 这台开发机上没有光驱：枚举 / 校验 / 镜像制作都实测过，「真的刻进去」这一步没有硬件可验。
 
 pub mod master;
+mod staging;
 
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod unsupported;
 
 use std::path::Path;
@@ -131,29 +134,50 @@ const IMAGE_EXTENSIONS: &[&str] = &[".iso", ".img", ".bin"];
 struct Backend {
     list_devices: fn() -> Result<Vec<BurnDevice>, String>,
     burn_image: fn(&BurnJob<'_>, &Log) -> Result<(), String>,
+    /// 可选：直接把数据输入多区段续刻到已有会话的可追加光盘（返回 `Ok(None)` 时回落到常规制镜刻录）
+    burn_append: Option<fn(&AppendJob<'_>, &Log) -> Result<Option<BurnOutcome>, String>>,
 }
 
 #[cfg(target_os = "macos")]
 const BACKEND: Backend = Backend {
     list_devices: macos::list_devices,
     burn_image: macos::burn_image,
+    burn_append: None,
 };
 
 #[cfg(target_os = "linux")]
 const BACKEND: Backend = Backend {
     list_devices: linux::list_devices,
     burn_image: linux::burn_image,
+    burn_append: None,
 };
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(target_os = "windows")]
+const BACKEND: Backend = Backend {
+    list_devices: windows::list_devices,
+    burn_image: windows::burn_image,
+    burn_append: Some(windows::burn_append),
+};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const BACKEND: Backend = Backend {
     list_devices: unsupported::list_devices,
     burn_image: unsupported::burn_image,
+    burn_append: None,
 };
 
-/// 交给平台引擎的一次刻录
+/// 交给平台引擎的一次镜像刻录
 struct BurnJob<'a> {
     image_path: &'a Path,
+    flags: &'a BurnFlags,
+    device: &'a BurnDevice,
+}
+
+/// 交给平台引擎的一次多区段续刻（把新增文件 / 目录直接追加到可追加光盘的现有会话）
+struct AppendJob<'a> {
+    inputs: &'a [String],
+    volume_id: Option<&'a str>,
+    temp_dir: &'a str,
     flags: &'a BurnFlags,
     device: &'a BurnDevice,
 }
@@ -184,14 +208,22 @@ pub fn burn(
 /// [`burn`] 的本体，引擎由调用方给（单测换成一个不碰硬件的假引擎）
 fn burn_with(
     backend: &Backend,
-    inputs: &[String],
+    raw_inputs: &[String],
     flags: &BurnFlags,
     temp_dir: &str,
     log: &Log,
 ) -> Result<BurnOutcome, String> {
-    if inputs.is_empty() {
+    if raw_inputs.is_empty() {
         return Err("没有要刻录的输入".to_string());
     }
+    let mut normalized_inputs = Vec::with_capacity(raw_inputs.len());
+    for raw in raw_inputs {
+        match crate::contract::gopath::resolve_smb_uri(raw)? {
+            Some(mapped) => normalized_inputs.push(mapped),
+            None => normalized_inputs.push(raw.clone()),
+        }
+    }
+    let inputs = normalized_inputs.as_slice();
     let source = classify_inputs(inputs)?;
     if flags.mode == BurnMode::Live {
         return Err(LIVE_MODE.to_string());
@@ -213,8 +245,23 @@ fn burn_with(
                     )
                 })?
                 .len();
+            // 网络共享上的现成镜像先完整缓存到本机临时目录再开激光，杜绝网络抖动断流废盘
+            let staged_guard = if crate::contract::gopath::is_network_path(Path::new(&path)) {
+                Some(staging::stage_network_image(
+                    Path::new(&path),
+                    size_bytes,
+                    temp_dir,
+                    log,
+                )?)
+            } else {
+                None
+            };
+            let burn_target = match &staged_guard {
+                Some(staged) => staged.path(),
+                None => Path::new(&path),
+            };
             let job = BurnJob {
-                image_path: Path::new(&path),
+                image_path: burn_target,
                 flags,
                 device,
             };
@@ -228,6 +275,21 @@ fn burn_with(
             })
         }
         InputSource::Data => {
+            if device.status == "appendable"
+                && !flags.blank
+                && let Some(burn_append) = backend.burn_append
+            {
+                let append_job = AppendJob {
+                    inputs,
+                    volume_id: flags.volume_id.as_deref(),
+                    temp_dir,
+                    flags,
+                    device,
+                };
+                if let Some(outcome) = burn_append(&append_job, log)? {
+                    return Ok(outcome);
+                }
+            }
             let volume = resolve_volume_id(inputs, flags);
             if let Some(original) = volume.changed_from {
                 crate::contract::emit_log(
@@ -338,8 +400,18 @@ fn resolve_volume_id(inputs: &[String], flags: &BurnFlags) -> VolumeId {
         } else {
             crate::contract::gopath::dir(&inputs[0])
         };
+        let raw_leaf = crate::contract::gopath::base(&named_dir);
+        let candidate_label = if raw_leaf.is_empty()
+            || raw_leaf == "."
+            || raw_leaf == "/"
+            || raw_leaf == "\\"
+        {
+            crate::contract::gopath::unc_share_name(&named_dir).unwrap_or(&raw_leaf)
+        } else {
+            &raw_leaf
+        };
         return VolumeId {
-            id: sanitize_volume_id(&crate::contract::gopath::base(&named_dir)),
+            id: sanitize_volume_id(candidate_label),
             changed_from: None,
         };
     };
@@ -473,6 +545,7 @@ mod tests {
         let backend = Backend {
             list_devices: fake_list_devices,
             burn_image: fake_burn_image,
+            burn_append: None,
         };
         let burn = |inputs: &[&str], flags: &BurnFlags| {
             burn_with(&backend, &owned(inputs), flags, &temp_dir, &log)
@@ -710,5 +783,85 @@ mod tests {
             select_device(&[device], 5).unwrap_err(),
             "--device 5 超出范围（共 1 台，见 zpack burn devices）"
         );
+    }
+
+    /// 可追加光盘优先走 `burn_append` 续刻（不生成临时 ISO）；`--blank` 或返回 `Ok(None)` 时回落常规制镜
+    #[test]
+    fn appendable_disc_routes_through_append_hook() {
+        static APPEND_CALLS: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        static APPEND_RETURN_NONE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
+        fn fake_appendable_list() -> Result<Vec<BurnDevice>, String> {
+            let mut dev = fake_device(0);
+            dev.status = "appendable".to_string();
+            Ok(vec![dev])
+        }
+
+        fn fake_burn_append(job: &AppendJob<'_>, _log: &Log) -> Result<Option<BurnOutcome>, String> {
+            APPEND_CALLS
+                .lock()
+                .expect("续刻锁")
+                .push(job.inputs.to_vec());
+            if APPEND_RETURN_NONE.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(None);
+            }
+            Ok(Some(BurnOutcome {
+                image: "imapi2-session:E:\\".to_string(),
+                size_bytes: 4096,
+                mode: job.flags.mode,
+                close: job.flags.close,
+                blank: job.flags.blank,
+            }))
+        }
+
+        fn fake_noop_image(_job: &BurnJob<'_>, _log: &Log) -> Result<(), String> {
+            Ok(())
+        }
+
+        let scratch =
+            std::env::temp_dir().join(format!("zpack-burn-append-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).expect("建目录");
+        let file = scratch.join("note.txt");
+        std::fs::write(&file, "hello").expect("写文件");
+        let file_text = file.to_string_lossy().into_owned();
+        let temp_dir = scratch.join("tmp").to_string_lossy().into_owned();
+
+        let log: Log = Arc::new(|_| {});
+        let backend = Backend {
+            list_devices: fake_appendable_list,
+            burn_image: fake_noop_image,
+            burn_append: Some(fake_burn_append),
+        };
+
+        // 1) appendable 且未带 --blank：直走 burn_append，不建临时目录
+        let outcome = burn_with(&backend, &[file_text.clone()], &BurnFlags::default(), &temp_dir, &log)
+            .expect("续刻成功");
+        assert_eq!(outcome.image, "imapi2-session:E:\\");
+        assert_eq!(outcome.size_bytes, 4096);
+        assert!(!Path::new(&temp_dir).exists(), "直走续刻不应创建临时镜像目录");
+        assert_eq!(APPEND_CALLS.lock().expect("续刻锁").len(), 1);
+
+        // 2) 带 --blank 时跳过 burn_append，走常规制镜刻录
+        let blank_flags = BurnFlags {
+            blank: true,
+            ..Default::default()
+        };
+        let outcome = burn_with(&backend, &[file_text.clone()], &blank_flags, &temp_dir, &log)
+            .expect("擦除重写成功");
+        assert!(outcome.image.starts_with(&temp_dir));
+        assert_eq!(APPEND_CALLS.lock().expect("续刻锁").len(), 1);
+
+        // 3) burn_append 返回 Ok(None) 时自动回落常规制镜刻录
+        APPEND_RETURN_NONE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let outcome = burn_with(&backend, &[file_text], &BurnFlags::default(), &temp_dir, &log)
+            .expect("回落制镜成功");
+        assert!(outcome.image.starts_with(&temp_dir));
+        assert_eq!(APPEND_CALLS.lock().expect("续刻锁").len(), 2);
+
+        APPEND_CALLS.lock().expect("续刻锁").clear();
+        APPEND_RETURN_NONE.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -69,7 +69,7 @@ impl ArchiveState {
 
     /// 选定归档并请引擎列内容。换归档就把密码、筛选词与上一档的校验结论重置
     pub fn set_archive(&self, path: String) {
-        let path = path.trim_end_matches('/').to_owned();
+        let path = crate::paths::trim_trailing_separator(&path).to_owned();
         if path.is_empty() || path == "/" {
             return;
         }

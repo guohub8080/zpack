@@ -13,6 +13,7 @@ use nsh_longbridge::{
 use crate::ui::colors;
 use crate::ui::icons::Icon;
 use crate::ui::parts::{self, BODY_SIZE, SIZE_LABEL_SIZE};
+use crate::ui::scale::{self, sp, st};
 use crate::ui::toolkit;
 
 /// 段选「密码」的下标；两个名字
@@ -381,7 +382,9 @@ fn length_select(state: RandomState) -> impl IntoElement {
             }
         })
         .accessibility_label("长度")
-        .app_class(Some(format!("min-w-[{LENGTH_MIN_WIDTH:.0}px]").into()))
+        .app_class(Some(
+            format!("min-w-[{:.0}px]", scale::f(LENGTH_MIN_WIDTH)).into(),
+        ))
 }
 
 /// UUID 的形态下拉
@@ -410,7 +413,9 @@ fn uuid_row(state: RandomState) -> impl IntoElement {
                 }
             })
             .accessibility_label("格式")
-            .app_class(Some(format!("min-w-[{FORMAT_MIN_WIDTH:.0}px]").into())),
+            .app_class(Some(
+                format!("min-w-[{:.0}px]", scale::f(FORMAT_MIN_WIDTH)).into(),
+            )),
     )
 }
 
@@ -418,7 +423,7 @@ fn uuid_row(state: RandomState) -> impl IntoElement {
 fn charset_menu(state: RandomState) -> impl IntoElement {
     let mut menu = dropdown_menu()
         .trigger(charset_trigger(state))
-        .content_class(format!("w-[{MENU_WIDTH:.0}px]"));
+        .content_class(format!("w-[{:.0}px]", scale::f(MENU_WIDTH)));
     for (index, charset) in CHARSETS.iter().enumerate() {
         menu = menu.child(menu_check(state, index, charset.title, charset.hint));
     }
@@ -459,29 +464,32 @@ fn menu_check(
 fn mono_hint(hint: &str) -> AnyElement {
     text(hint.to_owned())
         .font_family(crate::assets::MONO)
-        .text_size(px(SIZE_LABEL_SIZE))
+        .text_size(st(SIZE_LABEL_SIZE))
         .text_color(colors::text_muted())
         .into_element()
 }
 
 /// 字符集下拉的触发器：摘要（没勾是灰色的「未选择」）+ 下箭头；占满控位、封顶，长了在框里截断
 fn charset_trigger(state: RandomState) -> impl IntoElement {
+    let max_w = scale::f(CHARSET_MAX_WIDTH);
+    let radius = scale::f(CONTROL_RADIUS);
+    let pad_x = scale::f(CONTROL_PADDING_X);
     button()
         .variant(ButtonVariant::Outline)
         .accessibility_label("字符集")
         .app_class(Some(
             format!(
-                "w-full max-w-[{CHARSET_MAX_WIDTH:.0}px] justify-start cursor-pointer rounded-[{CONTROL_RADIUS:.0}px] px-[{CONTROL_PADDING_X:.0}px]"
+                "w-full max-w-[{max_w:.0}px] justify-start cursor-pointer rounded-[{radius:.0}px] px-[{pad_x:.0}px]"
             )
             .into(),
         ))
-        .h(px(CONTROL_HEIGHT))
+        .h(sp(CONTROL_HEIGHT))
         .bg(colors::surface())
         .hover(|style| style.bg(colors::surface_hover()))
         .active(|style| style.bg(parts::pressed_shade()))
         .child(
             text(move || summary(&state.selection.get()))
-                .text_size(px(BODY_SIZE))
+                .text_size(st(BODY_SIZE))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(move || {
                     if state.selection.with(any_selected) {
@@ -496,7 +504,7 @@ fn charset_trigger(state: RandomState) -> impl IntoElement {
         .child(
             Icon::ChevronDown
                 .view()
-                .size(px(CHEVRON_SIZE))
+                .size(sp(CHEVRON_SIZE))
                 .text_color(colors::text_muted()),
         )
 }
@@ -504,18 +512,18 @@ fn charset_trigger(state: RandomState) -> impl IntoElement {
 /// 结果框：等宽字的结果 + 复制钮
 fn result_box(state: RandomState) -> impl IntoElement {
     parts::card()
-        .mt(px(FEEDBACK_TOP))
-        .px(px(RESULT_PAD_X))
-        .py(px(RESULT_PAD_Y))
+        .mt(sp(FEEDBACK_TOP))
+        .px(sp(RESULT_PAD_X))
+        .py(sp(RESULT_PAD_Y))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(RESULT_GAP))
+                .gap(sp(RESULT_GAP))
                 .child(
                     text(move || state.output.get())
                         .font_family(crate::assets::MONO)
-                        .text_size(px(BODY_SIZE))
+                        .text_size(st(BODY_SIZE))
                         .flex_1()
                         .min_w(px(0.0)),
                 )

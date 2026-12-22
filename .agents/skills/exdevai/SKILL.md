@@ -21,10 +21,10 @@ description: 多 AI 工程协作与治理 CLI。接手工单、改动代码、�
 
 ## 个人踩坑库（按需查阅，不要全量读）
 
-1. 开工或遇到陌生报错时先 `exdevai knowledgebase index`：一张极省 token 的 `id | title | tags` 目录；
+1. 开工或遇到陌生报错时先 `exdevai knowledgebase index`：默认合并内置共享卡与本机 `~/.exdevai/knowledgebase`（同 `id` 本机覆盖，加 `--local-only` 只看本机），输出极省 token 的 `id | title | tags` 目录；
 2. 用 1~3 个关键词 `exdevai knowledgebase search <keyword...>`，只对命中的卡 `exdevai knowledgebase show <id>` 读全文；
 3. `tags` 只是语义线索：由你结合当前上下文判断是否适用，并与已安装的语言类 Skill（如 `golang-*`、`rust-best-practices`）互相印证；
-4. 踩到**换一个项目仍然成立**的通用新坑，用 `exdevai knowledgebase add --title "…" --tags "a,b" --body "现象 / 根因 / 避坑做法"` 投递；默认进 `inbox/` 待人工审阅，不要用 `--direct` 直写主库；
+4. 踩到**换一个项目仍然成立**的通用新坑，用 `exdevai knowledgebase add --title "…" --tags "a,b" --body "现象 / 根因 / 避坑做法"` 投递到本机 `inbox/` 待人工审阅（不要用 `--direct` 直写）；确需全端共享时，由人类手动执行 `exdevai knowledgebase publish [--inbox] <id>` 一键过安检上传共享库（AI 严禁擅自执行 `publish`）；
 5. 项目局部坑不要入库，写进该项目的 `AGENTS.md`。
 
 ## 铁律

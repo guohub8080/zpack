@@ -15,6 +15,7 @@ publish = false
 name = "zpack_gui"
 
 [dependencies]
+zpack-gui-engine = { path = "../rust-gui-engine" }
 # NSH：与本机 nsh CLI（longbridge/tap/nsh）同一个版本——版本对不上是构建问题，不靠钉版本绕。
 # svg = 矢量图标（resvg）；nsh-core 没有缺省特性
 nsh-core = { version = "0.9.0", features = ["svg"] }
@@ -29,6 +30,8 @@ log = "0.4"
 env_logger = "0.11"
 # 引擎子进程的读线程把结果送回界面线程用的通道（信号不是 Send，只能这样过线程）
 tokio = { version = "1", default-features = false, features = ["sync"] }
+# 跨平台 file:// URI 解析与生成（Cargo.lock 已有 2.5.9，零新增依赖；严禁手写 strip_prefix("file://")）
+url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 nsh-platform-macos = { version = "0.9.0", default-features = false, features = ["svg"] }
@@ -44,6 +47,7 @@ nsh-platform-windows = { version = "0.9.0", default-features = false, features =
 libc = "0.2"
 
 [dev-dependencies]
+zpack-gui-engine = { path = "../rust-gui-engine", features = ["test-support"] }
 # 无头引擎：不开真窗口，经屏幕上的文字与选择器驱动界面（nsh-platform-macos 另给真字体度量）
 nsh-engine = { version = "0.9.0", default-features = false }
 nsh-testing = { version = "0.9.0", default-features = false }

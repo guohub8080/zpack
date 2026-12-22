@@ -24,10 +24,22 @@
 //! 对结构体布局（AVFrame / AVCodecContext 上百个字段），错一个就是内存破坏——不值得。
 
 use std::ffi::CString;
+use std::path::{Path, PathBuf};
 
-/// 这个平台没有对应静态库时的对外文案
+/// 开发期外置 ffmpeg 路径环境变量（可填可执行文件路径或所在目录）
+pub const FFMPEG_PATH_ENV: &str = "ZPACK_FFMPEG";
+
+/// 开发期外置 ffprobe 路径环境变量（可填可执行文件路径或所在目录）
+pub const FFPROBE_PATH_ENV: &str = "ZPACK_FFPROBE";
+
+/// 开发期外置 ffmpeg / ffprobe 共用目录环境变量
+pub const FFMPEG_DIR_ENV: &str = "ZPACK_FFMPEG_DIR";
+
+/// 这个平台没有对应静态库且未找到外置回退工具时的对外文案
 pub fn needs_full_build_text(tool_name: &str) -> String {
-    format!("zpack {tool_name} 需完整版（本平台的 ffmpeg 静态产线尚未接入）")
+    format!(
+        "zpack {tool_name} 需完整版（本平台未静态内嵌 {tool_name}，也未在 PATH / {FFMPEG_DIR_ENV} 找到外置 {tool_name}）"
+    )
 }
 
 /// 内置的两个命令行工具
@@ -38,11 +50,61 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// 它的对象库在不在
-    pub fn available(self) -> bool {
+    /// 是否已在编译期静态内嵌该工具的对象库（完整版）
+    pub fn builtin_available(self) -> bool {
         match self {
             Tool::Ffmpeg => cfg!(has_ffmpeg_cli),
             Tool::Ffprobe => cfg!(has_ffprobe_cli),
+        }
+    }
+
+    /// 静态内嵌或开发期外置回退任一可用即返回 true
+    pub fn available(self) -> bool {
+        self.builtin_available() || self.resolve_external().is_some()
+    }
+
+    /// 当未静态内嵌时，按优先级查找本机外置可执行文件：
+    /// 1. 专属环境变量（`ZPACK_FFMPEG` / `ZPACK_FFPROBE`，支持文件或目录）
+    /// 2. 共用目录环境变量（`ZPACK_FFMPEG_DIR`）
+    /// 3. 另一工具环境变量指向文件的同级目录（只设了 `ZPACK_FFMPEG` 时顺手找同目录 `ffprobe`）
+    /// 4. 当前可执行文件同级目录（如把 `ffmpeg.exe` 放在 `zpack.exe` 旁）
+    /// 5. 系统 `PATH`
+    ///
+    /// 静态完整版永远返回 `None`，确保完整版绝不意外回退到外置二进制。
+    pub fn resolve_external(self) -> Option<PathBuf> {
+        if self.builtin_available() {
+            return None;
+        }
+        let names = self.executable_names();
+        let (own_env, sibling_env) = match self {
+            Tool::Ffmpeg => (FFMPEG_PATH_ENV, FFPROBE_PATH_ENV),
+            Tool::Ffprobe => (FFPROBE_PATH_ENV, FFMPEG_PATH_ENV),
+        };
+        if let Some(found) = resolve_from_env_entry(own_env, names) {
+            return Some(found);
+        }
+        if let Some(found) = resolve_from_env_dir(FFMPEG_DIR_ENV, names) {
+            return Some(found);
+        }
+        if let Some(found) = resolve_from_sibling_env(sibling_env, names) {
+            return Some(found);
+        }
+        if let Ok(exe_path) = std::env::current_exe()
+            && let Some(exe_dir) = exe_path.parent()
+            && let Some(found) = find_in_dir(exe_dir, names)
+        {
+            return Some(found);
+        }
+        crate::office::process::find_on_path(names).map(PathBuf::from)
+    }
+
+    /// 当前宿主平台下外置二进制候选文件名
+    fn executable_names(self) -> &'static [&'static str] {
+        match (self, cfg!(windows)) {
+            (Tool::Ffmpeg, true) => &["ffmpeg.exe", "ffmpeg"],
+            (Tool::Ffmpeg, false) => &["ffmpeg"],
+            (Tool::Ffprobe, true) => &["ffprobe.exe", "ffprobe"],
+            (Tool::Ffprobe, false) => &["ffprobe"],
         }
     }
 
@@ -73,14 +135,78 @@ impl Tool {
     }
 }
 
-/// ffmpeg CLI 的对象库在不在
+fn find_in_dir(dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    names.iter().find_map(|name| {
+        let candidate = dir.join(name);
+        candidate.is_file().then_some(candidate)
+    })
+}
+
+fn resolve_from_env_entry(env_name: &str, names: &[&str]) -> Option<PathBuf> {
+    let raw = std::env::var(env_name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_file() {
+        return Some(path);
+    }
+    if path.is_dir() {
+        return find_in_dir(&path, names);
+    }
+    None
+}
+
+fn resolve_from_env_dir(env_name: &str, names: &[&str]) -> Option<PathBuf> {
+    let raw = std::env::var(env_name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(trimmed);
+    if dir.is_dir() {
+        return find_in_dir(&dir, names);
+    }
+    None
+}
+
+fn resolve_from_sibling_env(env_name: &str, names: &[&str]) -> Option<PathBuf> {
+    let raw = std::env::var(env_name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    let dir = if path.is_dir() {
+        path.as_path()
+    } else {
+        path.parent()?
+    };
+    find_in_dir(dir, names)
+}
+
+/// ffmpeg CLI 是否可用（静态内嵌或外置回退）
 pub fn ffmpeg_available() -> bool {
     Tool::Ffmpeg.available()
 }
 
-/// 进程内直调一次：stdio 原样，返回退出码。对象库不在时返回 None（调用方报「需完整版」）
+/// 进程内直调一次（静态完整版）或透传到外置回退工具（开发期）：stdio 原样，返回退出码。
+/// 两者均不可用时返回 None（调用方报「需完整版」）
 pub fn run_once(tool: Tool, args: &[CString]) -> Option<i32> {
-    tool.available().then(|| engine::run_once(tool, args))
+    if tool.builtin_available() {
+        return Some(engine::run_once(tool, args));
+    }
+    let external_bin = tool.resolve_external()?;
+    let str_args: Vec<&str> = args
+        .iter()
+        .filter_map(|arg| arg.to_str().ok())
+        .collect();
+    let status = std::process::Command::new(external_bin)
+        .args(&str_args)
+        .status()
+        .ok()?;
+    Some(status.code().unwrap_or(1))
 }
 
 #[cfg(any(has_ffmpeg_cli, has_ffprobe_cli))]
@@ -198,7 +324,7 @@ mod engine {
     }
 }
 
-#[cfg(all(test, any(has_ffmpeg_cli, has_ffprobe_cli)))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -213,5 +339,20 @@ mod tests {
         }
         assert_eq!(Tool::from_internal_command("ffmpeg"), None);
         assert_eq!(Tool::from_internal_command("__ffprob"), None);
+    }
+
+    #[test]
+    fn find_in_dir_prefers_matching_executable_name() {
+        let dir = std::env::temp_dir().join(format!("zpack-ffmpeg-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let fake_ffmpeg = dir.join("ffmpeg.exe");
+        std::fs::write(&fake_ffmpeg, b"stub").expect("写桩文件");
+
+        let found = find_in_dir(&dir, &["ffmpeg.exe", "ffmpeg"]);
+        assert_eq!(found, Some(fake_ffmpeg));
+        assert!(needs_full_build_text("ffmpeg").contains(FFMPEG_DIR_ENV));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

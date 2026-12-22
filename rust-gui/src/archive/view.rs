@@ -18,6 +18,7 @@ use crate::ui::entry_row::standalone_row;
 use crate::ui::fields;
 use crate::ui::icons::{Art, Icon};
 use crate::ui::parts;
+use crate::ui::scale::{self, sp, st};
 
 /// 归档卡的上距
 const CARD_TOP: f32 = 12.0;
@@ -143,7 +144,7 @@ fn form(state: ArchiveState) -> impl IntoElement {
 /// 归档卡。换了归档整行重做——悬停的动画值是这一行自己的，不能留给下一档
 fn archive_card(state: ArchiveState) -> impl IntoElement {
     parts::card()
-        .mt(px(CARD_TOP))
+        .mt(sp(CARD_TOP))
         .overflow_hidden()
         .child(dynamic(move || {
             let archive = state.archive.get();
@@ -174,7 +175,7 @@ fn probe_row(state: ArchiveState) -> impl IntoElement {
         Some(listing) => listing.text(),
         None => READING.to_owned(),
     })
-    .text_size(px(parts::BODY_SIZE))
+    .text_size(st(parts::BODY_SIZE))
     .text_color(move || {
         match state.listing.with(|listing| {
             listing
@@ -185,7 +186,7 @@ fn probe_row(state: ArchiveState) -> impl IntoElement {
             false => colors::text_muted(),
         }
     })
-    .mt(px(PROBE_TOP))
+    .mt(sp(PROBE_TOP))
 }
 
 /// 校验行：「校验归档」钮 + 这一刻的结论（校验中 / 全部通过 / 没通过）
@@ -193,8 +194,8 @@ fn check_row(state: ArchiveState) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(CHECK_GAP))
-        .mt(px(CHECK_TOP))
+        .gap(sp(CHECK_GAP))
+        .mt(sp(CHECK_TOP))
         .child(check_button(state))
         .child(dynamic(move || status_line(state)))
 }
@@ -203,13 +204,16 @@ fn check_row(state: ArchiveState) -> impl IntoElement {
 /// 置灰才看得出变化
 fn check_button(state: ArchiveState) -> impl IntoElement {
     let running = move || state.check.with_untracked(|check| check.is_running());
+    let height = scale::f(CHECK_BUTTON_HEIGHT);
+    let radius = scale::f(CHECK_BUTTON_RADIUS);
+    let pad_x = scale::f(CHECK_BUTTON_PAD_X);
     button()
         .variant(ButtonVariant::Outline)
         .disabled(move || state.check.with(|check| check.is_running()))
         .on_press(move |_: &_| state.run_check())
         .app_class(Some(
             format!(
-                "h-[{CHECK_BUTTON_HEIGHT:.0}px] shrink-0 cursor-pointer rounded-[{CHECK_BUTTON_RADIUS:.0}px] px-[{CHECK_BUTTON_PAD_X:.0}px]"
+                "h-[{height:.0}px] shrink-0 cursor-pointer rounded-[{radius:.0}px] px-[{pad_x:.0}px]"
             )
             .into(),
         ))
@@ -230,7 +234,7 @@ fn check_button(state: ArchiveState) -> impl IntoElement {
         .disabled_style(|style| style.opacity(1.0).text_color(colors::text_muted()))
         .child(
             text(CHECK_LABEL)
-                .text_size(px(parts::BODY_SIZE))
+                .text_size(st(parts::BODY_SIZE))
                 .font_weight(FontWeight::NORMAL),
         )
 }
@@ -250,13 +254,13 @@ fn status_line(state: ArchiveState) -> AnyElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(STATUS_GAP))
+        .gap(sp(STATUS_GAP))
         .flex_1()
         .min_w(px(0.0))
         .children(art.map(|art| art.view(STATUS_ART_SIZE)))
         .child(
             text(message)
-                .text_size(px(parts::BODY_SIZE))
+                .text_size(st(parts::BODY_SIZE))
                 .text_color(ink)
                 .flex_1()
                 .min_w(px(0.0)),
@@ -271,8 +275,8 @@ fn failure_lines(state: ArchiveState) -> impl IntoElement {
             return view().into_element();
         };
         view()
-            .mt(px(FAILURE_TOP))
-            .gap(px(FAILURE_GAP))
+            .mt(sp(FAILURE_TOP))
+            .gap(sp(FAILURE_GAP))
             .children(
                 failures
                     .iter()
@@ -282,7 +286,7 @@ fn failure_lines(state: ArchiveState) -> impl IntoElement {
             )
             .children(plan::unshown_failures(&failures).map(|note| {
                 text(note)
-                    .text_size(px(parts::SIZE_LABEL_SIZE))
+                    .text_size(st(parts::SIZE_LABEL_SIZE))
                     .text_color(colors::text_muted())
             }))
             .into_element()
@@ -292,7 +296,7 @@ fn failure_lines(state: ArchiveState) -> impl IntoElement {
 /// 一句会换行的 12 号字
 fn failure_line(failure: String, ink: AdaptiveColor) -> impl IntoElement {
     text(failure)
-        .text_size(px(parts::SIZE_LABEL_SIZE))
+        .text_size(st(parts::SIZE_LABEL_SIZE))
         .text_color(ink)
 }
 
@@ -305,8 +309,8 @@ fn params(state: ArchiveState) -> impl IntoElement {
     });
     let listing = state.listing;
     view()
-        .mt(px(PARAMS_TOP))
-        .gap(px(PARAM_ROW_GAP))
+        .mt(sp(PARAMS_TOP))
+        .gap(sp(PARAM_ROW_GAP))
         .child(parts::setting_row_with(
             "归档密码",
             move || password_hint.get().to_owned(),
@@ -369,15 +373,15 @@ fn contents(state: ArchiveState) -> impl IntoElement {
         }) else {
             return view().into_element();
         };
-        let mut card = parts::card().mt(px(LIST_TOP)).overflow_hidden().child(
+        let mut card = parts::card().mt(sp(LIST_TOP)).overflow_hidden().child(
             view()
                 .flex_row()
                 .items_center()
-                .py(px(HEADER_PAD_Y))
-                .px(px(HEADER_PAD_X))
+                .py(sp(HEADER_PAD_Y))
+                .px(sp(HEADER_PAD_X))
                 .border_b_1()
                 .border_color(colors::border())
-                .child(text(plan::header(&visible, total, &query)).text_size(px(parts::BODY_SIZE))),
+                .child(text(plan::header(&visible, total, &query)).text_size(st(parts::BODY_SIZE))),
         );
         if visible.rows.is_empty() {
             let note = if query.trim().is_empty() {
@@ -388,10 +392,10 @@ fn contents(state: ArchiveState) -> impl IntoElement {
             return card
                 .child(
                     text(note)
-                        .text_size(px(parts::BODY_SIZE))
+                        .text_size(st(parts::BODY_SIZE))
                         .text_color(colors::text_muted())
-                        .py(px(ROW_PAD_Y))
-                        .px(px(ROW_PAD_X)),
+                        .py(sp(ROW_PAD_Y))
+                        .px(sp(ROW_PAD_X)),
                 )
                 .into_element();
         }
@@ -401,10 +405,10 @@ fn contents(state: ArchiveState) -> impl IntoElement {
         }
         card.children(plan::footnote(&visible, &query).map(|note| {
             text(note)
-                .text_size(px(parts::SIZE_LABEL_SIZE))
+                .text_size(st(parts::SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted())
-                .py(px(ROW_PAD_Y))
-                .px(px(ROW_PAD_X))
+                .py(sp(ROW_PAD_Y))
+                .px(sp(ROW_PAD_X))
         }))
         .into_element()
     }))
@@ -418,9 +422,9 @@ fn content_row(entry: &plan::Entry, last: bool) -> AnyElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(ROW_GAP))
-        .py(px(ROW_PAD_Y))
-        .px(px(ROW_PAD_X))
+        .gap(sp(ROW_GAP))
+        .py(sp(ROW_PAD_Y))
+        .px(sp(ROW_PAD_X))
         .style_when(
             move || !last,
             |style| style.border_b_1().border_color(colors::border()),
@@ -428,20 +432,20 @@ fn content_row(entry: &plan::Entry, last: bool) -> AnyElement {
         .child(art.view(ROW_ART_SIZE))
         .child(
             text(entry.label())
-                .text_size(px(parts::BODY_SIZE))
+                .text_size(st(parts::BODY_SIZE))
                 .flex_1()
                 .min_w(px(0.0)),
         )
         .children(encrypted.then(|| {
             Icon::Lock
                 .view()
-                .size(px(LOCK_SIZE))
+                .size(sp(LOCK_SIZE))
                 .text_color(colors::text_muted())
         }))
         .child(
             text(entry.size_label())
                 .font_family(crate::assets::MONO)
-                .text_size(px(parts::SIZE_LABEL_SIZE))
+                .text_size(st(parts::SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted())
                 .flex_none(),
         )

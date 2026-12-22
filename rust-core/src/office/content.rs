@@ -12,8 +12,11 @@ use super::Request;
 /// OLE2 复合文档魔数
 const OLE2_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
-/// zip 包魔数（OOXML 文档就是个 zip 包）
+/// zip 包魔数（OOXML / ODF 文档就是个 zip 包）
 const PACKAGE_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
+
+/// RTF 文档魔数
+const RTF_MAGIC: [u8; 5] = *b"{\\rtf";
 
 /// WPS 别名文件的魔数不对
 const NOT_MODERN_WPS: &str =
@@ -27,8 +30,9 @@ pub(super) fn check_magic(input: &str, request: &Request) -> Result<(), String> 
         .read(&mut magic)
         .map_err(|read_err| read_failure(&read_err))?;
     let is_ole2 = read_len == magic.len() && magic == OLE2_MAGIC;
-    let is_package = !request.alias && magic[..4] == PACKAGE_MAGIC;
-    if is_ole2 || is_package {
+    let is_package = !request.alias && read_len >= 4 && magic[..4] == PACKAGE_MAGIC;
+    let is_rtf = request.input_extension == ".rtf" && read_len >= 5 && magic[..5] == RTF_MAGIC;
+    if is_ole2 || is_package || is_rtf {
         return Ok(());
     }
     if request.alias {

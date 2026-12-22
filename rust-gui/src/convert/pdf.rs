@@ -266,7 +266,7 @@ pub(crate) fn merge_page() -> impl IntoElement {
 /// 清单卡：可拖拽排序（合并顺序跟着走）
 fn list_card(state: PdfMergeState, count: Memo<usize>) -> impl IntoElement {
     parts::card()
-        .mt(px(LIST_TOP))
+        .mt(crate::ui::scale::sp(LIST_TOP))
         .overflow_hidden()
         .child(reorder_list(
             state.inputs,
@@ -831,18 +831,20 @@ fn custom_size_row(state: PdfResizeState, issue: Memo<String>) -> impl IntoEleme
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(crate::ui::scale::sp(8.0))
                 .child(
                     input()
                         .value(move || Some(state.width.get().into()))
                         .on_change(move |text: &String| state.width.set(text.clone()))
                         .placeholder(WIDTH_PLACEHOLDER)
                         .accessibility_label("宽（毫米）")
-                        .app_class(Some(format!("w-[{DIMENSION_WIDTH:.0}px]").into())),
+                        .app_class(Some(
+                            format!("w-[{:.0}px]", crate::ui::scale::f(DIMENSION_WIDTH)).into(),
+                        )),
                 )
                 .child(
                     text("×")
-                        .text_size(px(parts::BODY_SIZE))
+                        .text_size(crate::ui::scale::st(parts::BODY_SIZE))
                         .text_color(crate::ui::colors::text_muted()),
                 )
                 .child(
@@ -851,7 +853,9 @@ fn custom_size_row(state: PdfResizeState, issue: Memo<String>) -> impl IntoEleme
                         .on_change(move |text: &String| state.height.set(text.clone()))
                         .placeholder(HEIGHT_PLACEHOLDER)
                         .accessibility_label("高（毫米）")
-                        .app_class(Some(format!("w-[{DIMENSION_WIDTH:.0}px]").into())),
+                        .app_class(Some(
+                            format!("w-[{:.0}px]", crate::ui::scale::f(DIMENSION_WIDTH)).into(),
+                        )),
                 ),
         ),
     )

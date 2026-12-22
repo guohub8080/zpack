@@ -6,6 +6,8 @@
 //! （Go 的 `pdf info x.pdf --quiet` 照样打元信息那一行）；失败时只清这次调用自己造出来的半成品
 //! （Go 无条件删输出：合并一失败，同名的旧文件就没了）；错误文案是中文要点，不是库里的英文 internals。
 
+use std::path::Path;
+
 use crate::contract::Hooks;
 use crate::contract::Outcome;
 use crate::contract::args;
@@ -17,7 +19,29 @@ use super::filecmd::{
 };
 
 /// 没给子命令、或子命令不认识时的用法提示
-const USAGE_TEXT: &str = "用法: pdf merge <1.pdf 2.pdf [3.pdf...]> <输出.pdf>\n或: pdf extract <输入.pdf> [--pages 1-3,5,8-] [--output 输出.pdf]\n或: pdf rotate-left|rotate-right|rotate-180 <输入.pdf> [--pages 1-3] [--output 输出.pdf]\n或: pdf info <输入.pdf>";
+const USAGE_TEXT: &str = "用法: pdf merge <1.pdf 2.pdf [3.pdf...]> <输出.pdf>\n或: pdf extract <输入.pdf> [--pages 1-3,5,8-] [--output 输出.pdf]\n或: pdf split <输入.pdf> [--every 1] [--output-dir 目录]\n或: pdf reorder <输入.pdf> --pages 3,1,2 [--output 输出.pdf]\n或: pdf rotate-left|rotate-right|rotate-180|mirror <输入.pdf> [--pages 1-3] [--output 输出.pdf]\n或: pdf from-images <图1> [图2...] <输出.pdf> [--size auto|a4|a4l|letter] [--margin 0] [--quality 90]\n或: pdf compress <输入.pdf> [输出.pdf] [--quality 75] [--no-reencode] [--output 输出.pdf]\n或: pdf encrypt <输入.pdf> [输出.pdf] --user-password <密码> [--owner-password <密码>] [--output 输出.pdf]\n或: pdf decrypt <输入.pdf> [输出.pdf] --password <密码> [--output 输出.pdf]\n或: pdf to-text <输入.pdf> [--pages 1-3] [--preview] [--output 输出.txt]\n或: pdf info <输入.pdf>";
+
+/// split 的用法
+const SPLIT_USAGE_TEXT: &str =
+    "用法: pdf split <输入.pdf> [--every 1] [--output-dir 输出目录]\n按每 N 页拆分为多个独立 PDF（缺省 --every 1 每页一份；缺省目录=同目录 <名>-split）";
+
+/// from-images 的用法
+const FROM_IMAGES_USAGE_TEXT: &str = "用法: pdf from-images <图1> [图2...] <输出.pdf> [--size auto|a4|a4l|letter|210x297mm] [--margin 0] [--quality 90]";
+
+/// compress 的用法
+const COMPRESS_USAGE_TEXT: &str =
+    "用法: pdf compress <输入.pdf> [--quality 1-100] [--no-reencode] [--output 输出.pdf]";
+
+/// encrypt 的用法
+const ENCRYPT_USAGE_TEXT: &str = "用法: pdf encrypt <输入.pdf> --user-password <打开密码> [--owner-password <权限密码>] [--output 输出.pdf]";
+
+/// decrypt 的用法
+const DECRYPT_USAGE_TEXT: &str =
+    "用法: pdf decrypt <输入.pdf> --password <密码> [--output 输出.pdf]";
+
+/// to-text 的用法
+const TO_TEXT_USAGE_TEXT: &str =
+    "用法: pdf to-text <输入.pdf> [--pages 1-3] [--output 输出.txt]";
 
 /// merge 的用法
 const MERGE_USAGE_TEXT: &str =
@@ -25,6 +49,9 @@ const MERGE_USAGE_TEXT: &str =
 
 /// extract 的用法
 const EXTRACT_USAGE_TEXT: &str = "用法: pdf extract <输入.pdf> [--pages 1-3,5,8-] [--output 输出.pdf]\n页码 1 起、闭区间、`8-`=到末页；缺省输出=同目录 <名>-extract.pdf";
+
+/// reorder 的用法
+const REORDER_USAGE_TEXT: &str = "用法: pdf reorder <输入.pdf> --pages 3,1,2 [--output 输出.pdf]\n按指定页码顺序重排页面（未列出的页同时删除），支持正/逆序闭区间；缺省输出=同目录 <名>-reordered.pdf";
 
 /// resize 的用法
 const RESIZE_USAGE_TEXT: &str = "用法: pdf resize <输入.pdf> --size a4|a4l|letter|210x297mm|595x842 [--pages 1-3] [--force] [--output 输出.pdf]\n图片型 PDF 各页大小不一时统一到目标尺寸（内容按页缩放；横页最佳适配，纸型尾缀 L/P 强制方向）；\n文档型（含文字页）默认拒绝——几何缩放文字非 Word 式重排，确要缩放加 --force；缺省全部页；缺省输出=同目录 <名>-resized.pdf";
@@ -67,10 +94,18 @@ pub fn run_pdf(command_args: &[String], hooks: &Hooks) -> Outcome {
     match subcommand.as_str() {
         "merge" => pdf_merge(&rest_args, hooks),
         "extract" => pdf_extract(&rest_args, hooks),
+        "split" => pdf_split(&rest_args, hooks),
+        "reorder" => pdf_reorder(&rest_args, hooks),
         "resize" => pdf_resize(&rest_args, hooks),
         kind @ ("rotate-left" | "rotate-right" | "rotate-180") => {
             pdf_rotate(kind, &rest_args, hooks)
         }
+        "mirror" => pdf_mirror(&rest_args, hooks),
+        "from-images" => pdf_from_images(&rest_args, hooks),
+        "compress" => pdf_compress(&rest_args, hooks),
+        "encrypt" => pdf_encrypt(&rest_args, hooks),
+        "decrypt" => pdf_decrypt(&rest_args, hooks),
+        "to-text" => pdf_to_text(&rest_args, hooks),
         "info" => pdf_info(&rest_args, hooks),
         _ => Outcome::error(USAGE_TEXT),
     }
@@ -254,6 +289,74 @@ fn pdf_extract(command_args: &[String], hooks: &Hooks) -> Outcome {
     }
 }
 
+// ── reorder ──
+
+/// reorder 的页码旗标缺值
+const REORDER_PAGES_MISSING_TEXT: &str = "--pages 缺少值（如 3,1,2 或 5-3,1）";
+
+/// 重排页面顺序（可同时删页）：`--pages` 必填；`--output` 缺省是同目录的 `<名>-reordered.pdf`
+fn pdf_reorder(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut pages_spec = String::new();
+    let mut output_path = String::new();
+    let scanned = match scan_pdf_args(
+        command_args,
+        &[
+            PAGES_FLAGS[0],
+            PAGES_FLAGS[1],
+            OUTPUT_FLAGS[0],
+            OUTPUT_FLAGS[1],
+        ],
+        &[],
+        |flag, value| {
+            if PAGES_FLAGS.contains(&flag) {
+                pages_spec = value.to_string();
+            } else {
+                output_path = value.to_string();
+            }
+            Ok(())
+        },
+        |flag| missing_flag_outcome(flag, REORDER_PAGES_MISSING_TEXT),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    let [input_path] = scanned.positional.as_slice() else {
+        return Outcome::error(REORDER_USAGE_TEXT);
+    };
+    let absolute_input = absolute(input_path);
+    if !path_exists(&absolute_input) {
+        return missing_path(&absolute_input);
+    }
+    if pages_spec.is_empty() {
+        return Outcome::error("需要 --pages（如 --pages 3,1,2 指定重排后的页序）");
+    }
+    let absolute_output = absolute(&default_output(
+        &absolute_input,
+        "-reordered.pdf",
+        &output_path,
+    ));
+    let before = snapshot(&absolute_output);
+    let log = logger(hooks, scanned.quiet);
+    match pdf::reorder(
+        &absolute_input,
+        &pages_spec,
+        &absolute_output,
+        &scanned.password,
+        &log,
+    ) {
+        Ok(reordered) => {
+            if reordered.removed_links > 0 {
+                log(format!(
+                    "已摘掉 {} 条目标页已被移除的链接",
+                    reordered.removed_links
+                ));
+            }
+            Outcome::success_json(&reordered.report.to_json())
+        }
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
 // ── resize ──
 
 /// resize 的页码旗标缺值
@@ -327,9 +430,12 @@ const ROTATE_PAGES_MISSING_TEXT: &str = "--pages 缺少值（如 1-3,5——缺�
 /// rotate 三个方向的用法（方向名嵌在首行）
 fn rotate_usage_text(direction: &str) -> String {
     format!(
-        "用法: pdf {direction} <输入.pdf> [--pages 1-3] [--output 输出.pdf]\n方向语义同 image/media 家族：left=逆时针90° right=顺时针90°；--pages 缺省全部页；缺省输出=同目录 <名>-rotated.pdf\n（PDF 旋转是 /Rotate 元数据——零损，同视频写矩阵；mirror 不支持：无对应属性且文本会镜像不可读）"
+        "用法: pdf {direction} <输入.pdf> [--pages 1-3] [--output 输出.pdf]\n方向语义同 image/media 家族：left=逆时针90° right=顺时针90°；--pages 缺省全部页；缺省输出=同目录 <名>-rotated.pdf\n（PDF 旋转是 /Rotate 元数据——零损，同视频写矩阵；左右镜像请使用 pdf mirror）"
     )
 }
+
+/// mirror 的用法
+const MIRROR_USAGE_TEXT: &str = "用法: pdf mirror <输入.pdf> [--pages 1-3] [--output 输出.pdf]\n沿观看态竖轴左右镜像（无损 CTM 包裹，不重编码原内容流）；--pages 缺省全部页；缺省输出=同目录 <名>-mirrored.pdf";
 
 /// 旋转：方向就是子命令名（left = 逆时针 90°，right = 顺时针 90°，180）；`--pages` 选页，缺省全部；
 /// `--output` 缺省是 `<名>-rotated.pdf`
@@ -387,6 +493,60 @@ fn pdf_rotate(direction: &str, command_args: &[String], hooks: &Hooks) -> Outcom
     }
 }
 
+// ── mirror ──
+
+/// 左右镜像：`--pages` 选页，缺省全部；`--output` 缺省是 `<名>-mirrored.pdf`
+fn pdf_mirror(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut pages_spec = String::new();
+    let mut output_path = String::new();
+    let scanned = match scan_pdf_args(
+        command_args,
+        &[
+            PAGES_FLAGS[0],
+            PAGES_FLAGS[1],
+            OUTPUT_FLAGS[0],
+            OUTPUT_FLAGS[1],
+        ],
+        &[],
+        |flag, value| {
+            if PAGES_FLAGS.contains(&flag) {
+                pages_spec = value.to_string();
+            } else {
+                output_path = value.to_string();
+            }
+            Ok(())
+        },
+        |flag| missing_flag_outcome(flag, ROTATE_PAGES_MISSING_TEXT),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    let [input_path] = scanned.positional.as_slice() else {
+        return Outcome::error(MIRROR_USAGE_TEXT);
+    };
+    let absolute_input = absolute(input_path);
+    if !path_exists(&absolute_input) {
+        return missing_path(&absolute_input);
+    }
+    let absolute_output = absolute(&default_output(
+        &absolute_input,
+        "-mirrored.pdf",
+        &output_path,
+    ));
+    let before = snapshot(&absolute_output);
+    let log = logger(hooks, scanned.quiet);
+    match pdf::mirror(
+        &absolute_input,
+        &pages_spec,
+        &absolute_output,
+        &scanned.password,
+        &log,
+    ) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
 // ── info ──
 
 /// 元信息（`--all-pages` 附全页尺寸 + 角度明细——混合尺寸体检）
@@ -425,6 +585,423 @@ fn pdf_info(command_args: &[String], hooks: &Hooks) -> Outcome {
     Outcome::success_json(&report.to_json(with_pages))
 }
 
+// ── from-images ──
+
+/// 图片转 PDF：末位位置参数为输出 `.pdf`（或用 `--output` 显式指定）
+fn pdf_from_images(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut size_spec = "auto".to_string();
+    let mut margin_mm = 0.0_f64;
+    let mut quality = pdf::extras::DEFAULT_IMAGE_PDF_QUALITY;
+    let mut output_flag = String::new();
+    let scanned = match scan_pdf_args(
+        command_args,
+        &[
+            SIZE_FLAG,
+            "--page",
+            "--margin",
+            "--quality",
+            OUTPUT_FLAGS[0],
+            OUTPUT_FLAGS[1],
+        ],
+        &[],
+        |flag, value| {
+            match flag {
+                SIZE_FLAG | "--page" => {
+                    size_spec = if value.trim().eq_ignore_ascii_case("fit") {
+                        "auto".to_string()
+                    } else {
+                        value.to_string()
+                    };
+                }
+                "--margin" => {
+                    let parsed = value.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+                    match parsed {
+                        Some(mm) => margin_mm = mm,
+                        None => return Err(Outcome::error(format!("--margin 需非负数字（毫米），收到: {value}"))),
+                    }
+                }
+                "--quality" => {
+                    match args::parse_int_strict(value) {
+                        Some(parsed) if (1..=100).contains(&parsed) => quality = parsed as u8,
+                        _ => return Err(Outcome::error(format!("--quality 需 1-100 的整数，收到: {value}"))),
+                    }
+                }
+                _ => output_flag = value.to_string(),
+            }
+            Ok(())
+        },
+        |flag| {
+            Outcome::error(match flag {
+                "--margin" => "--margin 缺少值（毫米，如 10）",
+                "--quality" => "--quality 缺少值（1-100）",
+                _ => return missing_flag_outcome(flag, ""),
+            })
+        },
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+
+    let (inputs, output_path): (&[String], String) = if !output_flag.is_empty() {
+        if scanned.positional.is_empty() {
+            return Outcome::error(FROM_IMAGES_USAGE_TEXT);
+        }
+        (&scanned.positional[..], output_flag)
+    } else {
+        if scanned.positional.len() < 2 {
+            return Outcome::error(FROM_IMAGES_USAGE_TEXT);
+        }
+        let last_idx = scanned.positional.len() - 1;
+        (&scanned.positional[..last_idx], scanned.positional[last_idx].clone())
+    };
+
+    let absolute_inputs: Vec<String> = inputs.iter().map(|path| absolute(path)).collect();
+    for absolute_input in &absolute_inputs {
+        if !path_exists(absolute_input) {
+            return Outcome::error(format!("图片不存在：{absolute_input}"));
+        }
+    }
+    let absolute_output = absolute(&output_path);
+    let before = snapshot(&absolute_output);
+    let log = logger(hooks, scanned.quiet);
+    match pdf::extras::from_images(
+        &absolute_inputs,
+        &absolute_output,
+        &size_spec,
+        margin_mm,
+        quality,
+        &log,
+    ) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
+// ── compress ──
+
+/// PDF 压缩：`--quality` 控制内嵌图重编质量（缺省 75），`--no-reencode` 仅清理冗余对象并无损 Flate 压缩
+fn pdf_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut quality: u8 = pdf::extras::DEFAULT_COMPRESS_IMAGE_QUALITY;
+    let mut output_path = String::new();
+    let scanned = match scan_pdf_args(
+        command_args,
+        &["--quality", OUTPUT_FLAGS[0], OUTPUT_FLAGS[1]],
+        &["--no-reencode"],
+        |flag, value| {
+            if flag == "--quality" {
+                match args::parse_int_strict(value) {
+                    Some(parsed) if (1..=100).contains(&parsed) => quality = parsed as u8,
+                    _ => return Err(Outcome::error(format!("--quality 需 1-100 的整数，收到: {value}"))),
+                }
+            } else {
+                output_path = value.to_string();
+            }
+            Ok(())
+        },
+        |flag| {
+            if flag == "--quality" {
+                Outcome::error("--quality 缺少值（1-100）")
+            } else {
+                missing_flag_outcome(flag, "")
+            }
+        },
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    let (input_path, positional_output) = match scanned.positional.as_slice() {
+        [single] => (single.as_str(), ""),
+        [first, second] if output_path.is_empty() => (first.as_str(), second.as_str()),
+        _ => return Outcome::error(COMPRESS_USAGE_TEXT),
+    };
+    if output_path.is_empty() && !positional_output.is_empty() {
+        output_path = positional_output.to_string();
+    }
+    let absolute_input = absolute(input_path);
+    if !path_exists(&absolute_input) {
+        return missing_path(&absolute_input);
+    }
+    let absolute_output = absolute(&default_output(
+        &absolute_input,
+        "-compressed.pdf",
+        &output_path,
+    ));
+    let no_reencode = scanned.flags.iter().any(|flag| flag == "--no-reencode");
+    let effective_quality = (!no_reencode).then_some(quality);
+    let before = snapshot(&absolute_output);
+    let log = logger(hooks, scanned.quiet);
+    match pdf::extras::compress(
+        &absolute_input,
+        &absolute_output,
+        effective_quality,
+        &scanned.password,
+        &log,
+    ) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
+// ── encrypt / decrypt ──
+
+/// PDF 加密（AES-256）
+fn pdf_encrypt(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut user_password = String::new();
+    let mut owner_password = String::new();
+    let mut output_path = String::new();
+    let scanned = match scan_pdf_args(
+        command_args,
+        &[
+            "--user-password",
+            "--owner-password",
+            OUTPUT_FLAGS[0],
+            OUTPUT_FLAGS[1],
+        ],
+        &[],
+        |flag, value| {
+            match flag {
+                "--user-password" => user_password = value.to_string(),
+                "--owner-password" => owner_password = value.to_string(),
+                _ => output_path = value.to_string(),
+            }
+            Ok(())
+        },
+        |flag| {
+            Outcome::error(match flag {
+                "--user-password" => "--user-password 缺少值（打开文档所需密码）",
+                "--owner-password" => "--owner-password 缺少值（权限密码）",
+                _ => return missing_flag_outcome(flag, ""),
+            })
+        },
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    let (input_path, positional_output) = match scanned.positional.as_slice() {
+        [single] => (single.as_str(), ""),
+        [first, second] if output_path.is_empty() => (first.as_str(), second.as_str()),
+        _ => return Outcome::error(ENCRYPT_USAGE_TEXT),
+    };
+    if output_path.is_empty() && !positional_output.is_empty() {
+        output_path = positional_output.to_string();
+    }
+    let absolute_input = absolute(input_path);
+    if !path_exists(&absolute_input) {
+        return missing_path(&absolute_input);
+    }
+    let absolute_output = absolute(&default_output(
+        &absolute_input,
+        "-encrypted.pdf",
+        &output_path,
+    ));
+    let before = snapshot(&absolute_output);
+    let log = logger(hooks, scanned.quiet);
+    match pdf::extras::encrypt(
+        &absolute_input,
+        &absolute_output,
+        &user_password,
+        &owner_password,
+        &scanned.password,
+        &log,
+    ) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
+/// PDF 解密：移除密码保护并另存为明文 PDF
+fn pdf_decrypt(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut output_path = String::new();
+    let scanned = match scan_pdf_args(
+        command_args,
+        &[OUTPUT_FLAGS[0], OUTPUT_FLAGS[1]],
+        &[],
+        |_, value| {
+            output_path = value.to_string();
+            Ok(())
+        },
+        |flag| missing_flag_outcome(flag, ""),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    let (input_path, positional_output) = match scanned.positional.as_slice() {
+        [single] => (single.as_str(), ""),
+        [first, second] if output_path.is_empty() => (first.as_str(), second.as_str()),
+        _ => return Outcome::error(DECRYPT_USAGE_TEXT),
+    };
+    if output_path.is_empty() && !positional_output.is_empty() {
+        output_path = positional_output.to_string();
+    }
+    let absolute_input = absolute(input_path);
+    if !path_exists(&absolute_input) {
+        return missing_path(&absolute_input);
+    }
+    let absolute_output = absolute(&default_output(
+        &absolute_input,
+        "-decrypted.pdf",
+        &output_path,
+    ));
+    let before = snapshot(&absolute_output);
+    let log = logger(hooks, scanned.quiet);
+    match pdf::extras::decrypt(&absolute_input, &absolute_output, &scanned.password, &log) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
+// ── to-text ──
+
+/// PDF 提取文字（加 `--preview` 仅返回内存文本不落盘）
+fn pdf_to_text(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut pages_spec = String::new();
+    let mut output_path = String::new();
+    let scanned = match scan_pdf_args(
+        command_args,
+        &[
+            PAGES_FLAGS[0],
+            PAGES_FLAGS[1],
+            OUTPUT_FLAGS[0],
+            OUTPUT_FLAGS[1],
+        ],
+        &["--preview"],
+        |flag, value| {
+            if PAGES_FLAGS.contains(&flag) {
+                pages_spec = value.to_string();
+            } else {
+                output_path = value.to_string();
+            }
+            Ok(())
+        },
+        |flag| missing_flag_outcome(flag, ROTATE_PAGES_MISSING_TEXT),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    let preview_only = scanned.flags.iter().any(|flag| flag == "--preview");
+    let (input_path, positional_output) = match scanned.positional.as_slice() {
+        [single] => (single.as_str(), ""),
+        [first, second] if !preview_only && output_path.is_empty() => {
+            (first.as_str(), second.as_str())
+        }
+        _ => return Outcome::error(TO_TEXT_USAGE_TEXT),
+    };
+    if output_path.is_empty() && !positional_output.is_empty() {
+        output_path = positional_output.to_string();
+    }
+    let absolute_input = absolute(input_path);
+    if !path_exists(&absolute_input) {
+        return missing_path(&absolute_input);
+    }
+    let log = logger(hooks, scanned.quiet);
+    if preview_only {
+        return match pdf::extras::to_text_preview(
+            &absolute_input,
+            &pages_spec,
+            &scanned.password,
+            &log,
+        ) {
+            Ok(report) => Outcome::success_json(&report.to_json()),
+            Err(engine_err) => Outcome::error(engine_err.to_string()),
+        };
+    }
+    let absolute_output = absolute(&default_output(&absolute_input, ".txt", &output_path));
+    let before = snapshot(&absolute_output);
+    match pdf::extras::to_text(
+        &absolute_input,
+        &pages_spec,
+        &absolute_output,
+        &scanned.password,
+        &log,
+    ) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
+// ── split ──
+
+/// PDF 批量拆分：按每 N 页拆分为多个独立 PDF
+fn pdf_split(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut pages_per_file: usize = 1;
+    let mut output_dir_flag = String::new();
+    let scanned = match scan_pdf_args(
+        command_args,
+        &[
+            "--every",
+            "--pages-per-file",
+            "--output-dir",
+            OUTPUT_FLAGS[0],
+            OUTPUT_FLAGS[1],
+        ],
+        &[],
+        |flag, value| {
+            match flag {
+                "--every" | "--pages-per-file" => match args::parse_int_strict(value) {
+                    Some(parsed) if parsed >= 1 => pages_per_file = parsed as usize,
+                    _ => {
+                        return Err(Outcome::error(format!(
+                            "--every 需 ≥ 1 的整数，收到: {value}"
+                        )));
+                    }
+                },
+                _ => output_dir_flag = value.to_string(),
+            }
+            Ok(())
+        },
+        |flag| {
+            Outcome::error(match flag {
+                "--every" | "--pages-per-file" => "--every 缺少值（每份页数，如 1 或 5）",
+                _ => "--output-dir 缺少值（输出目录路径）",
+            })
+        },
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    let (input_path, positional_dir) = match scanned.positional.as_slice() {
+        [single] => (single.as_str(), ""),
+        [first, second] if output_dir_flag.is_empty() => (first.as_str(), second.as_str()),
+        _ => return Outcome::error(SPLIT_USAGE_TEXT),
+    };
+    if output_dir_flag.is_empty() && !positional_dir.is_empty() {
+        output_dir_flag = positional_dir.to_string();
+    }
+    let absolute_input = absolute(input_path);
+    if !path_exists(&absolute_input) {
+        return missing_path(&absolute_input);
+    }
+    let absolute_out_dir = if !output_dir_flag.is_empty() {
+        absolute(&output_dir_flag)
+    } else {
+        let in_path = Path::new(&absolute_input);
+        let parent = in_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = in_path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("pdf");
+        parent
+            .join(format!("{stem}-split"))
+            .to_string_lossy()
+            .into_owned()
+    };
+    let log = logger(hooks, scanned.quiet);
+    match pdf::extras::split(
+        &absolute_input,
+        &absolute_out_dir,
+        pages_per_file,
+        &scanned.password,
+        &log,
+    ) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => Outcome::error(engine_err.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -451,14 +1028,12 @@ mod tests {
         run_argv(&argv(args))
     }
 
-    /// `expected` 是 error_info 的原文；多行文案在信封里是 JSON 转义过的换行
+    /// `expected` 是 error_info 的原文；经契约 JSON 编码器转义换行与 Windows 反斜杠后与信封逐字对齐
     fn assert_errors(args: &[&str], expected: &str) {
         let (outcome, _) = run(args);
-        assert_eq!(
-            error_text(&outcome),
-            expected.replace('\n', "\\n"),
-            "{args:?}"
-        );
+        let encoded = crate::contract::json::Json::str(expected).encode();
+        let inner = &encoded[1..encoded.len() - 1];
+        assert_eq!(error_text(&outcome), inner, "{args:?}");
     }
 
     /// 造一份文档：每页 300×400，内容流各是一段矩形
@@ -547,9 +1122,11 @@ mod tests {
         let (outcome, _) = run(&["merge", &first, &second, &output, "--unknown"]);
         assert_eq!(outcome.exit_code, 0, "{}", stdout_text(&outcome));
         let text = stdout_text(&outcome);
+        let first_json = crate::contract::json::Json::str(&first).encode();
+        let second_json = crate::contract::json::Json::str(&second).encode();
         assert!(
             text.contains(&format!(
-                r#""inputs":["{first}","{second}"],"input_count":2,"page_count":5,"size_bytes":"#
+                r#""inputs":[{first_json},{second_json}],"input_count":2,"page_count":5,"size_bytes":"#
             )),
             "{text}"
         );
@@ -586,9 +1163,11 @@ mod tests {
         let (outcome, logs) = run(&["extract", &source, "--pages", "4-10"]);
         assert_eq!(outcome.exit_code, 0, "{}", stdout_text(&outcome));
         let default_output = dir.path("c-extract.pdf");
+        let source_json = crate::contract::json::Json::str(&source).encode();
+        let output_json = crate::contract::json::Json::str(&default_output).encode();
         assert!(
             stdout_text(&outcome).contains(&format!(
-                r#"{{"input":"{source}","output":"{default_output}","pages_spec":"4-10","pages":[4,5],"source_page_count":5,"size_bytes":"#
+                r#"{{"input":{source_json},"output":{output_json},"pages_spec":"4-10","pages":[4,5],"source_page_count":5,"size_bytes":"#
             )),
             "{}",
             stdout_text(&outcome)
@@ -641,8 +1220,9 @@ mod tests {
             text.contains(r#""size_spec":"210x297mm","width_pt":595.275590551181,"height_pt":841.8897637795275"#),
             "{text}"
         );
+        let resized_json = crate::contract::json::Json::str(dir.path("mixed-resized.pdf")).encode();
         assert!(
-            text.contains(&format!(r#""output":"{}"#, dir.path("mixed-resized.pdf"))),
+            text.contains(&format!(r#""output":{resized_json}"#)),
             "{text}"
         );
 
@@ -714,6 +1294,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn mirror_flips_selected_pages_and_defaults_output() {
+        let dir = ScratchDir::new("pdf", "mirror");
+        let source = write_pdf(&dir, "c.pdf", 4);
+        let (outcome, _) = run(&["mirror", &source]);
+        assert_eq!(outcome.exit_code, 0);
+        let default_output = dir.path("c-mirrored.pdf");
+        let text = stdout_text(&outcome);
+        assert!(text.contains(r#""direction":"mirror""#), "{text}");
+        assert!(text.contains(r#""page_count":4,"total_pages":4"#), "{text}");
+        assert!(std::fs::metadata(&default_output).is_ok());
+
+        // 选页镜像：仅第 2 页
+        let page_two_only = dir.path("p2-mirror.pdf");
+        let (outcome, _) = run(&["mirror", &source, "-p", "2", "-o", &page_two_only]);
+        assert_eq!(outcome.exit_code, 0);
+        let text = stdout_text(&outcome);
+        assert!(
+            text.contains(r#""direction":"mirror","pages_spec":"2","pages":[2],"page_count":1,"total_pages":4"#),
+            "{text}"
+        );
+        let (info_outcome, _) = run(&["info", &page_two_only]);
+        assert_eq!(info_outcome.exit_code, 0);
+
+        assert_errors(&["mirror"], MIRROR_USAGE_TEXT);
+        assert_errors(&["mirror", &source, "--pages"], ROTATE_PAGES_MISSING_TEXT);
+    }
+
+    #[test]
+    fn reorder_preserves_sequence_and_validates_args() {
+        let dir = ScratchDir::new("pdf", "reorder");
+        let source = write_pdf(&dir, "seq.pdf", 4);
+        let (outcome, _) = run(&["reorder", &source, "--pages", "4,2,1"]);
+        assert_eq!(outcome.exit_code, 0);
+        let text = stdout_text(&outcome);
+        assert!(text.contains(r#""pages":[4,2,1]"#), "{text}");
+        assert!(text.contains(r#""source_page_count":4"#), "{text}");
+        assert!(std::fs::metadata(dir.path("seq-reordered.pdf")).is_ok());
+
+        let (dup_outcome, _) = run(&["reorder", &source, "-p", "2,1,2"]);
+        assert_eq!(dup_outcome.exit_code, 1);
+        assert!(error_text(&dup_outcome).contains("重复"));
+
+        assert_errors(&["reorder"], REORDER_USAGE_TEXT);
+        assert_errors(
+            &["reorder", &source, "--pages"],
+            REORDER_PAGES_MISSING_TEXT,
+        );
+    }
+
     /// 失败不伤用户已有的文件（Go 在这几处都会把输出删掉）
     #[test]
     fn failed_commands_keep_existing_files() {
@@ -729,6 +1359,8 @@ mod tests {
             argv(&["extract", &broken, "--pages", "1", "--output", &output]),
             argv(&["resize", &broken, "--size", "a4", "--output", &output]),
             argv(&["rotate-180", &broken, "--output", &output]),
+            argv(&["mirror", &broken, "--output", &output]),
+            argv(&["reorder", &broken, "--pages", "1", "--output", &output]),
         ] {
             let (outcome, _) = run_argv(&args);
             assert_eq!(outcome.exit_code, 1, "{args:?}");
@@ -747,5 +1379,62 @@ mod tests {
         let (outcome, _) = run(&["extract", &broken, "--pages", "1", "--output", &fresh]);
         assert_eq!(outcome.exit_code, 1);
         assert!(std::fs::metadata(&fresh).is_err());
+    }
+
+    #[test]
+    fn info_all_pages_reports_image_pixels_only_on_non_text_image_pages() {
+        let dir = ScratchDir::new("pdf", "imgpx");
+        let png_path = dir.path("scan.png");
+        let img = image::RgbaImage::from_pixel(320, 240, image::Rgba([240, 240, 240, 255]));
+        img.save(&png_path).expect("写测试 PNG");
+
+        let img_pdf = dir.path("img.pdf");
+        let (from_outcome, _) = run(&["from-images", &png_path, &img_pdf, "--size", "a4"]);
+        assert_eq!(from_outcome.exit_code, 0);
+
+        // 造一份含字体（还会内嵌同一张小图模拟页眉 Logo）的文字页 PDF：文字页必须只报 text:true，绝不报 width_px
+        let text_pdf = dir.path("text_with_logo.pdf");
+        let bodies = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> /XObject << /Logo 5 0 R >> >> >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            "<< /Type /XObject /Subtype /Image /Width 120 /Height 40 /Length 0 >>\nstream\n\nendstream",
+        ];
+        std::fs::write(&text_pdf, crate::pdf::testutil::serialize(&bodies)).expect("写文字 PDF");
+
+        let mixed_pdf = dir.path("mixed.pdf");
+        let (merge_outcome, _) = run(&["merge", &img_pdf, &text_pdf, &mixed_pdf]);
+        assert_eq!(merge_outcome.exit_code, 0);
+
+        let (info_outcome, _) = run(&["info", &mixed_pdf, "--all-pages", "--quiet"]);
+        assert_eq!(info_outcome.exit_code, 0);
+        let text = stdout_text(&info_outcome);
+        assert!(
+            text.contains(r#""width_px":320,"height_px":240"#),
+            "第 1 页（图片页）应输出内嵌图像素分辨率: {text}"
+        );
+        assert!(
+            text.contains(r#""page":2,"width_pt":595,"height_pt":842,"text":true}"#),
+            "第 2 页（含字体的文字页）即使含小图也不应输出像素字段: {text}"
+        );
+
+        // 旋转图片页 90° 后，观看态像素宽高应随页面同步对调为 240×320
+        let rotated_pdf = dir.path("rotated.pdf");
+        let (rot_outcome, _) = run(&[
+            "rotate-right",
+            &img_pdf,
+            "--output",
+            &rotated_pdf,
+            "--quiet",
+        ]);
+        assert_eq!(rot_outcome.exit_code, 0);
+        let (rot_info, _) = run(&["info", &rotated_pdf, "--all-pages", "--quiet"]);
+        assert_eq!(rot_info.exit_code, 0);
+        let rot_text = stdout_text(&rot_info);
+        assert!(
+            rot_text.contains(r#""width_px":240,"height_px":320"#),
+            "顺时针旋转 90° 后观看态像素应变为 240×320: {rot_text}"
+        );
     }
 }

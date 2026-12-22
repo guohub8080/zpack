@@ -6,4 +6,5 @@ pub(crate) mod fields;
 pub(crate) mod icons;
 pub(crate) mod parts;
 pub(crate) mod reorder_list;
+pub(crate) mod scale;
 pub(crate) mod toolkit;

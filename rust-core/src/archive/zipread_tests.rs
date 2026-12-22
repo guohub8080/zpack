@@ -743,3 +743,155 @@ fn cancel_reports_cancelled() {
     assert!(!Path::new(&output_dir).join("root/a.txt").exists());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Unix 文件类型掩码判定：仅 `S_IFDIR` 算目录，`S_IFSOCK` / `S_IFBLK` / `S_IFLNK` 不得误判为目录
+#[test]
+fn unix_directory_detection_masks_file_type_bits() {
+    assert!(is_directory_entry(
+        true,
+        0o040_755u32 << 16,
+        &GoStr::from("dir")
+    ));
+    assert!(!is_directory_entry(
+        true,
+        0o140_755u32 << 16,
+        &GoStr::from("sock")
+    ));
+    assert!(!is_directory_entry(
+        true,
+        0o060_660u32 << 16,
+        &GoStr::from("blk")
+    ));
+    assert!(!is_directory_entry(
+        true,
+        0o120_777u32 << 16,
+        &GoStr::from("link")
+    ));
+}
+
+/// 原始名单重名检查：保留 EFS UTF-8 标志且复原无尾斜杠的 Unix 目录条目不误判重名
+#[test]
+fn first_raw_duplicate_respects_unix_dirs_and_utf8_flag() {
+    let dir = temp_dir("raw-dup-unix-dir");
+    let output_dir = dir.join("out").to_string_lossy().into_owned();
+    let mut unix_dir = RawEntry::unix_file(b"plain_dir", b"", 0o040_755);
+    unix_dir.utf8_name = true;
+    let mut unix_dir_dup = RawEntry::unix_file(b"plain_dir", b"", 0o040_755);
+    unix_dir_dup.utf8_name = true;
+    let archive_path = write_archive(
+        &dir,
+        "unix-dirs.zip",
+        &build_stored_zip(&[
+            unix_dir,
+            unix_dir_dup,
+            RawEntry::file(b"plain_dir/a.txt", b"ok"),
+        ]),
+    );
+    let stats = extract(&options(&archive_path, &output_dir), None).unwrap();
+    assert_eq!(stats.file_count, 1);
+    assert_eq!(read_text(&format!("{output_dir}/plain_dir/a.txt")), "ok");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Windows / macOS 大小写不敏感文件系统：预扫拦截 README.md 与 readme.md 同名竞态，绝不落盘
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn case_insensitive_duplicate_is_rejected_before_writing() {
+    let dir = temp_dir("case-dup");
+    let output_dir = dir.join("out").to_string_lossy().into_owned();
+    let archive_path = write_archive(
+        &dir,
+        "case-dup.zip",
+        &build_stored_zip(&[
+            RawEntry::file(b"README.md", b"UPPER"),
+            RawEntry::file(b"readme.md", b"lower"),
+        ]),
+    );
+    let failure = extract(&options(&archive_path, &output_dir), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        failure.contains("归档含重复条目名"),
+        "大小写冲突应被预扫拦截: {failure}"
+    );
+    assert!(!Path::new(&output_dir).exists(), "冲突归档不得落盘");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// ZIP 解压恢复原始修改时间（通过 0x5455 扩展时间戳），且符号链接支持安全落地与逃逸拦截
+#[test]
+fn zip_extract_restores_mtime_and_handles_symlinks_safely() {
+    let dir = temp_dir("mtime-symlink");
+    // 1. mtime 往返恢复（zpack 写出的 0x5455 扩展时间戳应被精确恢复）
+    let src_file = dir.join("dated.txt");
+    let expected_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_705_000_000);
+    std::fs::write(&src_file, b"timestamped content 1234567890").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&src_file)
+        .unwrap()
+        .set_modified(expected_mtime)
+        .unwrap();
+    let zip_path = dir.join("dated.zip").to_string_lossy().into_owned();
+    crate::archive::compress(
+        &crate::archive::CompressOptions {
+            inputs: vec![src_file.to_string_lossy().into_owned()],
+            output: zip_path.clone(),
+            excludes: Vec::new(),
+            level: 6,
+            jobs: 2,
+            volume_size: 0,
+            password: String::new(),
+            comment: String::new(),
+            password_resolver: None,
+            temp_dir: String::new(),
+        },
+        None,
+    )
+    .unwrap();
+    let out_dated = dir.join("out-dated").to_string_lossy().into_owned();
+    extract(&options(&zip_path, &out_dated), None).unwrap();
+    let restored_mtime = std::fs::metadata(Path::new(&out_dated).join("dated.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let diff = restored_mtime
+        .duration_since(expected_mtime)
+        .or_else(|_| expected_mtime.duration_since(restored_mtime))
+        .unwrap();
+    assert!(diff.as_secs() <= 2, "ZIP 解压应恢复 mtime: diff={diff:?}");
+
+    // 2. ZIP 内安全符号链接（支持 Unix 建链或 Windows 无特权降级拷贝）
+    let safe_link_zip = write_archive(
+        &dir,
+        "safe-link.zip",
+        &build_stored_zip(&[
+            RawEntry::unix_file(b"root/link.txt", b"target.txt", 0o120_777),
+            RawEntry::file(b"root/target.txt", b"real body"),
+        ]),
+    );
+    let out_link = dir.join("out-link").to_string_lossy().into_owned();
+    let stats = extract(&options(&safe_link_zip, &out_link), None).unwrap();
+    assert_eq!(stats.file_count, 2);
+    assert_eq!(read_text(&format!("{out_link}/root/link.txt")), "real body");
+
+    // 3. ZIP 内逃逸符号链接被拒绝
+    let evil_link_zip = write_archive(
+        &dir,
+        "evil-link.zip",
+        &build_stored_zip(&[RawEntry::unix_file(
+            b"root/escape",
+            b"../../etc/passwd",
+            0o120_777,
+        )]),
+    );
+    let out_evil = dir.join("out-evil").to_string_lossy().into_owned();
+    let evil_err = extract(&options(&evil_link_zip, &out_evil), None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        evil_err.contains("不安全符号链接"),
+        "逃逸符号链接必须拒绝: {evil_err}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

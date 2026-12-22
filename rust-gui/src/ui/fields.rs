@@ -11,6 +11,7 @@ use nsh_longbridge::{
 
 use super::colors;
 use super::parts::{BODY_SIZE, SIZE_LABEL_SIZE};
+use super::scale::{self, sp, st};
 use crate::settings::{DonePolicy, SettingsStore};
 
 /// 目录字段最多长到这么高（约三行；再长的路径在里面滚动）
@@ -81,7 +82,7 @@ pub(crate) fn pick_button(label: &'static str, on_pick: impl Fn() + 'static) -> 
             .on_press(move |_: &_| on_pick())
             .child(
                 text("选择")
-                    .text_size(px(BODY_SIZE))
+                    .text_size(st(BODY_SIZE))
                     .font_weight(FontWeight::NORMAL),
             ),
     )
@@ -111,7 +112,9 @@ pub(crate) fn location_control(
                         .on_change(move |text: &String| field.set(text.clone()))
                         .placeholder(placeholder)
                         .accessibility_label(field_label)
-                        .app_class(Some(format!("max-h-[{DIR_MAX_HEIGHT:.0}px]").into())),
+                        .app_class(Some(
+                            format!("max-h-[{:.0}px]", scale::f(DIR_MAX_HEIGHT)).into(),
+                        )),
                 )
                 .child(pick_button(pick_label, on_pick)),
         )
@@ -119,9 +122,9 @@ pub(crate) fn location_control(
             move || shown.with(String::is_empty),
             move || {
                 text(move || format!("默认：{}", default_dir.get()))
-                    .text_size(px(SIZE_LABEL_SIZE))
+                    .text_size(st(SIZE_LABEL_SIZE))
                     .text_color(colors::text_muted())
-                    .mt(px(DEFAULT_DIR_TOP))
+                    .mt(sp(DEFAULT_DIR_TOP))
                     .into_element()
             },
         ))

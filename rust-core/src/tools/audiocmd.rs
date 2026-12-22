@@ -13,11 +13,13 @@ use crate::contract::Outcome;
 use crate::contract::args;
 use crate::media::commands;
 use crate::media::decide::audio_only_target_codec;
+use crate::media::extras::ToJson as _;
 use crate::media::ffmpeg::BITRATELESS_AUDIO_ENCODERS;
 use crate::media::info::InfoStream;
 use crate::media::model::Options;
 use crate::media::preset::container_ext_of;
 use crate::media::resultjson::{AudioResultParts, audio_result_json};
+use crate::media::studio::{self, AudioFilterOptions};
 use crate::media::toolprocess::ToolRunner;
 
 const AUDIO_USAGE: &str = "用法: audio convert <输入> <输出.mp3|m4a|flac|wav|ogg|opus> [--bitrate 128k] [--sample-rate 44100] [--mono]\n或: audio compress <输入> [--bitrate 64k] [--mono] [--output 路径]\n或: audio info <输入>";
@@ -42,6 +44,13 @@ pub fn run_audio(command_args: &[String], hooks: &Hooks) -> Outcome {
         "convert" => run_convert(&rest_args, hooks),
         "compress" => run_compress(&rest_args, hooks),
         "info" => run_info_path(&rest_args, INFO_USAGE),
+        "merge" => run_audio_merge(&rest_args, hooks),
+        "clip" => super::mediaextras::run_clip(&rest_args, hooks),
+        "split" => super::mediaextras::run_split(&rest_args, hooks),
+        "mix" => run_audio_mix(&rest_args, hooks),
+        "filter" => run_audio_filter(&rest_args, hooks),
+        "cover" => super::mediaextras::run_cover(&rest_args, hooks),
+        "metadata" => super::mediaextras::run_metadata(&rest_args, hooks),
         _ => Outcome::error(AUDIO_USAGE),
     }
 }
@@ -172,10 +181,12 @@ fn audio_target_of(output: &str) -> Option<&'static str> {
     audio_only_target_codec(container_ext_of(output))
 }
 
-/// 给人看的无损格式名：WAV 家（PCM）叫 WAV，其余按编码名
+/// 给人看的无损格式名：WAV / AIFF / FLAC / WavPack
 fn lossless_label(output: &str) -> &'static str {
     match audio_target_of(output) {
         Some("flac") => "FLAC",
+        Some("pcm_s16be") => "AIFF",
+        Some("wavpack") => "WavPack",
         _ => "WAV",
     }
 }
@@ -268,6 +279,42 @@ fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
         Err(outcome) => return outcome,
     };
     let log = logger(hooks, scanned.quiet);
+    // 微信 / QQ SILK v3 语音魔数识别：有本机 silk_v3_decoder 时自动解成 24kHz PCM 再喂给 FFmpeg
+    let silk_pcm = match studio::decode_silk_if_needed(&absolute_input, &log) {
+        Ok(pcm) => pcm,
+        Err(engine_err) => return Outcome::error(engine_err.to_string()),
+    };
+    if let Some(pcm_scratch) = silk_pcm {
+        let mut ff_args = crate::media::ffmpeg::plain_args();
+        ff_args.extend([
+            "-f".to_string(),
+            "s16le".to_string(),
+            "-ar".to_string(),
+            "24000".to_string(),
+            "-ac".to_string(),
+            "1".to_string(),
+            "-i".to_string(),
+            pcm_scratch.path().to_string(),
+        ]);
+        let run_res = crate::media::ffmpeg::run_to_output(
+            &runner,
+            &ff_args,
+            &absolute_output,
+            0.0,
+            &log,
+        );
+        return match run_res {
+            Ok(size_bytes) => Outcome::success_json(&studio::MediaActionReport {
+                action: "silk-convert".to_string(),
+                input: absolute_input,
+                output: absolute_output,
+                detail: "silk_v3".to_string(),
+                size_bytes,
+            }
+            .to_json()),
+            Err(err) => Outcome::error(err.to_string()),
+        };
+    }
     match commands::convert(&runner, &absolute_input, &absolute_output, &options, &log) {
         Ok(result) => {
             let parts = AudioResultParts {
@@ -378,6 +425,232 @@ fn run_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
             Outcome::success_json(&audio_result_json(&parts))
         }
         Err(engine_err) => Outcome::error(engine_err.to_string()),
+    }
+}
+
+/// `audio merge <音频1> <音频2> [音频3...] <输出> [--gap 秒]`：多段音频合并（支持段间静音）
+fn run_audio_merge(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut gap_sec = 0.0_f64;
+    let mut output_flag = String::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut arg_idx = 0;
+    while arg_idx < command_args.len() {
+        let arg = command_args[arg_idx].as_str();
+        match arg {
+            "--gap" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    match val.trim().parse::<f64>() {
+                        Ok(sec) if sec.is_finite() && sec >= 0.0 => gap_sec = sec,
+                        _ => return Outcome::error(format!("--gap 需非负秒数，收到: {val}")),
+                    }
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--gap 缺少值（段间静音秒数，如 1.5）"),
+            },
+            "--output" | "-o" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    output_flag = val.clone();
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--output 缺少值"),
+            },
+            _ if !arg.starts_with('-') => positional.push(arg.to_string()),
+            _ => {}
+        }
+        arg_idx += 1;
+    }
+    let (inputs, output_path): (&[String], String) = if !output_flag.is_empty() {
+        if positional.len() < 2 {
+            return Outcome::error("用法: audio merge <音频1> <音频2> [音频3...] --output <输出> [--gap 0]");
+        }
+        (&positional[..], output_flag)
+    } else {
+        if positional.len() < 3 {
+            return Outcome::error("用法: audio merge <音频1> <音频2> [音频3...] <输出> [--gap 0]");
+        }
+        let last = positional.len() - 1;
+        (&positional[..last], positional[last].clone())
+    };
+    let abs_inputs: Vec<String> = inputs.iter().map(|p| absolute(p)).collect();
+    for path in &abs_inputs {
+        if !path_exists(path) {
+            return missing_path(path);
+        }
+    }
+    let abs_output = absolute(&output_path);
+    let runner = match current_runner() {
+        Ok(runner) => runner,
+        Err(outcome) => return outcome,
+    };
+    let log = logger(hooks, false);
+    match studio::merge_audio(&runner, &abs_inputs, &abs_output, gap_sec, &log) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err.to_string()),
+    }
+}
+
+/// `audio mix <音频1> <音频2> [音频3...] <输出> [--duration longest|shortest|first]`：多轨混音
+fn run_audio_mix(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut duration_mode = "longest".to_string();
+    let mut output_flag = String::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut arg_idx = 0;
+    while arg_idx < command_args.len() {
+        let arg = command_args[arg_idx].as_str();
+        match arg {
+            "--duration" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    duration_mode = val.clone();
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--duration 缺少值（longest|shortest|first）"),
+            },
+            "--output" | "-o" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    output_flag = val.clone();
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--output 缺少值"),
+            },
+            _ if !arg.starts_with('-') => positional.push(arg.to_string()),
+            _ => {}
+        }
+        arg_idx += 1;
+    }
+    let (inputs, output_path): (&[String], String) = if !output_flag.is_empty() {
+        if positional.len() < 2 {
+            return Outcome::error("用法: audio mix <音频1> <音频2> [音频3...] --output <输出> [--duration longest|shortest|first]");
+        }
+        (&positional[..], output_flag)
+    } else {
+        if positional.len() < 3 {
+            return Outcome::error("用法: audio mix <音频1> <音频2> [音频3...] <输出> [--duration longest|shortest|first]");
+        }
+        let last = positional.len() - 1;
+        (&positional[..last], positional[last].clone())
+    };
+    let abs_inputs: Vec<String> = inputs.iter().map(|p| absolute(p)).collect();
+    for path in &abs_inputs {
+        if !path_exists(path) {
+            return missing_path(path);
+        }
+    }
+    let abs_output = absolute(&output_path);
+    let runner = match current_runner() {
+        Ok(runner) => runner,
+        Err(outcome) => return outcome,
+    };
+    let log = logger(hooks, false);
+    match studio::mix_audio(&runner, &abs_inputs, &abs_output, &duration_mode, &log) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err.to_string()),
+    }
+}
+
+/// `audio filter <音频> <输出> [--volume-db N] [--loudnorm] [--denoise] [--fade-in S] [--fade-out S] [--speed 1.2] [--reverse] [--echo]`
+fn run_audio_filter(command_args: &[String], hooks: &Hooks) -> Outcome {
+    let mut opts = AudioFilterOptions::default();
+    let mut output_flag = String::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut arg_idx = 0;
+    while arg_idx < command_args.len() {
+        let arg = command_args[arg_idx].as_str();
+        match arg {
+            "--loudnorm" => opts.loudnorm = true,
+            "--denoise" => opts.denoise = true,
+            "--reverse" => opts.reverse = true,
+            "--echo" => opts.echo = true,
+            "--volume-db" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    match val.trim().parse::<f64>() {
+                        Ok(db) if db.is_finite() => opts.volume_db = Some(db),
+                        _ => return Outcome::error(format!("--volume-db 需数字，收到: {val}")),
+                    }
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--volume-db 缺少值（如 6 或 -3）"),
+            },
+            "--fade-in" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    match val.trim().parse::<f64>() {
+                        Ok(sec) if sec.is_finite() && sec >= 0.0 => opts.fade_in = sec,
+                        _ => return Outcome::error(format!("--fade-in 需非负秒数，收到: {val}")),
+                    }
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--fade-in 缺少值"),
+            },
+            "--fade-out" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    match val.trim().parse::<f64>() {
+                        Ok(sec) if sec.is_finite() && sec >= 0.0 => opts.fade_out = sec,
+                        _ => return Outcome::error(format!("--fade-out 需非负秒数，收到: {val}")),
+                    }
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--fade-out 缺少值"),
+            },
+            "--speed" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    match val.trim().parse::<f64>() {
+                        Ok(f) if f.is_finite() && (0.25..=4.0).contains(&f) => opts.speed = Some(f),
+                        _ => return Outcome::error(format!("--speed 需 0.25..4.0 的数字，收到: {val}")),
+                    }
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--speed 缺少值"),
+            },
+            "--delay-ms" | "--delay" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    match args::parse_int_strict(val) {
+                        Some(ms) if (0..=600_000).contains(&ms) => opts.delay_ms = ms,
+                        _ => {
+                            return Outcome::error(format!(
+                                "--delay-ms 需 0..600000 的整数毫秒，收到: {val}"
+                            ));
+                        }
+                    }
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--delay-ms 缺少值（毫秒，如 500）"),
+            },
+            "--output" | "-o" => match command_args.get(arg_idx + 1) {
+                Some(val) => {
+                    output_flag = val.clone();
+                    arg_idx += 1;
+                }
+                None => return Outcome::error("--output 缺少值"),
+            },
+            _ if !arg.starts_with('-') => positional.push(arg.to_string()),
+            _ => {}
+        }
+        arg_idx += 1;
+    }
+    if positional.is_empty() {
+        return Outcome::error(
+            "用法: audio filter <音频> <输出> [--volume-db 6] [--loudnorm] [--denoise] [--fade-in 1] [--fade-out 1] [--speed 1.2] [--reverse] [--echo]",
+        );
+    }
+    let abs_input = absolute(&positional[0]);
+    if !path_exists(&abs_input) {
+        return missing_path(&abs_input);
+    }
+    let output_raw = if !output_flag.is_empty() {
+        output_flag
+    } else if let Some(second) = positional.get(1) {
+        second.clone()
+    } else {
+        return Outcome::error("需要指定输出路径（第二个位置参数或 --output）");
+    };
+    let abs_output = absolute(&output_raw);
+    let runner = match current_runner() {
+        Ok(runner) => runner,
+        Err(outcome) => return outcome,
+    };
+    let log = logger(hooks, false);
+    match studio::filter_audio(&runner, &abs_input, &abs_output, &opts, &log) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err.to_string()),
     }
 }
 

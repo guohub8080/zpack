@@ -20,9 +20,9 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use hadris_fs::host::TreeOptions;
-use hadris_fs::{
-    DateTime, Field, Node, Owner, Permissions, SetAttr, Tree, TreeEntry, Warning, WarningKind,
-};
+#[cfg(unix)]
+use hadris_fs::{Owner, Permissions};
+use hadris_fs::{DateTime, Field, Node, SetAttr, Tree, TreeEntry, Warning, WarningKind};
 use hadris_io::StdIo;
 use hadris_storage::BlockSize;
 use hadris_storage::sync::StreamDevice;

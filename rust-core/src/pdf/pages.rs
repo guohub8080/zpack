@@ -286,6 +286,121 @@ pub fn page_has_font(document: &Document, page_dict: &Dictionary) -> bool {
         })
 }
 
+/// 读取页面主光栅图（`/Subtype /Image` XObject，含继承资源与嵌套 `/Form` XObject）的观看态像素宽高。
+/// - 仅扫描对象头字典，**零流解压开销**；
+/// - 页面存在多张内嵌图（如主扫描图 + 角落印章或遮罩）时，优先选非 `/ImageMask` 且像素面积最大的一张，
+///   仅存在 `/ImageMask`（如 1-bit CCITT 传真扫描页）时回落到面积最大的掩模图；
+/// - 若页面有效旋转角为 90° / 270°，按观看态对调 `(height_px, width_px)`，与 [`PageInfo::viewing_size`] 对齐。
+pub fn page_primary_image_pixels(document: &Document, info: &PageInfo) -> Option<(u32, u32)> {
+    let resources = inherited(document, &info.dict, b"Resources")
+        .and_then(|res| resolve(document, res))?;
+    let mut best_color: Option<(u32, u32, u64)> = None;
+    let mut best_mask: Option<(u32, u32, u64)> = None;
+    collect_largest_image_xobject(
+        document,
+        resources,
+        0,
+        &mut HashSet::new(),
+        &mut best_color,
+        &mut best_mask,
+    );
+    let (raw_width, raw_height, _) = best_color.or(best_mask)?;
+    if info.rotate == 90 || info.rotate == 270 {
+        Some((raw_height, raw_width))
+    } else {
+        Some((raw_width, raw_height))
+    }
+}
+
+fn collect_largest_image_xobject(
+    document: &Document,
+    resources: &Object,
+    depth: usize,
+    visited: &mut HashSet<ObjectId>,
+    best_color: &mut Option<(u32, u32, u64)>,
+    best_mask: &mut Option<(u32, u32, u64)>,
+) {
+    let Ok(resources_dict) = resources.as_dict() else {
+        return;
+    };
+    let Some(xobjects) = resources_dict
+        .entry(b"XObject")
+        .and_then(|value| resolve(document, value))
+        .and_then(dict_of)
+    else {
+        return;
+    };
+    for (_, xobject) in xobjects.iter() {
+        if let Ok(xobject_id) = xobject.as_reference()
+            && !visited.insert(xobject_id)
+        {
+            continue;
+        }
+        let Some(target) = resolve(document, xobject) else {
+            continue;
+        };
+        let Ok(stream) = target.as_stream() else {
+            continue;
+        };
+        let Some(subtype) = stream.dict.entry(b"Subtype").and_then(name_of) else {
+            continue;
+        };
+        if subtype == b"Image" {
+            let width_opt = stream
+                .dict
+                .entry(b"Width")
+                .or_else(|| stream.dict.entry(b"W"))
+                .and_then(|val| resolve(document, val))
+                .and_then(number_of)
+                .map(|num| num.round() as i64)
+                .and_then(|num| u32::try_from(num).ok())
+                .filter(|&num| num > 0);
+            let height_opt = stream
+                .dict
+                .entry(b"Height")
+                .or_else(|| stream.dict.entry(b"H"))
+                .and_then(|val| resolve(document, val))
+                .and_then(number_of)
+                .map(|num| num.round() as i64)
+                .and_then(|num| u32::try_from(num).ok())
+                .filter(|&num| num > 0);
+            let (Some(width), Some(height)) = (width_opt, height_opt) else {
+                continue;
+            };
+            let area = u64::from(width).saturating_mul(u64::from(height));
+            let is_mask = stream
+                .dict
+                .entry(b"ImageMask")
+                .and_then(|val| resolve(document, val))
+                .and_then(|val| val.as_bool().ok())
+                .unwrap_or(false);
+            let slot = if is_mask {
+                &mut *best_mask
+            } else {
+                &mut *best_color
+            };
+            if slot.is_none_or(|(_, _, prev_area)| area > prev_area) {
+                *slot = Some((width, height, area));
+            }
+        } else if subtype == b"Form"
+            && depth < MAX_FORM_DEPTH
+            && let Some(nested_resources) = stream
+                .dict
+                .entry(b"Resources")
+                .and_then(|nested| resolve(document, nested))
+        {
+            collect_largest_image_xobject(
+                document,
+                nested_resources,
+                depth + 1,
+                visited,
+                best_color,
+                best_mask,
+            );
+        }
+    }
+}
+
 fn resources_declare_font(
     document: &Document,
     resources: &Object,
@@ -468,5 +583,29 @@ mod tests {
         assert_eq!(pages.len(), 2);
         assert!(pages[1].dict.is_empty());
         assert_eq!(pages[1].media_box, default_media_box());
+    }
+
+    #[test]
+    fn primary_image_pixels_picks_largest_raster_and_respects_rotation() {
+        let document = load(&serialize(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /XObject << /Thumb 5 0 R /Scan 6 0 R >> >> >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate 90 /Resources << /XObject << /FormWrap 7 0 R >> >> >>",
+            "<< /Type /XObject /Subtype /Image /Width 120 /Height 80 /Length 0 >>\nstream\n\nendstream",
+            "<< /Type /XObject /Subtype /Image /Width 2480 /Height 3508 /Length 0 >>\nstream\n\nendstream",
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 595 842] /Resources << /XObject << /Nested 6 0 R >> >> /Length 0 >>\nstream\n\nendstream",
+        ]));
+        let infos = page_infos(&document).expect("页树");
+        assert_eq!(
+            page_primary_image_pixels(&document, &infos[0]),
+            Some((2480, 3508)),
+            "应选面积最大的主扫描图而非小缩略图"
+        );
+        assert_eq!(
+            page_primary_image_pixels(&document, &infos[1]),
+            Some((3508, 2480)),
+            "嵌套在 Form XObject 内且带 /Rotate 90 的页应按观看态对调像素宽高"
+        );
     }
 }

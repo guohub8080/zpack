@@ -17,19 +17,20 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{self, BufReader, Read};
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tar::{Archive, EntryType, Header};
 
 use super::cancel::{self, CancelAwareReader};
 use super::common::{
     LogSink, ProgressReporter, ScannedEntry, clean_entry_name, decode_entry_name,
-    is_unsafe_entry_path, prepare_extract_root, to_slash_name,
+    duplicate_check_key, is_unsafe_entry_path, prepare_extract_root, to_slash_name,
 };
 use super::format::Format;
 use super::source::ArchiveSource;
 use super::stream::{self, open_decoder};
 use super::tarlenient::{self, LenientTarStream};
-use super::writeout::{self, TargetFile};
+use super::writeout::{self, CopyFileOptions, TargetFile};
 use super::{
     ArchiveEntry, ArchiveListing, EngineError, ExtractOptions, ExtractStats, Logger, TestReport,
 };
@@ -55,7 +56,7 @@ enum EntryKind {
     Hardlink,
 }
 
-/// 预扫后的 tar 条目：归一化名 + 类型 / 链接目标 / 尺寸 / 权限
+/// 预扫后的 tar 条目：归一化名 + 类型 / 链接目标 / 尺寸 / 权限 / 修改时间
 struct ScannedTarEntry {
     clean_name: GoStr,
     is_dir_entry: bool,
@@ -64,6 +65,7 @@ struct ScannedTarEntry {
     link_name: GoStr,
     entry_size: i64,
     entry_mode: u32,
+    modified: Option<SystemTime>,
 }
 
 /// 一条打开的 tar 流：解压层外面套宽容适配层，再套读缓冲
@@ -171,6 +173,11 @@ fn tar_entry_from_header(
     if clean_name.is_empty() {
         return Ok(None);
     }
+    let modified = header
+        .mtime()
+        .ok()
+        .filter(|&secs| secs > 0)
+        .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
     let mut scanned = ScannedTarEntry {
         clean_name,
         is_dir_entry: false,
@@ -178,6 +185,7 @@ fn tar_entry_from_header(
         link_name: GoStr::default(),
         entry_size: entry_size as i64,
         entry_mode: header.mode().unwrap_or(0),
+        modified,
     };
     match header.entry_type() {
         regular_type if is_regular_entry_type(regular_type) => {}
@@ -285,10 +293,11 @@ fn scan_tar_archive(
         else {
             continue;
         };
-        if !scanned.is_dir_entry && seen_names.contains(&scanned.clean_name) {
+        let dedup_key = duplicate_check_key(&scanned.clean_name);
+        if !scanned.is_dir_entry && seen_names.contains(&dedup_key) {
             return Err(format!("归档含重复条目名: {}", scanned.clean_name.lossy_text()).into());
         }
-        seen_names.insert(scanned.clean_name.clone());
+        seen_names.insert(dedup_key);
         entries.push(scanned);
     }
     Ok(entries)
@@ -390,10 +399,15 @@ fn extract_tar_stream(
             }
             EntryKind::File => {
                 let mut entry_reader = CancelAwareReader::new(&mut entry);
+                let copy_options = CopyFileOptions {
+                    expected_size: (scanned.entry_size > 0).then_some(scanned.entry_size as u64),
+                    modified: scanned.modified,
+                };
                 let skipped_file = tar_write_out_file(
                     &mut entry_reader,
                     &target_path,
                     scanned.entry_mode,
+                    copy_options,
                     force_overwrite,
                     skipped_files,
                     log,
@@ -545,6 +559,7 @@ fn tar_write_out_file(
     entry_reader: &mut (impl Read + ?Sized),
     target_path: &OsStr,
     entry_mode: u32,
+    copy_options: CopyFileOptions,
     force_overwrite: bool,
     skipped_files: &AtomicI64,
     log: Option<&LogSink>,
@@ -560,7 +575,7 @@ fn tar_write_out_file(
         skipped_files.fetch_add(1, Ordering::SeqCst);
         return Ok(true);
     };
-    writeout::copy_into_file(entry_reader, target_file, target_path)
+    writeout::copy_into_file_with_options(entry_reader, target_file, target_path, copy_options)
         .map_err(|io_err| EngineError::from_io(&io_err))?;
     Ok(false)
 }
@@ -576,14 +591,20 @@ fn copy_extracted_file(
 ) -> Result<bool, String> {
     let mut source_file = std::fs::File::open(source_path)
         .map_err(|_| format!("硬链接目标未解出: {}", source_path.to_string_lossy()))?;
-    let source_mode = source_file
-        .metadata()
-        .map(|source_info| unix_perm_bits(&source_info) & PERMISSION_MASK)
+    let source_meta = source_file.metadata().ok();
+    let source_mode = source_meta
+        .as_ref()
+        .map(|source_info| unix_perm_bits(source_info) & PERMISSION_MASK)
         .unwrap_or(0);
+    let copy_options = CopyFileOptions {
+        expected_size: source_meta.as_ref().map(std::fs::Metadata::len),
+        modified: source_meta.and_then(|meta| meta.modified().ok()),
+    };
     tar_write_out_file(
         &mut source_file,
         target_path,
         source_mode,
+        copy_options,
         force_overwrite,
         skipped_files,
         log,

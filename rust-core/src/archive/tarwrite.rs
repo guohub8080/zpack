@@ -10,6 +10,7 @@
 
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::path::Path;
 use std::time::SystemTime;
@@ -41,8 +42,23 @@ const PREFIX_LEN: usize = 155;
 /// 11 位八进制的上限（ustar 的 size / mtime 字段；超出走 PAX 记录）
 const MAX_OCTAL11: u64 = 0o77_777_777_777;
 
-/// 并行 gzip 的线程上限（与 zip 压缩侧同一预算）
-const GZIP_MAX_WORKERS: usize = 8;
+/// 并行 gzip 的线程上限（与 zip 压缩侧同一预算，对齐 `--jobs 1..=64` 的契约范围）
+const GZIP_MAX_WORKERS: usize = 64;
+
+/// zstd 多线程压缩的线程上限（同上；libzstd 自己的线程池）
+const ZSTD_MAX_WORKERS: usize = 64;
+
+/// xz 多线程压缩的线程上限（结合物理内存护栏防大字典 OOM）
+const XZ_MAX_WORKERS: usize = 32;
+
+/// xz 多线程分块的下限（4 MiB；实际取 `max(dict_size, 4 MiB)` 兼顾并行块数与压缩率）
+const XZ_MT_MIN_BLOCK_BYTES: u64 = 4 << 20;
+
+/// 归档输出写缓冲大小（256 KiB）
+const TAR_OUTPUT_BUFFER_BYTES: usize = 256 << 10;
+
+/// zstd 的压缩档下限（libzstd 中 `0` 表示默认档 3 而非最快档；`--level 0` 归一到最快档 1）
+const ZSTD_MINIMUM_LEVEL: u32 = 1;
 
 /// 拷贝文件内容的缓冲（字节）
 const COPY_BUFFER_BYTES: usize = 128 << 10;
@@ -160,24 +176,27 @@ pub fn seconds_floor(modified: SystemTime) -> i64 {
     }
 }
 
-/// tar 的压缩壳：顺序写 + 显式收尾（编码器都要收尾才吐完流尾）
-enum TarSink {
-    Plain(BufWriter<File>),
-    Gzip(ParallelGzip<BufWriter<File>>),
-    GzipStream(GzipStream<BufWriter<File>>),
+/// tar 的压缩壳：顺序写 + 显式收尾（编码器都要收尾并刷空内层写入器才算落盘完成）
+enum TarSink<W: Write = BufWriter<File>> {
+    Plain(W),
+    Gzip(ParallelGzip<W>),
+    GzipStream(GzipStream<W>),
     /// `Option` 是为了收尾：`XzWriter::finish` 吃掉自身
-    Xz(Option<lzma_rust2::XzWriter<BufWriter<File>>>),
-    Zstd(zstd::stream::write::Encoder<'static, BufWriter<File>>),
-    Bzip2(BzEncoder<BufWriter<File>>),
+    Xz(Option<lzma_rust2::XzWriter<W>>),
+    /// 多线程分块 xz（`--jobs > 1`）
+    XzMt(Option<lzma_rust2::XzWriterMt<W>>),
+    Zstd(zstd::stream::write::Encoder<'static, W>),
+    Bzip2(BzEncoder<W>),
 }
 
-impl Write for TarSink {
+impl<W: Write> Write for TarSink<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
             TarSink::Plain(sink) => sink.write(buf),
             TarSink::Gzip(sink) => sink.write(buf),
             TarSink::GzipStream(sink) => sink.write(buf),
             TarSink::Xz(sink) => sink.as_mut().expect("收尾后不再写").write(buf),
+            TarSink::XzMt(sink) => sink.as_mut().expect("收尾后不再写").write(buf),
             TarSink::Zstd(sink) => sink.write(buf),
             TarSink::Bzip2(sink) => sink.write(buf),
         }
@@ -189,22 +208,36 @@ impl Write for TarSink {
             TarSink::Gzip(sink) => sink.flush(),
             TarSink::GzipStream(sink) => sink.flush(),
             TarSink::Xz(sink) => sink.as_mut().expect("收尾后不再写").flush(),
+            TarSink::XzMt(sink) => sink.as_mut().expect("收尾后不再写").flush(),
             TarSink::Zstd(sink) => sink.flush(),
             TarSink::Bzip2(sink) => sink.flush(),
         }
     }
 }
 
-impl TarSink {
-    /// 收尾：吐完压缩流的尾部，缓冲全部落盘
+impl<W: Write> TarSink<W> {
+    /// 收尾：吐完压缩流的尾部并显式刷空内层写入器（防 `BufWriter::drop` 静默吞掉落盘失败）
     fn finish(&mut self) -> io::Result<()> {
         match self {
             TarSink::Plain(sink) => sink.flush(),
             TarSink::Gzip(sink) => sink.finish(),
             TarSink::GzipStream(sink) => sink.finish(),
-            TarSink::Xz(sink) => sink.take().expect("只收尾一次").finish().map(|_| ()),
-            TarSink::Zstd(sink) => sink.do_finish(),
-            TarSink::Bzip2(sink) => sink.try_finish(),
+            TarSink::Xz(sink) => {
+                let mut inner = sink.take().expect("只收尾一次").finish()?;
+                inner.flush()
+            }
+            TarSink::XzMt(sink) => {
+                let mut inner = sink.take().expect("只收尾一次").finish()?;
+                inner.flush()
+            }
+            TarSink::Zstd(sink) => {
+                sink.do_finish()?;
+                sink.get_mut().flush()
+            }
+            TarSink::Bzip2(sink) => {
+                sink.try_finish()?;
+                sink.get_mut().flush()
+            }
         }
     }
 }
@@ -216,7 +249,21 @@ fn build_sink(
     level: DeflateLevel,
     jobs: usize,
 ) -> Result<TarSink, EngineError> {
-    let buffered = BufWriter::new(output);
+    build_sink_with(
+        BufWriter::with_capacity(TAR_OUTPUT_BUFFER_BYTES, output),
+        tar_format,
+        level,
+        jobs,
+    )
+}
+
+/// 泛型构造压缩壳（主路径包 `BufWriter<File>`，单测可注入故障写入器验证收尾刷盘）
+fn build_sink_with<W: Write>(
+    buffered: W,
+    tar_format: Format,
+    level: DeflateLevel,
+    jobs: usize,
+) -> Result<TarSink<W>, EngineError> {
     let stream_failed = |stream_name: &str, io_err: io::Error| {
         EngineError::Message(format!(
             "创建 {stream_name} 流失败: {}",
@@ -238,14 +285,40 @@ fn build_sink(
                 )
             }
         }
-        Format::TarXz => TarSink::Xz(Some(
-            lzma_rust2::XzWriter::new(buffered, lzma_rust2::XzOptions::with_preset(level))
-                .map_err(|io_err| stream_failed("xz", io_err))?,
-        )),
-        Format::TarZst => TarSink::Zstd(
-            zstd::stream::write::Encoder::new(buffered, level as i32)
-                .map_err(|io_err| stream_failed("zstd", io_err))?,
-        ),
+        Format::TarXz => {
+            let mut xz_options = lzma_rust2::XzOptions::with_preset(level);
+            let xz_workers = super::sevenzwrite::safe_sevenz_threads(
+                level,
+                jobs.min(XZ_MAX_WORKERS),
+                super::sevenzwrite::host_physical_memory_bytes(),
+            );
+            if xz_workers > 1 {
+                let block_bytes = u64::from(xz_options.lzma_options.dict_size)
+                    .max(XZ_MT_MIN_BLOCK_BYTES);
+                xz_options.block_size = NonZeroU64::new(block_bytes);
+                TarSink::XzMt(Some(
+                    lzma_rust2::XzWriterMt::new(buffered, xz_options, xz_workers as u32)
+                        .map_err(|io_err| stream_failed("xz", io_err))?,
+                ))
+            } else {
+                TarSink::Xz(Some(
+                    lzma_rust2::XzWriter::new(buffered, xz_options)
+                        .map_err(|io_err| stream_failed("xz", io_err))?,
+                ))
+            }
+        }
+        Format::TarZst => {
+            let zstd_level = level.max(ZSTD_MINIMUM_LEVEL) as i32;
+            let mut encoder = zstd::stream::write::Encoder::new(buffered, zstd_level)
+                .map_err(|io_err| stream_failed("zstd", io_err))?;
+            // 多线程压缩：线程数按并行度给（单线程不开）。同一个并行度产出确定
+            if jobs > 1 {
+                encoder
+                    .multithread(jobs.min(ZSTD_MAX_WORKERS) as u32)
+                    .map_err(|io_err| stream_failed("zstd", io_err))?;
+            }
+            TarSink::Zstd(encoder)
+        }
         Format::TarBz2 => {
             let bzip2_level = level.clamp(BZIP2_MINIMUM_LEVEL, BZIP2_MAXIMUM_LEVEL);
             TarSink::Bzip2(BzEncoder::new(
@@ -615,6 +688,7 @@ fn split_ustar_path(name: &[u8]) -> Option<(&[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -896,6 +970,7 @@ mod tests {
     }
 
     /// 五种 tar 格式 × 若干档位：符号链接保留、权限与整秒时间、长名；同输入产出确定
+    #[cfg(unix)]
     #[test]
     fn all_shells_round_trip_and_deterministic() {
         let source = ScratchDir::new("shells");
@@ -997,5 +1072,151 @@ mod tests {
             EngineError::Message(format!("非常规文件，无法打包: {fifo_path}"))
         );
         assert!(!std::path::Path::new(&output).exists());
+    }
+
+    /// tar.zst 多线程：`--jobs > 1` 时 libzstd 按并行度起线程池——各档并行度都解得回去、
+    /// 同参数产出确定；单线程与多线程写出的流解码器都认
+    #[test]
+    fn tar_zst_multithread_round_trips_and_is_deterministic() {
+        let source = ScratchDir::new("zst-mt");
+        let outputs = ScratchDir::new("zst-mt-out");
+        let text = "zstd 多线程压缩 ".repeat(20_000);
+        let mut random_state = 0x0bad_f00d_dead_beefu64;
+        let binary: Vec<u8> = (0..3 << 20)
+            .map(|_| {
+                random_state ^= random_state << 13;
+                random_state ^= random_state >> 7;
+                random_state ^= random_state << 17;
+                random_state as u8
+            })
+            .collect();
+        std::fs::write(source.path("a.txt"), text.as_bytes()).unwrap();
+        std::fs::write(source.path("b.bin"), &binary).unwrap();
+        let base_name = source.base_name();
+        for jobs in [1usize, 2, 8, 64] {
+            let tag = format!("{jobs}-out.tar.zst");
+            let (compressed, _) = compress(&source, &outputs.path(&tag), 6, jobs);
+            assert_eq!(&compressed[..4], &[0x28, 0xb5, 0x2f, 0xfd], "zstd 魔数");
+            let entries = read_tar(&decode(Format::TarZst, &compressed));
+            assert_eq!(entries.len(), 2, "jobs = {jobs}");
+            for entry in &entries {
+                let expected = if entry.name == format!("{base_name}/a.txt").as_bytes() {
+                    text.as_bytes()
+                } else {
+                    assert_eq!(
+                        entry.name,
+                        format!("{base_name}/b.bin").as_bytes(),
+                        "jobs = {jobs}"
+                    );
+                    binary.as_slice()
+                };
+                assert_eq!(entry.data, expected, "jobs = {jobs}");
+                // 普通文件：类型与尺寸对得上、没有链接目标
+                assert_eq!(
+                    entry.header.entry_type(),
+                    tar::EntryType::Regular,
+                    "jobs = {jobs}"
+                );
+                assert_eq!(
+                    usize::try_from(entry.header.size().unwrap()),
+                    Ok(expected.len()),
+                    "jobs = {jobs}"
+                );
+                assert!(entry.link_name.is_none(), "jobs = {jobs}");
+            }
+            // 同参数产出确定
+            let (again, _) = compress(&source, &outputs.path(&format!("again-{tag}")), 6, jobs);
+            assert_eq!(again, compressed, "jobs = {jobs}");
+        }
+        // --level 0 归一到最快档 1（不落到 libzstd 默认档 3），往返完好
+        let (level_zero, _) = compress(&source, &outputs.path("lvl0.tar.zst"), 0, 1);
+        let (level_one, _) = compress(&source, &outputs.path("lvl1.tar.zst"), 1, 1);
+        assert_eq!(level_zero, level_one, "zstd level 0 应等价于最快档 1");
+    }
+
+    /// 回归：全部 tar 压缩壳（Plain / Gzip 单流与并行 / Xz / Zstd / Bzip2）在 `finish()` 时
+    /// 必须显式刷新内层写入器，绝不让 `BufWriter::drop` 静默吞掉落盘失败
+    #[test]
+    fn tar_sink_finish_flushes_inner_writer_for_every_codec() {
+        struct FlushFailingWriter;
+        impl Write for FlushFailingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("磁盘刷盘失败"))
+            }
+        }
+
+        let cases = [
+            (Format::Tar, 1usize),
+            (Format::TarGz, 1),
+            (Format::TarGz, 2),
+            (Format::TarXz, 1),
+            (Format::TarXz, 2),
+            (Format::TarZst, 1),
+            (Format::TarBz2, 1),
+        ];
+        for (format, jobs) in cases {
+            let mut sink = build_sink_with(FlushFailingWriter, format, 1, jobs).unwrap();
+            sink.write_all(b"tar payload bytes").unwrap();
+            let err_text = sink
+                .finish()
+                .expect_err(&format!("{format:?} (jobs={jobs}) finish 必须传播内层 flush 错误"))
+                .to_string();
+            assert!(
+                err_text.contains("磁盘刷盘失败"),
+                "{format:?} (jobs={jobs}): {err_text}"
+            );
+        }
+    }
+
+    /// tar.xz 多线程分块写入与 mtime 恢复往返验证
+    #[test]
+    fn tar_xz_multithread_round_trips_and_restores_mtime() {
+        let source = ScratchDir::new("xz-mt");
+        let outputs = ScratchDir::new("xz-mt-out");
+        let payload = "tar.xz 多线程分块压缩往返校验 0123456789abcdef\n".repeat(40_000);
+        let file_path = source.path("big.txt");
+        std::fs::write(&file_path, payload.as_bytes()).unwrap();
+        let expected_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_701_234_567);
+        std::fs::File::options()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(expected_mtime)
+            .unwrap();
+
+        let archive_path = outputs.path("mt.tar.xz");
+        let (compressed, _) = compress(&source, &archive_path, 3, 4);
+        assert_eq!(
+            &compressed[..6],
+            &[0xfd, b'7', b'z', b'X', b'Z', 0x00],
+            "xz 魔数"
+        );
+        let extract_dir = outputs.path("extracted");
+        super::super::extract(
+            &super::super::ExtractOptions {
+                archive_path,
+                output_dir: extract_dir.clone(),
+                force: true,
+                jobs: 2,
+                password: String::new(),
+                password_resolver: None,
+                temp_dir: String::new(),
+            },
+            None,
+        )
+        .unwrap();
+        let restored_path = Path::new(&extract_dir)
+            .join(source.base_name())
+            .join("big.txt");
+        assert_eq!(std::fs::read(&restored_path).unwrap(), payload.as_bytes());
+        let restored_mtime = std::fs::metadata(&restored_path).unwrap().modified().unwrap();
+        let diff = restored_mtime
+            .duration_since(expected_mtime)
+            .or_else(|_| expected_mtime.duration_since(restored_mtime))
+            .unwrap();
+        assert!(diff.as_secs() <= 2, "tar.xz 解压应恢复 mtime: diff={diff:?}");
     }
 }

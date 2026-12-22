@@ -94,20 +94,28 @@ zpack hash --check <清单>                 # {"checked":N,"matched":N,"mismatch
 
 ```
 zpack media info <输入>
-zpack media convert <输入> <输出.mp4|mkv|mov|webm|mp3|m4a|flac|opus|wav> [--screen <2160p|1440p|1080p|720p|480p|360p>] [--codec <h264|hevc|vp9|av1>] [--preset <ID>] [--bake]
-zpack media compress <输入> [--target-size <50%|100MB|cd|dvd|...>] [--output <输出>] [--preset <ID>] [--screen ...] [--codec ...]
+zpack media hwaccel
+zpack media convert <输入> <输出.mp4|mkv|mov|webm|avi|flv|wmv|mpg|vob|ts|m2ts|3gp|3g2|ogv|swf|mp3|m4a|flac|opus|wav> [--screen <2160p|1440p|1080p|720p|480p|360p>] [--codec <h264|hevc|vp9|av1>] [--crf <0-51>] [--hwaccel <off|auto|nvenc|qsv|amf|videotoolbox|mf>] [--preset <ID>] [--bake]
+zpack media compress <输入> [--target-size <50%|100MB|cd|dvd|...>] [--two-pass] [--hwaccel ...] [--output <输出>] [--preset <ID>] [--screen ...] [--codec ...]
     # 缺省输出=同目录 <名>.mp4
-zpack media clip <输入> (--seconds-from <秒> --seconds-to <秒> | --frame-from <N> --frame-to <N>) [--output <输出>]
-    # 区间左闭右开 [from, to)：to 时刻/帧不含（见 §2——与 PDF 页码的双闭区间不同）
-    # 缺省输出=同目录 <名>_<起>-<止>s.<原扩展名>（如 video_2.5-7.8s.mp4）
+zpack media clip <输入> [输出] (--from/--start/--seconds-from <秒|HH:MM:SS> --to/--end/--seconds-to <秒|HH:MM:SS> | --frame-from <N> --frame-to <N>) [--copy] [--output <输出>]
+zpack media split <输入> (--count <N> | --duration <秒> | --size <体积>) [--reencode] [--output-dir <目录>]
 zpack media merge <视频1> <视频2> [...] --output <输出> [--reference <基准路径>]
+zpack media mux <视频> <输出> --mode <mute|replace|bgm> [--audio <音频>] [--orig-vol <0-2>] [--bgm-vol <0-2>]
+zpack media demux <视频> [--output-dir <目录>]
 zpack media rotate-left | rotate-right | rotate-180 | mirror | flip <输入> <输出>
-zpack media bake <输入> <输出>
-zpack media screenshot <输入> [--time <秒> | --count <N> | --every <间隔秒> | --times <秒,...>] [--output <路径> | --output-dir <目录>] [--format <png|jpg>]
-    # 单帧缺省输出=同目录 <名>_shot.<格式>；多帧（--count/--every/--times）用 --output-dir
+zpack media crop <输入> <输出> --x <px> --y <px> --width <px> --height <px>
+zpack media delogo <输入> <输出> [--mode <delogo|blur>] (--box <x,y,w,h[,from,to]> ... | --x <px> --y <px> --width <px> --height <px> [--from <秒>] [--to <秒>])
+zpack media watermark <输入> <输出> --image <图片> [--position <bottom-right|...>] [--opacity <1-100>] [--scale <1-100>] [--from <秒>] [--to <秒>]
+zpack media subtitle <输入> <输出> ([--subtitle <字幕>] [--mode <soft|burn>] | --track <序号> --mode burn | --extract [--track <序号>])
+    # 外挂字幕自动识别 UTF-8 / UTF-16 / GBK 防中文乱码；也支持 .srt/.ass/.vtt 互转
+zpack media filter <输入> <输出> [--stabilize] [--pad <16:9|9:16|4:3|1:1|WxH[:color]>] [--reverse] [--deinterlace] [--denoise] [--grayscale] [--fade-in <秒>] [--fade-out <秒>] [--brightness <-1..1>] [--contrast <0..3>] [--saturation <0..3>]
+zpack media metadata <输入> <输出> [--strip-all | --title ... --artist ... --album ... --year ... --genre ... --comment ... --track ...]
+zpack media gif <输入> <输出.gif> [--fps <15>] [--width <480>] [--from <秒>] [--to <秒>]
+zpack media screenshot <输入> [输出] [--time/--at <秒|HH:MM:SS> | --count <N> | --every <间隔秒> | --times <秒,...>] [--output <路径> | --output-dir <目录>] [--format <png|jpg>]
 zpack media speed <输入> --factor <0.1-10> [--pitch-match] --output <输出>
-zpack media cover <输入> <图片> [--output <输出>]              # 缺省输出=同目录 <名>_cover.<原扩展名>
-zpack media insert-frame <输入> <图片> [--front|--back] [--output <输出>]   # 缺省 --front；缺省输出=同目录 <名>_framed.<原扩展名>
+zpack media cover <输入> <图片> [--output <输出>]
+zpack media insert-frame <输入> <图片> [输出] [--front|--back|--at <秒>] [--duration <秒>] [--output <输出>]
 zpack media preset [<ID>]
 ```
 
@@ -120,8 +128,15 @@ zpack media preset [<ID>]
 用途：音频格式互转（flac→mp3 等）、大文件压码率瘦身、读元信息。
 
 ```
-zpack audio convert <输入> <输出.mp3|m4a|flac|wav|ogg|opus> [--bitrate <Nk>] [--sample-rate <Hz>] [--mono]
+zpack audio convert <输入> <输出.mp3|m4a|aac|m4r|flac|wav|aiff|caf|ogg|opus|ac3|dts|wma|mp2|amr|wv> [--bitrate <Nk>] [--sample-rate <Hz>] [--mono]
 zpack audio compress <输入> [--bitrate <Nk>] [--mono] [--output <输出>]
+zpack audio merge <音1> <音2> [...] --output <输出> [--gap <静音秒>]
+zpack audio mix <音1> <音2> [...] --output <输出> [--duration <longest|shortest|first>]
+zpack audio clip <输入> [输出] --from <秒|HH:MM:SS> --to <秒|HH:MM:SS> [--output <输出>]
+zpack audio split <输入> (--count <N> | --duration <秒>) [--output-dir <目录>]
+zpack audio filter <输入> <输出> [--volume-db <dB>] [--loudnorm] [--denoise] [--reverse] [--echo] [--fade-in <秒>] [--fade-out <秒>] [--speed <0.25-4>] [--delay-ms <毫秒>]
+zpack audio cover <输入> <封面图> [--output <输出>]
+zpack audio metadata <输入> <输出> [--strip-all | --title ... --artist ... --album ... --year ... --genre ... --track ... --comment ...]
 zpack audio info <输入>
 ```
 
@@ -132,13 +147,18 @@ compress 缺省压到原始码率 50%（下限 32k）；目标 ≥ 原始报错�
 用途：格式互转（含 HEIC 手机照片、HDR 场景图）、压到目标体积、精确物理尺寸（打印毫米级）、旋转镜像、多图拼长图、提取 iPhone Live Photo 视频。
 
 ```
-zpack image new <输出> <尺寸> [--color <transparent|色名|#RRGGBB[AA]>] [--ppi <300>]   # 新建空白占位图（全格式；透明仅 png/webp/tiff 保真——jpg/bmp/gif 报错引导；尺寸=像素 800x600 / 物理 55x90mm+--ppi / 纸型 a4|a4l）
-zpack image convert <输入> <输出.jpg|png|webp|bmp|tiff|gif> [--quality <1-100>]
-zpack image compress <输入> ([--target-size <体积>] [--priority <size|quality>] | [--quality <1-100>]) [--output <输出>]
-zpack image resize <输入> <输出> <缩放方式> [--ppi <N>] [--quality <1-100>]
-zpack image rotate-left | rotate-right | rotate-180 | mirror | flip <输入> <输出> [--quality <N>]
-zpack image merge <图1> <图2> [...] [输出] [--reference <基准图>] [--direction <vertical|horizontal>] [--quality <N>]
-zpack image livephoto <IMG_XXXX.HEIC>
+zpack image new <输出> <尺寸> [--color <transparent|色名|#RRGGBB[AA]>] [--ppi <300>]
+zpack image convert <输入> <输出.jpg|png|webp|avif|bmp|tiff|gif|ico|tga|pcx> [--quality <1-100>] [--keep-exif]
+    # 纯 Rust 读写 ICO / TGA / PCX 并保留多帧动画 GIF；FFmpeg 可用时支持有损 WebP 与 AVIF 编码；--keep-exif 保留 JPEG EXIF 并归位 Orientation=1
+zpack image compress <输入> ([--target-size <体积>] [--priority <size|quality>] | [--quality <1-100>]) [--keep-exif] [--output <输出>]
+    # --target-size 支持 JPG 及（FFmpeg 可用时的）有损 WebP
+zpack image resize <输入> <输出> (<缩放方式> | --size <WxH[px|mm|cm|in]> [--exact]) [--ppi <N>] [--quality <1-100>] [--keep-exif]
+zpack image rotate-left | rotate-right | rotate-180 | mirror | flip <输入> <输出> [--quality <N>] [--keep-exif]
+zpack image crop <输入> <输出> --x <px> --y <px> --width <px> --height <px> [--quality <N>] [--keep-exif]
+zpack image watermark <输入> <输出> --image <图> [--position <bottom-right|...|tile>] [--opacity <1-100>] [--scale <1-100>] [--quality <N>] [--keep-exif]
+zpack image filter <输入> <输出> [--grayscale] [--sepia] [--invert] [--brightness <-100..100>] [--contrast <-100..100>] [--saturation <-100..100>] [--hue <-180..180>] [--blur <0..20>] [--sharpen <0..10>] [--quality <N>] [--keep-exif]
+zpack image merge <图1> <图2> [...] [输出] [--reference <基准图>] [--direction <vertical|horizontal>] [--gap <px>] [--quality <N>]
+zpack image livephoto <IMG_XXXX.HEIC> [--output-dir <目录>]
 zpack image info <输入>
 ```
 
@@ -155,14 +175,21 @@ info：`{"format":"jpeg","width":N,"height":N,"size_bytes":N,"color_model":"..."
 ```
 zpack pdf merge <1.pdf> <2.pdf> [...] <输出.pdf>
 zpack pdf extract <输入> --pages <页码规格> [--output <输出>]      # 缺省 <名>-extract.pdf
-zpack pdf rotate-left | rotate-right | rotate-180 <输入> [--pages <页码规格>] [--output <输出>]
+zpack pdf split <输入> [--every <每份页数,默认1>] [--output-dir <目录>]
+zpack pdf reorder <输入> --pages <页序规格> [--output <输出>]      # 保序重排/删页（如 3,1,2）；缺省 <名>-reordered.pdf
+zpack pdf rotate-left | rotate-right | rotate-180 | mirror <输入> [--pages <页码规格>] [--output <输出>]
 zpack pdf resize <输入> --size <纸型|自定义> [--pages <页码规格>] [--force] [--output <输出>]
+zpack pdf from-images <图1> [图2...] [--output <输出.pdf>] [--size <auto|a4|a4l|letter>] [--margin <mm>] [--quality <1-100>]
+zpack pdf compress <输入> [--quality <1-100>] [--no-reencode] [--output <输出>]
+zpack pdf encrypt <输入> --user-password <密码> [--owner-password <密码>] [--output <输出>]
+zpack pdf decrypt <输入> --password <密码> [--output <输出>]
+zpack pdf to-text <输入> [--pages <页码规格>] [--preview | --output <输出.txt>]
 zpack pdf info <输入> [--all-pages]
 ```
 
-resize --size 取值：纸型 `a0`-`a10`/B 系/`letter`/`legal`/`ledger`（尾缀 `L`/`P` 强制横/竖）| `210x297mm` | `8.5x11in` | `595x842`（pt）。语义：内容按页缩放（横页 best-fit 保横）；**文字页默认拒绝并点名页码**——`--pages` 圈住图片页避开或 `--force` 放行。rotate 为 /Rotate 元数据零损、增量叠加。
+resize --size 取值：纸型 `a0`-`a10`/B 系/`letter`/`legal`/`ledger`（尾缀 `L`/`P` 强制横/竖）| `210x297mm` | `8.5x11in` | `595x842`（pt）。语义：内容按页缩放（横页 best-fit 保横）；**文字页默认拒绝并点名页码**——`--pages` 圈住图片页避开或 `--force` 放行。rotate 为 /Rotate 元数据零损、增量叠加；mirror 为观看态左右镜像（CTM 矩阵无损包裹）。
 
-info：`{"page_count":N,"width_pt":N,"height_pt":N,"width_mm":N,"height_mm":N,"size_bytes":N,"rotation":N,"text_based":bool}`；--all-pages 另加 `"pages":[{"page":N,"width_pt":N,"height_pt":N,"rotation":N,"text":bool}]`。
+info：`{"page_count":N,"width_pt":N,"height_pt":N,"width_mm":N,"height_mm":N,"size_bytes":N,"rotation":N,"text_based":bool}`；--all-pages 另加 `"pages":[{"page":N,"width_pt":N,"height_pt":N,"rotation":N,"text":bool,"width_px":N,"height_px":N}]`（图片页带主光栅图 `width_px`/`height_px`，文字页只含 `text:true`）。
 
 ### 3.10 office——旧格式 Office 文档转现代格式
 
@@ -178,7 +205,16 @@ zpack office convert <输入> <输出> [--try-msoffice | --try-wps | --try-libre
 
 输出：`{"source_format":"xls(et)","target_format":"xlsx","size_bytes":N}`（--try-* 另有 `"engine":"libreoffice"`）。
 
-### 3.11 ffmpeg——原版 ffmpeg 全量透传
+### 3.11 ebook 与 rename——电子书与批量重命名
+
+```
+zpack ebook detect
+zpack ebook convert <输入> <输出> [--title <书名>] [--author <作者>]    # 内置纯 Rust 支持 txt/md/html ↔ epub（自动识别 UTF-8/UTF-16/GBK）；装有 Calibre 时支持 mobi/azw3/fb2/rtf
+zpack rename <文件...> [--find <文本> --replace <文本> [--regex]] [--prefix <前缀>] [--suffix <后缀>] [--case <lower|upper|title>] [--ext <扩展名>] [--number <prefix|suffix|replace> --number-start <1> --number-width <3>] [--date <prefix|suffix> [--exif-date] [--date-format <YYYYMMDD|YYYY-MM-DD|YYYY_MM_DD>]] [--dry-run]
+zpack rename --undo-pair "<原路径>=><现路径>" ...
+```
+
+### 3.12 ffmpeg——原版 ffmpeg 全量透传
 
 用途：zpack 未封装的长尾需求（特殊滤镜、滤镜链、协议源、设备采集、调试）——透传即得 ffmpeg 全部能力，无需等封装。
 

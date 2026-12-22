@@ -16,6 +16,7 @@ use crate::sizing::Sizer;
 use crate::ui::colors;
 use crate::ui::icons::Art;
 use crate::ui::parts::{self, BODY_SIZE, SIZE_LABEL_SIZE};
+use crate::ui::scale::{sp, st};
 use crate::ui::toolkit;
 
 /// 密钥长度档（段选顺序即此顺序）
@@ -243,19 +244,19 @@ fn result_card(state: KeysState, result: &ToolResult) -> AnyElement {
     if !result.error.is_empty() {
         let reason = result.error.clone();
         return parts::card()
-            .mt(px(CARD_TOP))
+            .mt(sp(CARD_TOP))
             .overflow_hidden()
             .child(
                 view()
                     .flex_row()
                     .items_center()
-                    .gap(px(CARD_ROW_GAP))
-                    .px(px(CARD_PAD_X))
-                    .py(px(ERROR_PAD_Y))
+                    .gap(sp(CARD_ROW_GAP))
+                    .px(sp(CARD_PAD_X))
+                    .py(sp(ERROR_PAD_Y))
                     .child(Art::Error.view(CARD_ART_SIZE))
                     .child(
                         text(reason)
-                            .text_size(px(BODY_SIZE))
+                            .text_size(st(BODY_SIZE))
                             .text_color(colors::danger())
                             .flex_1()
                             .min_w(px(0.0)),
@@ -265,7 +266,7 @@ fn result_card(state: KeysState, result: &ToolResult) -> AnyElement {
     }
     let saved = parent_dir(&result.output);
     parts::card()
-        .mt(px(CARD_TOP))
+        .mt(sp(CARD_TOP))
         .overflow_hidden()
         .child(card_head(generated_line(
             &state.result_bits.with(String::clone),
@@ -282,13 +283,13 @@ fn card_head(line: String) -> AnyElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(CARD_ROW_GAP))
-        .px(px(CARD_PAD_X))
-        .py(px(HEAD_PAD_Y))
+        .gap(sp(CARD_ROW_GAP))
+        .px(sp(CARD_PAD_X))
+        .py(sp(HEAD_PAD_Y))
         .border_b_1()
         .border_color(colors::border())
         .child(Art::Done.view(CARD_ART_SIZE))
-        .child(text(line).text_size(px(BODY_SIZE)))
+        .child(text(line).text_size(st(BODY_SIZE)))
         .into_element()
 }
 
@@ -299,11 +300,11 @@ fn key_row(art: Art, label: &'static str, path: String) -> AnyElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(CARD_ROW_GAP))
-        .px(px(CARD_PAD_X))
-        .py(px(HEAD_PAD_Y))
+        .gap(sp(CARD_ROW_GAP))
+        .px(sp(CARD_PAD_X))
+        .py(sp(HEAD_PAD_Y))
         .child(art.view(CARD_ART_SIZE))
-        .child(text(label).text_size(px(BODY_SIZE)).flex_none())
+        .child(text(label).text_size(st(BODY_SIZE)).flex_none())
         .child(toolkit::text_link_button(
             move || shown.clone(),
             label,
@@ -322,13 +323,13 @@ fn footer_row(dir: String) -> AnyElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(CARD_ROW_GAP))
-        .px(px(CARD_PAD_X))
-        .py(px(HEAD_PAD_Y))
+        .gap(sp(CARD_ROW_GAP))
+        .px(sp(CARD_PAD_X))
+        .py(sp(HEAD_PAD_Y))
         .bg(colors::surface_hover().opacity(FOOTER_TINT))
         .child(
             text("保存位置")
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted())
                 .flex_none(),
         )

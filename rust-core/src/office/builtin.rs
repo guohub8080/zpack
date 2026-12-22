@@ -30,6 +30,9 @@ pub(super) fn convert(
     request: &Request,
     log: Log<'_>,
 ) -> Result<(), String> {
+    if request.output_extension == ".pdf" {
+        return Err("内置引擎不支持导出 PDF——将尝试本机 Microsoft Office / WPS / LibreOffice".to_string());
+    }
     check_magic(input, request)?;
     let document = open_document(input, request)?;
     // 族匹配按内容再核一遍：容器里装的得是扩展名说的那一种文档

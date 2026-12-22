@@ -81,7 +81,7 @@ struct Registry {
 
 impl Registry {
     /// 登记表里还有谁（按 ID 排序）
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.lock().keys().cloned().collect();
         ids.sort();
@@ -131,7 +131,7 @@ impl Tasks {
     }
 
     /// 点名引擎（测试用脚本冒充）
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn with_engine(engine: impl Into<PathBuf>) -> Self {
         Tasks::build(Some(engine.into()), CANCEL_GRACE)
     }
@@ -304,7 +304,7 @@ impl Tasks {
     }
 
     /// 等登记表清空（每个任务都收了尾）最多 `limit` 这么久；清空了返回 true
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn wait_until_idle(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         while !self.registry.lock().is_empty() {
@@ -317,7 +317,7 @@ impl Tasks {
     }
 
     /// 在跑的任务 ID（按字典序）
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn running_ids(&self) -> Vec<String> {
         self.registry.ids()
     }

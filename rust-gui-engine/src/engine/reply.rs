@@ -30,7 +30,7 @@ impl Exit {
 
 /// 一条命令的结果：[`Done`](super::Event::Done) 的载荷，也是 [`Task::wait`](super::Task::wait)
 /// 的返回值。没有的字段是 None
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Reply {
     /// 退出码；被信号结束的记 -1
     pub exit_code: i32,

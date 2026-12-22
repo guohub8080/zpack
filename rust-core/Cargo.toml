@@ -9,6 +9,8 @@ rust-version.workspace = true
 chrono = "0.4"
 # Unicode 一般类别：strconv.Quote 的可打印判定要与 Go 的 unicode.IsPrint 一致
 unicode-general-category = "1"
+# Unicode NFC 规范化：macOS APFS/HFS+ 目录遍历常返回 NFD 组合序列，入包与解包统一规整为 NFC
+unicode-normalization = "0.1"
 crc32fast = "1"
 # 摘要与 rsa 0.10 同用 RustCrypto 0.11 线（同一份 digest crate，不重复编译）
 md-5 = "0.11"
@@ -48,12 +50,17 @@ zip = "9"
 tar = "0.4"
 # deflate（zip 条目、128KB 分块并行、gzip 壳）；后端 zlib-rs（纯 Rust），同步刷新与预置字典都齐
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# 高压档（level 7-9）小条目的 deflate 编码器：libdeflate（MIT，C，cc 静态编入；绑定 crate Apache-2.0）。
+# 近优解析，同档位比 zlib 再小几个百分点；不支持预置字典与流式刷新，只用于整条目一次压完的小条目
+libdeflater = "1.27"
 # bzip2 读写（纯 Rust 的 libbz2-rs-sys）——Go 侧没有成熟的纯 Go 编码器，tar.bz2 只能读；这里能写
 bzip2 = "0.6"
-# zstd（C 库 libzstd）读写；xz 与 lzip 走 lzma-rust2（纯 Rust）——版本钉在与 zip crate 同一条线上
-zstd = "0.14"
-# lzip 读取与 xz / lzma 编码器默认不编进来，要显式开
-lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "lzip", "encoder", "xz"] }
+# zstd（C 库 libzstd）读写；xz 与 lzip 走 lzma-rust2（纯 Rust）——版本钉在与 zip crate 同一条线上。
+# `zstdmt` 开 libzstd 的多线程压缩（tar.zst 按 `--jobs` 并行）：同一份静态库加一个宏，
+# 不引入任何非系统动态库
+zstd = { version = "0.14", features = ["zstdmt"] }
+# lzip 读取、xz / lzma 编码器与优化匹配器显式开启（optimization 显著加速 LZMA2/xz 读写）
+lzma-rust2 = { version = "0.25", default-features = false, features = ["std", "lzip", "encoder", "xz", "optimization"] }
 lz4_flex = "0.14"
 brotli = "9"
 # 7z 容器读取（写入走官方 C++ 引擎）：LZMA / LZMA2 / BZIP2 / PPMd / Deflate 全系与 AES-256 加密头。
@@ -97,3 +104,17 @@ hadris-fs = { version = "=3.0.0-rc.4", default-features = false, features = ["st
 hadris-storage = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }
 # StdIo 适配器：把 std::io 的读写与定位挪给 hadris 自己的同步接口（镜像输出端包了一层取消检查点）
 hadris-io = { version = "=3.0.0-rc.4", default-features = false, features = ["std", "sync"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# Windows 光盘刻录：直调系统内置 IMAPI2 COM 接口（MIT OR Apache-2.0，零外部 DLL 依赖，无需管理员权限）
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Storage_Imapi",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+] }
+# `#[implement(...)]` 宏展开依赖直接可见的 `windows_core` crate（与上面同一版，不新增依赖）
+windows-core = "0.62"

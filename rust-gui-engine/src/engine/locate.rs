@@ -23,11 +23,11 @@ const REPO_SEARCH_DEPTH: usize = 8;
 
 /// 测试用的覆盖：无头用例拿一个假引擎当被调方（答 `burn devices`、记下参数——有刻录机的流程
 /// 没有硬件也要走得到）。不走环境变量：改它在多线程的测试进程里不安全
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static NAMED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
 /// 测试用：把引擎换成 `path`，直到返回的守卫离开作用域
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn pin(path: PathBuf) -> Pinned {
     *NAMED
         .lock()
@@ -36,10 +36,10 @@ pub fn pin(path: PathBuf) -> Pinned {
 }
 
 /// [`pin`] 的守卫：离开作用域时换回来
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct Pinned;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for Pinned {
     fn drop(&mut self) {
         *NAMED
@@ -49,7 +49,7 @@ impl Drop for Pinned {
 }
 
 /// 测试点名的引擎（没点是 None）
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn pinned() -> Option<PathBuf> {
     NAMED
         .lock()
@@ -60,7 +60,7 @@ fn pinned() -> Option<PathBuf> {
 /// 找引擎；都没有时返回的文案即对外错误
 pub fn locate() -> Result<PathBuf, String> {
     // 测试点了名就用它（其余的定位规则一概不看）
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(path) = pinned() {
         return Ok(path);
     }
@@ -149,7 +149,6 @@ fn is_engine(path: &Path) -> bool {
     if !metadata.is_file() {
         return false;
     }
-    #[cfg(unix)]
     if !is_executable_file(&metadata) {
         return false;
     }

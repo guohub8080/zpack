@@ -87,6 +87,106 @@ pub(crate) struct JpegFrame {
     pub sampling: [u8; 4],
 }
 
+/// 从 JPEG 源文件提取首段 `Exif\0\0` APP1 载荷，并把其中的 IFD0 Orientation 标签原地复位为 1
+/// （因 zpack 已将像素物理定向为观看态，复位可避免相册二次旋转，同时完整保留相机/时间/GPS 等 EXIF）。
+pub(crate) fn extract_normalized_jpeg_exif(path: &str) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    extract_normalized_jpeg_exif_from_reader(&mut reader)
+}
+
+/// 从任意 JPEG 字节流提取首段 `Exif\0\0` APP1 载荷并把 Orientation 原地复位为 1
+pub(crate) fn extract_normalized_jpeg_exif_from_reader<R: BufRead + Seek>(
+    reader: &mut R,
+) -> Option<Vec<u8>> {
+    let mut soi = [0u8; 2];
+    reader.read_exact(&mut soi).ok()?;
+    if soi != JPEG_SOI {
+        return None;
+    }
+    loop {
+        let marker = read_marker(reader)?;
+        if marker == MARKER_SOS || marker == MARKER_EOI {
+            return None;
+        }
+        if marker == MARKER_TEM || (MARKER_RST_FIRST..=MARKER_RST_LAST).contains(&marker) {
+            continue;
+        }
+        let payload_len = read_segment_length(reader)?;
+        if marker == MARKER_APP1 && payload_len <= 65_533 {
+            let mut payload = vec![0u8; payload_len];
+            reader.read_exact(&mut payload).ok()?;
+            if payload.starts_with(b"Exif\0\0") {
+                reset_exif_orientation_in_place(&mut payload[6..]);
+                return Some(payload);
+            }
+        } else {
+            reader.seek(SeekFrom::Current(payload_len as i64)).ok()?;
+        }
+    }
+}
+
+/// 在 TIFF 字节块首张 IFD 中查找 Orientation (0x0112) 并将其 SHORT 值原地改为 1
+fn reset_exif_orientation_in_place(tiff: &mut [u8]) {
+    let Some(header) = TiffHeader::parse(tiff) else {
+        return;
+    };
+    if header.big {
+        return;
+    }
+    let ifd_offset = header.first_ifd_offset as usize;
+    if ifd_offset + 2 > tiff.len() {
+        return;
+    }
+    let count = usize::from(header.read_u16(&tiff[ifd_offset..ifd_offset + 2]));
+    for idx in 0..count {
+        let entry_start = ifd_offset + 2 + idx * 12;
+        if entry_start + 12 > tiff.len() {
+            break;
+        }
+        let tag = header.read_u16(&tiff[entry_start..entry_start + 2]);
+        let kind = header.read_u16(&tiff[entry_start + 2..entry_start + 4]);
+        let items = header.read_uint(&tiff[entry_start + 4..entry_start + 8]);
+        if tag == TAG_ORIENTATION && kind == TYPE_SHORT && items == 1 {
+            let one_bytes = if header.order == super::tiffmeta::ByteOrder::Little {
+                1u16.to_le_bytes()
+            } else {
+                1u16.to_be_bytes()
+            };
+            tiff[entry_start + 8] = one_bytes[0];
+            tiff[entry_start + 9] = one_bytes[1];
+            break;
+        }
+    }
+}
+
+/// 将 `Exif\0\0...` APP1 载荷注入编码好的 JPEG 字节流（紧接 SOI 或 JFIF APP0 之后）
+pub(crate) fn inject_jpeg_exif(jpeg_bytes: &[u8], exif_payload: &[u8]) -> Vec<u8> {
+    if jpeg_bytes.len() < 4
+        || jpeg_bytes[..2] != JPEG_SOI
+        || exif_payload.len() + 2 > usize::from(u16::MAX)
+    {
+        return jpeg_bytes.to_vec();
+    }
+    let mut insert_pos = 2usize;
+    // 若紧接 SOI 是 JFIF APP0 段，放到 APP0 之后，保持 JFIF 合规
+    if jpeg_bytes.len() >= 6 && jpeg_bytes[2] == MARKER_PREFIX && jpeg_bytes[3] == MARKER_APP0 {
+        let seg_len = usize::from(u16::from_be_bytes([jpeg_bytes[4], jpeg_bytes[5]]));
+        if seg_len >= 2 && 4 + seg_len <= jpeg_bytes.len() {
+            insert_pos = 4 + seg_len;
+        }
+    }
+    let seg_len = (exif_payload.len() + 2) as u16;
+    let mut out = Vec::with_capacity(jpeg_bytes.len() + 4 + exif_payload.len());
+    out.extend_from_slice(&jpeg_bytes[..insert_pos]);
+    out.push(MARKER_PREFIX);
+    out.push(MARKER_APP1);
+    out.extend_from_slice(&seg_len.to_be_bytes());
+    out.extend_from_slice(exif_payload);
+    out.extend_from_slice(&jpeg_bytes[insert_pos..]);
+    out
+}
+
 /// 读 EXIF Orientation（1–8；0 = 无标签）。只有 JPEG 与 TIFF 有这个惯例；
 /// 读不出、文件残缺一律当没有（Go 侧同样不因此报错）。
 /// 从流的开头读起——调用方刚嗅完魔数，游标还停在文件头之后
@@ -575,5 +675,26 @@ mod tests {
             read_orientation(&mut Cursor::new(b"IIxx\0\0\0\0"), ImageFormat::Tiff),
             0
         );
+    }
+
+    #[test]
+    fn extract_normalized_and_inject_exif_resets_orientation_to_one() {
+        let mut exif = b"Exif\0\0".to_vec();
+        exif.extend(tiff_with_orientation(true, 6, TYPE_SHORT));
+        let jfif = segment(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");
+        let src = jpeg_with(&[jfif.clone(), segment(0xE1, &exif)]);
+        assert_eq!(scan_jpeg(&mut Cursor::new(&src)).orientation, 6);
+
+        let normalized = extract_normalized_jpeg_exif_from_reader(&mut Cursor::new(&src))
+            .expect("应提取出 EXIF 载荷");
+        assert!(normalized.starts_with(b"Exif\0\0"));
+
+        let stripped = jpeg_with(&[jfif]);
+        assert_eq!(scan_jpeg(&mut Cursor::new(&stripped)).orientation, 0);
+
+        let reinjected = inject_jpeg_exif(&stripped, &normalized);
+        let scan = scan_jpeg(&mut Cursor::new(&reinjected));
+        assert!(scan.jfif, "原有 JFIF APP0 应保留在 EXIF APP1 之前");
+        assert_eq!(scan.orientation, 1, "旋转落盘后 EXIF Orientation 应归一为 1");
     }
 }

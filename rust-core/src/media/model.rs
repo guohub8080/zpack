@@ -6,8 +6,7 @@
 
 use super::decide::Mode;
 
-/// 正交指令（`--screen` / `--codec` 与音频质量旗标；零值 = 未启用）。
-/// 注：`--bake` 已退休——物理化统一走 `media bake` 一级命令
+/// 正交指令（`--screen` / `--codec` / `--bake` 与音频质量旗标；零值 = 未启用）
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     pub screen: String,
@@ -18,6 +17,14 @@ pub struct Options {
     pub mono: bool,
     /// 采样率 Hz（0 = 跟随源）
     pub sample_rate: i64,
+    /// 自定义恒定质量 CRF（0..=51；None = 引擎默认）
+    pub crf: Option<u8>,
+    /// 两遍编码（2-Pass，提升压缩率与码率精准度）
+    pub two_pass: bool,
+    /// GPU 硬件加速策略（空 / off / auto / nvenc / qsv / amf / videotoolbox / mf）
+    pub hwaccel: String,
+    /// 单遍转码/压缩时同步把可烤显示元数据（旋转 / SAR / VFR / HDR）物理固化进像素
+    pub bake: bool,
 }
 
 /// 流在执行时的去向
@@ -92,4 +99,10 @@ pub struct ExecParams {
     /// 矩阵写入角度（transform-matrix 路径，顺时针度数）
     pub write_matrix_angle: i32,
     pub has_matrix_write: bool,
+    /// 自定义恒定质量 CRF（None = 缺省）
+    pub crf: Option<u8>,
+    /// 两遍编码
+    pub two_pass: bool,
+    /// GPU 硬件加速策略（空 / off / auto / nvenc / qsv / amf / videotoolbox / mf）
+    pub hwaccel: String,
 }

@@ -8,6 +8,7 @@ use crate::tasks::{self, TaskInfo, TaskState};
 use crate::ui::colors;
 use crate::ui::icons::{Art, Icon};
 use crate::ui::parts;
+use crate::ui::scale::{sp, st};
 
 /// 清单顶部、卡片之间、卡内行间
 const LIST_TOP: f32 = 14.0;
@@ -45,8 +46,8 @@ fn list() -> impl IntoElement {
     let finished = tasks::finished_count();
     parts::scroll_page(
         view()
-            .gap(px(CARD_GAP))
-            .pt(px(LIST_TOP))
+            .gap(sp(CARD_GAP))
+            .pt(sp(LIST_TOP))
             .child(when(
                 move || finished.get() > 0,
                 move || clear_link(finished),
@@ -76,17 +77,17 @@ fn task_card(task: ReadSignal<TaskInfo>) -> impl IntoElement {
     let state_is = |state: TaskState| move || task.with(|task| task.state == state);
     let running = state_is(TaskState::Running);
     parts::card()
-        .gap(px(CARD_GAP))
-        .py(px(CARD_PAD_Y))
-        .px(px(CARD_PAD_X))
+        .gap(sp(CARD_GAP))
+        .py(sp(CARD_PAD_Y))
+        .px(sp(CARD_PAD_X))
         .child(
             view()
                 .flex_row()
                 .items_start()
-                .gap(px(CARD_GAP))
+                .gap(sp(CARD_GAP))
                 .child(
                     text(move || task.with(|task| task.title.clone()))
-                        .text_size(px(parts::BODY_SIZE))
+                        .text_size(st(parts::BODY_SIZE))
                         .font_weight(FontWeight::BOLD)
                         .flex_1()
                         .min_w(px(0.0)),
@@ -117,7 +118,7 @@ fn task_card(task: ReadSignal<TaskInfo>) -> impl IntoElement {
         )
         .child(when(running, move || {
             text(move || task.with(|task| task.detail.clone()))
-                .text_size(px(parts::BODY_SIZE))
+                .text_size(st(parts::BODY_SIZE))
                 .text_color(colors::text_muted())
                 .into_element()
         }))
@@ -131,7 +132,7 @@ fn task_card(task: ReadSignal<TaskInfo>) -> impl IntoElement {
             status(
                 Icon::Cross
                     .view()
-                    .size(px(STATUS_ART_SIZE))
+                    .size(sp(STATUS_ART_SIZE))
                     .text_color(colors::text_muted()),
                 colors::text_muted(),
                 task,
@@ -150,11 +151,11 @@ fn status(
     view()
         .flex_row()
         .items_start()
-        .gap(px(STATUS_GAP))
-        .child(view().flex_none().pt(px(STATUS_ART_OFFSET)).child(art))
+        .gap(sp(STATUS_GAP))
+        .child(view().flex_none().pt(sp(STATUS_ART_OFFSET)).child(art))
         .child(
             text(move || task.with(|task| task.result.clone().unwrap_or_default()))
-                .text_size(px(parts::BODY_SIZE))
+                .text_size(st(parts::BODY_SIZE))
                 .text_color(tone)
                 .flex_1()
                 .min_w(px(0.0)),
@@ -166,7 +167,7 @@ fn progress_row(task: ReadSignal<TaskInfo>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(CARD_GAP))
+        .gap(sp(CARD_GAP))
         .child(
             // 进度条的取值是 0–100
             progress()
@@ -178,7 +179,7 @@ fn progress_row(task: ReadSignal<TaskInfo>) -> impl IntoElement {
         .child(
             text(move || percent_text(task.with(|task| task.percent)))
                 .font_family(crate::assets::MONO)
-                .text_size(px(parts::BODY_SIZE))
+                .text_size(st(parts::BODY_SIZE))
                 .text_color(colors::text_muted()),
         )
 }

@@ -18,6 +18,7 @@ use crate::ui::entry_row::standalone_row;
 use crate::ui::fields;
 use crate::ui::icons::Art;
 use crate::ui::parts;
+use crate::ui::scale::{sp, st};
 
 /// 归档卡的上距
 const CARD_TOP: f32 = 12.0;
@@ -115,7 +116,7 @@ fn form(state: ExtractState, settings: SettingsStore) -> impl IntoElement {
 /// 归档卡。换了归档整行重做——悬停的动画值是这一行自己的，不能留给下一档
 fn archive_card(state: ExtractState) -> impl IntoElement {
     parts::card()
-        .mt(px(CARD_TOP))
+        .mt(sp(CARD_TOP))
         .overflow_hidden()
         .child(dynamic(move || {
             let archive = state.archive.get();
@@ -145,9 +146,9 @@ fn probe_row(state: ExtractState) -> impl IntoElement {
         Some(inspect) => inspect.text(),
         None => PROBING.to_owned(),
     })
-    .text_size(px(parts::BODY_SIZE))
+    .text_size(st(parts::BODY_SIZE))
     .text_color(colors::text_muted())
-    .mt(px(PROBE_TOP))
+    .mt(sp(PROBE_TOP))
 }
 
 /// 参数区：解压位置、解压密码、完成后动作——开放式两列行，直接铺在内容底上
@@ -158,8 +159,8 @@ fn params(state: ExtractState, settings: SettingsStore) -> impl IntoElement {
         _ => PASSWORD_HINT_PLAIN,
     });
     view()
-        .mt(px(PARAMS_TOP))
-        .gap(px(PARAM_ROW_GAP))
+        .mt(sp(PARAMS_TOP))
+        .gap(sp(PARAM_ROW_GAP))
         // 解压位置：空着 = 智能解压到归档旁（单根直落、散装包包一层）；填了 = 解进那个目录
         .child(parts::setting_row(
             "解压位置",

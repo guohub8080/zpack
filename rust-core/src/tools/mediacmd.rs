@@ -57,6 +57,17 @@ pub fn run_media(command_args: &[String], hooks: &Hooks) -> Outcome {
         "clip" => super::mediaextras::run_clip(&rest_args, hooks),
         "merge" => super::mediaextras::run_merge(&rest_args, hooks),
         "speed" => super::mediaextras::run_speed(&rest_args, hooks),
+        "hwaccel" => super::mediaextras::run_hwaccel(&rest_args),
+        "gif" => super::mediaextras::run_gif(&rest_args, hooks),
+        "crop" => super::mediaextras::run_crop(&rest_args, hooks),
+        "delogo" => super::mediaextras::run_delogo(&rest_args, hooks),
+        "watermark" => super::mediaextras::run_watermark(&rest_args, hooks),
+        "subtitle" => super::mediaextras::run_subtitle(&rest_args, hooks),
+        "demux" => super::mediaextras::run_demux(&rest_args, hooks),
+        "split" => super::mediaextras::run_split(&rest_args, hooks),
+        "mux" => super::mediaextras::run_mux(&rest_args, hooks),
+        "filter" => super::mediaextras::run_filter(&rest_args, hooks),
+        "metadata" => super::mediaextras::run_metadata(&rest_args, hooks),
         _ => Outcome::error(DEFAULT_USAGE),
     }
 }
@@ -83,13 +94,15 @@ fn is_quiet(boolean_flags_seen: &[&str]) -> bool {
 fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
     let scanned = scan_positional_with_flags(
         command_args,
-        &["--screen", "--codec", "--preset"],
-        &["--quiet"],
+        &["--screen", "--codec", "--preset", "--crf", "--hwaccel"],
+        &["--quiet", "--two-pass", "--bake"],
         |_, _| Ok(()),
         |flag| {
             Outcome::error(match flag {
                 "--screen" => SCREEN_MISSING,
                 "--codec" => CODEC_MISSING,
+                "--crf" => "--crf 缺少值（0-51，越小画质越高）",
+                "--hwaccel" => "--hwaccel 缺少值（auto/off/nvenc/qsv/amf/videotoolbox/mf）",
                 _ => "--preset 缺少值（如 youtube；用 media preset 查看全部）",
             })
         },
@@ -109,6 +122,16 @@ fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
     let screen = args::flag_value(command_args, "--screen").unwrap_or_default();
     let codec = args::flag_value(command_args, "--codec").unwrap_or_default();
     let preset_id = args::flag_value(command_args, "--preset").unwrap_or_default();
+    let hwaccel = args::flag_value(command_args, "--hwaccel").unwrap_or_default();
+    let crf = match args::flag_value(command_args, "--crf") {
+        Some(text) => match args::parse_int_strict(&text) {
+            Some(val) if (0..=51).contains(&val) => Some(val as u8),
+            _ => return Outcome::error(format!("--crf 需 0-51 的整数，收到: {text}")),
+        },
+        None => None,
+    };
+    let two_pass = flags_seen.contains(&"--two-pass");
+    let bake = flags_seen.contains(&"--bake");
     if !preset_id.is_empty() && !screen.is_empty() {
         return Outcome::error("--screen 与 --preset 互斥（预设自带适配框）");
     }
@@ -128,6 +151,10 @@ fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
                 &Options {
                     screen,
                     codec,
+                    crf,
+                    two_pass,
+                    hwaccel,
+                    bake,
                     ..Options::default()
                 },
                 &log,
@@ -142,12 +169,13 @@ fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
         let mut preset: Preset = found.clone();
         preset.video_bitrate = 0;
         (
-            commands::convert_preset(
+            commands::convert_preset_with_bake(
                 &runner,
                 &absolute_input,
                 &absolute_output,
                 &preset,
                 &codec,
+                bake,
                 &log,
             ),
             preset_id.as_str(),
@@ -176,8 +204,10 @@ fn run_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
             "--preset",
             "--target-size",
             "--output",
+            "--crf",
+            "--hwaccel",
         ],
-        &["--quiet"],
+        &["--quiet", "--two-pass", "--bake"],
         |_, _| Ok(()),
         |flag| {
             Outcome::error(match flag {
@@ -185,6 +215,8 @@ fn run_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
                 "--codec" => CODEC_MISSING,
                 "--preset" => "--preset 缺少值（如 discord；用 media preset 查看全部）",
                 "--target-size" => "--target-size 缺少值（如 50%、100MB、cd）",
+                "--crf" => "--crf 缺少值（0-51）",
+                "--hwaccel" => "--hwaccel 缺少值（auto/off/nvenc/qsv/amf/videotoolbox/mf）",
                 _ => "--output 缺少值",
             })
         },
@@ -204,6 +236,16 @@ fn run_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
     let screen = args::flag_value(command_args, "--screen").unwrap_or_default();
     let codec = args::flag_value(command_args, "--codec").unwrap_or_default();
     let preset_id = args::flag_value(command_args, "--preset").unwrap_or_default();
+    let hwaccel = args::flag_value(command_args, "--hwaccel").unwrap_or_default();
+    let crf = match args::flag_value(command_args, "--crf") {
+        Some(text) => match args::parse_int_strict(&text) {
+            Some(val) if (0..=51).contains(&val) => Some(val as u8),
+            _ => return Outcome::error(format!("--crf 需 0-51 的整数，收到: {text}")),
+        },
+        None => None,
+    };
+    let two_pass = flags_seen.contains(&"--two-pass");
+    let bake = flags_seen.contains(&"--bake");
     let mut target_size_text = args::flag_value(command_args, "--target-size").unwrap_or_default();
 
     let mut preset: Option<Preset> = None;
@@ -256,6 +298,10 @@ fn run_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
             &Options {
                 screen,
                 codec,
+                crf,
+                two_pass,
+                hwaccel,
+                bake,
                 ..Options::default()
             },
             &log,
@@ -268,6 +314,10 @@ fn run_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
             &Options {
                 screen,
                 codec,
+                crf,
+                two_pass,
+                hwaccel,
+                bake,
                 ..Options::default()
             },
             &log,

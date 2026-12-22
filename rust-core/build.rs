@@ -12,21 +12,96 @@ use std::process::Command;
 /// 不在 git 仓库里（或 git 不可用）时的版本号
 const FALLBACK_VERSION: &str = "dev";
 
-/// 官方 7-Zip C++ 静态库与 ffmpeg / ffprobe CLI 对象库、libav 静态库统一落在产线前缀的 `lib/`
-/// （`build_cli/mac/{sevenzip,ffmpeg,ffprobe}_static.sh` 产出，不入库）；环境变量 `ZPACK_FFMPEG_PREFIX` 可覆盖
+/// 各平台产线前缀的默认目录（库统一落在前缀的 `lib/`，由 `build_cli/*/…_static.sh` 产出，不入库）
 const MAC_PREFIX_DIR: &str = "../build_cli/mac/prefix";
-const MAC_PREFIX_ENV: &str = "ZPACK_FFMPEG_PREFIX";
+const WINDOWS_PREFIX_DIR: &str = "../build_cli/windows/prefix";
 
-fn mac_prefix_dir() -> PathBuf {
+/// 可覆盖产线前缀的环境变量：`ZPACK_SEVENZ_PREFIX` 只管 7z 库；`ZPACK_FFMPEG_PREFIX` 是 mac 完整版产线
+/// `build.sh` 导出的那一个（两份库都在它指的前缀里）
+const SEVENZ_PREFIX_ENV: &str = "ZPACK_SEVENZ_PREFIX";
+const FFMPEG_PREFIX_ENV: &str = "ZPACK_FFMPEG_PREFIX";
+
+/// 默认前缀目录（按目标平台的产线定）；`override_env_names` 依次是可覆盖它的环境变量
+fn platform_prefix_dir(target_os: &str, override_env_names: &[&str]) -> Option<PathBuf> {
+    let platform_dir = match target_os {
+        "macos" => MAC_PREFIX_DIR,
+        "windows" => WINDOWS_PREFIX_DIR,
+        _ => return None,
+    };
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let package_dir = Path::new(&manifest_dir);
-    match std::env::var(MAC_PREFIX_ENV)
-        .ok()
-        .filter(|value| !value.is_empty())
-    {
-        Some(prefix) => PathBuf::from(prefix),
-        None => package_dir.join(MAC_PREFIX_DIR),
+    let override_dir = override_env_names.iter().find_map(|env_name| {
+        println!("cargo:rerun-if-env-changed={env_name}");
+        std::env::var(env_name)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    Some(override_dir.unwrap_or_else(|| Path::new(&manifest_dir).join(platform_dir)))
+}
+
+fn main() {
+    for reference_path in [
+        "../.git/HEAD",
+        "../.git/packed-refs",
+        "../.git/refs/heads",
+        "../.git/refs/remotes",
+    ] {
+        println!("cargo:rerun-if-changed={reference_path}");
     }
+    let version = Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|head_text| !head_text.is_empty())
+        .unwrap_or_else(|| FALLBACK_VERSION.to_string());
+    println!("cargo:rustc-env=ZPACK_VERSION={version}");
+    link_sevenz_cli();
+    link_ffmpeg_tools();
+}
+
+/// 7z 对象用到的 Windows 系统库：7-Zip 自己的 Build.mak `LIBS`，加头文件里 `#pragma comment(lib)` 点名的
+/// `uuid.lib`（全是出厂 DLL）
+const SEVENZ_WINDOWS_SYSTEM_LIBS: [&str; 6] = [
+    "oleaut32", "ole32", "user32", "advapi32", "shell32", "uuid",
+];
+
+/// 官方 7-Zip C++ 静态库在不在：在就链进来并发 `has_sevenz_cli`；不在（Linux 产线待铺）
+/// 时 `archive::sevenzcli` 走桩、7z 写入报「需完整版」。
+/// mac 的库是 `ld -r` 合并后的单一成员归档；Windows 的库是整包对象归档，必须 whole-archive——
+/// 7z 的格式 / 编码器注册靠静态构造函数，普通按需拉取的静态库拉不到这些注册对象（命令全 E_NOTIMPL）
+fn link_sevenz_cli() {
+    println!("cargo:rustc-check-cfg=cfg(has_sevenz_cli)");
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // 库名随平台产线（mac：Mach-O 的 .a；windows：MSVC 的 .lib）；别的目标平台即使目录里有也不能链
+    let lib_file = match target_os.as_str() {
+        "macos" => "libzpack_7zcli.a",
+        "windows" => "zpack_7zcli.lib",
+        _ => return,
+    };
+    let Some(prefix_dir) = platform_prefix_dir(&target_os, &[SEVENZ_PREFIX_ENV, FFMPEG_PREFIX_ENV]) else {
+        return;
+    };
+    let libs_dir = prefix_dir.join("lib");
+    let lib_path = libs_dir.join(lib_file);
+    // 库出现 / 消失都要重跑（开发机上跑过产线前后行为不同）
+    println!("cargo:rerun-if-changed={}", lib_path.display());
+    if !lib_path.is_file() {
+        return;
+    }
+    println!("cargo:rustc-link-search=native={}", libs_dir.display());
+    if target_os == "windows" {
+        // 7z 对象是 MSVC /MD 编的（动态 UCRT，与 Rust 同一套 CRT）；注册 ctor 靠 whole-archive 整包链入
+        println!("cargo:rustc-link-lib=static:+whole-archive=zpack_7zcli");
+        for lib in SEVENZ_WINDOWS_SYSTEM_LIBS {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    } else {
+        println!("cargo:rustc-link-lib=static=zpack_7zcli");
+        println!("cargo:rustc-link-lib=c++");
+    }
+    println!("cargo:rustc-cfg=has_sevenz_cli");
 }
 
 /// 对象库要用到的 libav 家族与编码器（产线前缀里的静态库），按「谁依赖谁」排：调用方在前、
@@ -77,51 +152,6 @@ const FFMPEG_FRAMEWORKS: [&str; 14] = [
 /// libav 静态库用到的系统库（出厂动态库）
 const FFMPEG_SYSTEM_LIBS: [&str; 7] = ["c++", "dl", "pthread", "m", "z", "bz2", "iconv"];
 
-fn main() {
-    for reference_path in [
-        "../.git/HEAD",
-        "../.git/packed-refs",
-        "../.git/refs/heads",
-        "../.git/refs/remotes",
-    ] {
-        println!("cargo:rerun-if-changed={reference_path}");
-    }
-    let version = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-        .filter(|head_text| !head_text.is_empty())
-        .unwrap_or_else(|| FALLBACK_VERSION.to_string());
-    println!("cargo:rustc-env=ZPACK_VERSION={version}");
-    link_sevenz_cli();
-    link_ffmpeg_tools();
-}
-
-/// 官方 7-Zip C++ 静态库在不在：在就链进来并发 `has_sevenz_cli`；不在（Windows / Linux 产线待铺）
-/// 时 `archive::sevenzcli` 走桩、7z 写入报「需完整版」。库是 `ld -r` 合并后的单一成员归档——
-/// 7z 的格式 / 编码器注册靠静态构造函数，普通按需拉取的 .a 拉不到这些注册对象（命令全 E_NOTIMPL）
-fn link_sevenz_cli() {
-    println!("cargo:rustc-check-cfg=cfg(has_sevenz_cli)");
-    // 这份库是 mac 产线铸的；别的目标平台即使目录里有它也不能链
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
-        return;
-    }
-    let libs_dir = mac_prefix_dir().join("lib");
-    let lib_path = libs_dir.join("libzpack_7zcli.a");
-    println!("cargo:rerun-if-env-changed={MAC_PREFIX_ENV}");
-    // 库出现 / 消失都要重跑（开发机上跑过产线前后行为不同）
-    println!("cargo:rerun-if-changed={}", lib_path.display());
-    if !lib_path.is_file() {
-        return;
-    }
-    println!("cargo:rustc-link-search=native={}", libs_dir.display());
-    println!("cargo:rustc-link-lib=static=zpack_7zcli");
-    println!("cargo:rustc-link-lib=c++");
-    println!("cargo:rustc-cfg=has_sevenz_cli");
-}
-
 /// 官方 ffmpeg / ffprobe CLI 与它们依赖的静态 libav 家族在不在：都在就链进来。
 /// 对象库发 `has_ffmpeg_cli` / `has_ffprobe_cli`（分别看两份库在不在）；libav 家族不在时两份都链不上——
 /// 那是「完整版」才有的东西（`build_cli/mac/build.sh` 产线），纯构建下媒体家族与 ffmpeg 透传报「需完整版」。
@@ -129,11 +159,14 @@ fn link_sevenz_cli() {
 fn link_ffmpeg_tools() {
     println!("cargo:rustc-check-cfg=cfg(has_ffmpeg_cli)");
     println!("cargo:rustc-check-cfg=cfg(has_ffprobe_cli)");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os != "macos" {
         return;
     }
-    let libs_dir = mac_prefix_dir().join("lib");
-    println!("cargo:rerun-if-env-changed={MAC_PREFIX_ENV}");
+    let Some(prefix_dir) = platform_prefix_dir(&target_os, &[FFMPEG_PREFIX_ENV]) else {
+        return;
+    };
+    let libs_dir = prefix_dir.join("lib");
     let ffmpeg_lib = libs_dir.join("libzpack_ffmpeg_cli.a");
     let ffprobe_lib = libs_dir.join("libzpack_ffprobe_cli.a");
     let libavcodec_lib = libs_dir.join("libavcodec.a");

@@ -47,11 +47,20 @@ const LINUX_WPS_BINARIES: [&str; 2] = ["/usr/bin/wps", "/opt/kingsoft/wps-office
 /// Word 另存的格式码：缺省格式（现代的 Word 即 .docx）
 const WD_FORMAT_DOCUMENT_DEFAULT: i32 = 16;
 
+/// Word 另存为 PDF 的格式码（`wdFormatPDF`）
+const WD_FORMAT_PDF: i32 = 17;
+
 /// Excel 另存的格式码：Open XML 工作簿（.xlsx）
 const XL_OPEN_XML_WORKBOOK: i32 = 51;
 
+/// Excel 导出固定版式为 PDF 的类型码（`xlTypePDF`）
+const XL_TYPE_PDF: i32 = 0;
+
 /// PowerPoint 另存的格式码：Open XML 演示（.pptx）
 const PP_SAVE_AS_OPEN_XML_PRESENTATION: i32 = 24;
+
+/// PowerPoint 另存为 PDF 的格式码（`ppSaveAsPDF`）
+const PP_SAVE_AS_PDF: i32 = 32;
 
 /// PowerShell 脚本的退出码：没装（ProgID 没注册）
 const COM_EXIT_NOT_INSTALLED: i32 = 3;
@@ -136,8 +145,8 @@ struct Suite {
     absent: fn(&App, Option<&str>) -> String,
     /// 这个平台上装了也没法自动化的说明（能用的平台是空）
     cannot_automate: Option<&'static str>,
-    /// 自动化：让这个应用把文档打开、另存为目标
-    automate: fn(&Install, Family, &str, &str) -> Result<(), String>,
+    /// 自动化：让这个应用把文档打开、另存为目标（`to_pdf` 为真时导出为 PDF）
+    automate: fn(&Install, Family, &str, &str, bool) -> Result<(), String>,
 }
 
 /// Microsoft Office：mac 走 AppleScript、Windows 走 COM、Linux 没有
@@ -321,7 +330,8 @@ fn convert_suite(
     check_magic(input, request)?;
     let staged = StagedOutput::new(output);
     let temp_output = staged.temp_path().to_string();
-    (suite.automate)(install, request.family, input, &temp_output)?;
+    let to_pdf = request.output_extension == ".pdf";
+    (suite.automate)(install, request.family, input, &temp_output, to_pdf)?;
     if !std::fs::metadata(&temp_output).is_ok() {
         return Err(format!("{} 没有产出文件", install.label));
     }
@@ -434,8 +444,9 @@ fn mac_applescript(
     family: Family,
     input: &str,
     output: &str,
+    to_pdf: bool,
 ) -> Result<(), String> {
-    let script = applescript(&install.bundle_id, family, input, output);
+    let script = applescript(&install.bundle_id, family, input, output, to_pdf);
     let run_output = process::run(
         Command::new("osascript").arg("-e").arg(script),
         &install.label,
@@ -464,25 +475,52 @@ fn mac_failure_hint(osascript_error: &str) -> &'static str {
 }
 
 /// AppleScript：打开源文档、另存为目标、关掉不存；转换前没在运行的话转换后退出，不动用户正开着的实例
-fn applescript(bundle_id: &str, family: Family, input: &str, output: &str) -> String {
-    let (open, save) = match family {
-        Family::Word => (
+fn applescript(
+    bundle_id: &str,
+    family: Family,
+    input: &str,
+    output: &str,
+    to_pdf: bool,
+) -> String {
+    let (open, save) = match (family, to_pdf) {
+        (Family::Word, false) => (
             format!("set theDoc to open {}", as_alias(input)),
             format!(
                 "save as theDoc file name {} file format format document default",
                 as_hfs_text(output)
             ),
         ),
-        Family::Sheet => (
+        (Family::Word, true) => (
+            format!("set theDoc to open {}", as_alias(input)),
+            format!(
+                "save as theDoc file name {} file format format PDF",
+                as_hfs_text(output)
+            ),
+        ),
+        (Family::Sheet, false) => (
             format!("open {}\n\tset theDoc to active workbook", as_alias(input)),
             format!("save as theDoc filename {}", as_hfs_text(output)),
         ),
-        Family::Show => (
+        (Family::Sheet, true) => (
+            format!("open {}\n\tset theDoc to active workbook", as_alias(input)),
+            format!(
+                "save workbook as theDoc filename {} file format PDF file format",
+                as_hfs_text(output)
+            ),
+        ),
+        (Family::Show, false) => (
             format!(
                 "open {}\n\tset theDoc to active presentation",
                 as_alias(input)
             ),
             format!("save theDoc in {}", as_posix_file(output)),
+        ),
+        (Family::Show, true) => (
+            format!(
+                "open {}\n\tset theDoc to active presentation",
+                as_alias(input)
+            ),
+            format!("save theDoc in {} as save as PDF", as_posix_file(output)),
         ),
     };
     format!(
@@ -614,11 +652,17 @@ fn windows_absent(app: &App, path: Option<&str>) -> String {
 }
 
 /// Windows 上两家套件都走 COM：同一个流程，各自的 ProgID
-fn windows_com(install: &Install, family: Family, input: &str, output: &str) -> Result<(), String> {
+fn windows_com(
+    install: &Install,
+    family: Family,
+    input: &str,
+    output: &str,
+    to_pdf: bool,
+) -> Result<(), String> {
     let Some(powershell) = find_powershell() else {
         return Err("未检测到 PowerShell（驱动 COM 自动化要靠它）".to_string());
     };
-    let script = com_script(&install.prog_id, family, input, output);
+    let script = com_script(&install.prog_id, family, input, output, to_pdf);
     let encoded = encode_command(&script);
     let run_output = process::run(
         Command::new(powershell).args([
@@ -675,9 +719,15 @@ fn find_powershell() -> Option<String> {
 
 /// COM 自动化的 PowerShell 脚本。隐藏窗口、不弹对话框；只读打开（不动源文件）。
 /// 退出码：0 = 成功，3 = 没装（ProgID 没注册），4 = 打开失败，5 = 另存失败
-fn com_script(prog_id: &str, family: Family, input: &str, output: &str) -> String {
-    let (open, save, close) = match family {
-        Family::Word => (
+fn com_script(
+    prog_id: &str,
+    family: Family,
+    input: &str,
+    output: &str,
+    to_pdf: bool,
+) -> String {
+    let (open, save, close) = match (family, to_pdf) {
+        (Family::Word, false) => (
             format!(
                 "$doc = $app.Documents.Open({}, $false, $true)",
                 ps_literal(input)
@@ -688,7 +738,15 @@ fn com_script(prog_id: &str, family: Family, input: &str, output: &str) -> Strin
             ),
             "$doc.Close($false)",
         ),
-        Family::Sheet => (
+        (Family::Word, true) => (
+            format!(
+                "$doc = $app.Documents.Open({}, $false, $true)",
+                ps_literal(input)
+            ),
+            format!("$doc.SaveAs2({}, {WD_FORMAT_PDF})", ps_literal(output)),
+            "$doc.Close($false)",
+        ),
+        (Family::Sheet, false) => (
             format!(
                 "$doc = $app.Workbooks.Open({}, 0, $true)",
                 ps_literal(input)
@@ -699,7 +757,18 @@ fn com_script(prog_id: &str, family: Family, input: &str, output: &str) -> Strin
             ),
             "$doc.Close($false)",
         ),
-        Family::Show => (
+        (Family::Sheet, true) => (
+            format!(
+                "$doc = $app.Workbooks.Open({}, 0, $true)",
+                ps_literal(input)
+            ),
+            format!(
+                "$doc.ExportAsFixedFormat({XL_TYPE_PDF}, {})",
+                ps_literal(output)
+            ),
+            "$doc.Close($false)",
+        ),
+        (Family::Show, false) => (
             format!(
                 "$doc = $app.Presentations.Open({}, -1, 0, 0)",
                 ps_literal(input)
@@ -708,6 +777,14 @@ fn com_script(prog_id: &str, family: Family, input: &str, output: &str) -> Strin
                 "$doc.SaveAs({}, {PP_SAVE_AS_OPEN_XML_PRESENTATION})",
                 ps_literal(output)
             ),
+            "$doc.Close()",
+        ),
+        (Family::Show, true) => (
+            format!(
+                "$doc = $app.Presentations.Open({}, -1, 0, 0)",
+                ps_literal(input)
+            ),
+            format!("$doc.SaveAs({}, {PP_SAVE_AS_PDF})", ps_literal(output)),
             "$doc.Close()",
         ),
     };
@@ -902,6 +979,7 @@ mod tests {
             Family::Word,
             "C:\\in\\it's.doc",
             "C:\\out\\o.docx",
+            false,
         );
         assert!(script.contains("New-Object -ComObject 'Word.Application'"));
         assert!(script.contains("$doc = $app.Documents.Open('C:\\in\\it''s.doc', $false, $true)"));
@@ -909,13 +987,20 @@ mod tests {
         assert!(script.contains("$doc.Close($false)"));
         assert!(script.contains("exit $code"));
 
-        let script = com_script("KET.Application", Family::Sheet, "i.xls", "o.xlsx");
+        let script = com_script("KET.Application", Family::Sheet, "i.xls", "o.xlsx", false);
         assert!(script.contains("$app.Workbooks.Open('i.xls', 0, $true)"));
         assert!(script.contains("$doc.SaveAs('o.xlsx', 51)"));
-        let script = com_script("PowerPoint.Application", Family::Show, "i.ppt", "o.pptx");
+        let script = com_script("PowerPoint.Application", Family::Show, "i.ppt", "o.pptx", false);
         assert!(script.contains("$app.Presentations.Open('i.ppt', -1, 0, 0)"));
         assert!(script.contains("$doc.SaveAs('o.pptx', 24)"));
         assert!(script.contains("$doc.Close()"));
+
+        let word_pdf = com_script("Word.Application", Family::Word, "i.docx", "o.pdf", true);
+        assert!(word_pdf.contains("$doc.SaveAs2('o.pdf', 17)"));
+        let excel_pdf = com_script("Excel.Application", Family::Sheet, "i.xlsx", "o.pdf", true);
+        assert!(excel_pdf.contains("$doc.ExportAsFixedFormat(0, 'o.pdf')"));
+        let ppt_pdf = com_script("PowerPoint.Application", Family::Show, "i.pptx", "o.pdf", true);
+        assert!(ppt_pdf.contains("$doc.SaveAs('o.pdf', 32)"));
         assert_eq!(ps_literal("a'b"), "'a''b'");
     }
 
@@ -929,6 +1014,7 @@ mod tests {
             Family::Word,
             "/in/a.doc",
             "/out/a.docx",
+            false,
         );
         assert!(script.starts_with("tell application id \"com.microsoft.Word\""));
         assert!(script.contains("set theDoc to open (POSIX file \"/in/a.doc\" as alias)"));
@@ -940,6 +1026,7 @@ mod tests {
             Family::Sheet,
             "/in/a.xls",
             "/out/a.xlsx",
+            false,
         );
         assert!(script.contains("set theDoc to active workbook"));
         assert!(script.contains("save as theDoc filename (POSIX file \"/out/a.xlsx\" as text)"));
@@ -948,8 +1035,17 @@ mod tests {
             Family::Show,
             "/in/a.ppt",
             "/out/a.pptx",
+            false,
         );
         assert!(script.contains("set theDoc to active presentation"));
         assert!(script.contains("save theDoc in (POSIX file \"/out/a.pptx\")"));
+        let pdf_script = applescript(
+            "com.microsoft.Word",
+            Family::Word,
+            "/in/a.docx",
+            "/out/a.pdf",
+            true,
+        );
+        assert!(pdf_script.contains("file format format PDF"));
     }
 }

@@ -19,6 +19,22 @@ const MAX_TEMP_ATTEMPTS: u32 = 10_000;
 /// 把文档写到 `output_path`：先写临时文件，再改名覆盖
 pub fn save_document(document: &mut Document, output_path: &str) -> Result<(), String> {
     refresh_document_id(document);
+    save_document_preserving_id(document, output_path)
+}
+
+/// 确保文档具备 `/ID`（PDF 加密规范要求加密前必须写入稳定 `/ID`）
+pub fn ensure_document_id(document: &mut Document) {
+    let digest = Object::String(content_digest(document).to_vec(), StringFormat::Hexadecimal);
+    document
+        .trailer
+        .set("ID", Object::Array(vec![digest.clone(), digest]));
+}
+
+/// 保持现有 `/ID` 原样写出（已加密文档加密后绝不可改 `/ID`）
+pub fn save_document_preserving_id(
+    document: &mut Document,
+    output_path: &str,
+) -> Result<(), String> {
     // 交叉引用表的 `/Size` 是文件里最大的对象号加一。lopdf 记的最大对象号是读进来时的
     // 交叉引用表长度，删过对象不会跟着变小——写出去尾巴上挂一串空闲条目，qpdf 会告警
     document.max_id = document

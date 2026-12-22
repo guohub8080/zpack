@@ -121,11 +121,12 @@ impl Icon {
 /// 品牌双色 Z（`assets/zpack-icon.svg` 同源）：蓝 + 绿三条路径，viewBox 1417.3 见方
 const BRAND_Z_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1417.3 1417.3\"><path fill=\"#376DB5\" d=\"M1280.2,349.6l-404.1,2.1c-258.2,0-516.6,1-774.7-1.2l-6.2-5.8c-1.2-5.6-.5-11.2.7-16.7,6.9-31.2,37.6-111.4,51.7-140.6,35.6-73.7,85.5-103.7,156.3-108.4l1028.3,1.3c10.1,4.1,16.3,12.3,15,25.6\"/><path fill=\"#72C3A0\" d=\"M396.6,1118.4c-13.4-8-17.8-23.2-9.9-38.1,63.9-129,114.1-274.3,180.3-401.2,8.1-15.6,17.6-28.8,27.6-42.8,106.7-94.6,211.6-192.2,318.3-286.8h367.3c-3.3,8.3-4.4,19.6-11.4,27-163.6,164.8-335.1,320.3-502.9,479.9-76.6,72.9-152.4,146.8-228.5,220.2h809.1c.9,0,5.4,5.4,5.1,7.9-23.2,46.5-44.8,122.6-69.7,167.8-30.3,54.9-55.7,78-115.9,80.7-101.9,4.4-206.5-2.9-308.7-.6l-460.7-214Z\"/><path fill=\"#376DB5\" d=\"M857.3,1332.4l-714.8,2.8c-29.9-2.9-46.8-21.9-47.9-55.3,11.2-56.8,19.2-189.3,21-206.1s5.4-16,9.6-23.2c153.5-142.2,313.3-275.9,469.4-414.3-10,14.1-19.4,27.2-27.6,42.8-66.1,126.8-116.3,272.2-180.3,401.2-7.9,14.8-3.5,30.1,9.9,38.1\"/></svg>";
 
-/// 品牌双色 Z；`size` 是边长（点）
+/// 品牌双色 Z；`side` 是 100% 时的边长（点），按当前界面缩放换算
 pub(crate) fn brand_z(side: f32) -> Svg {
-    let source = ImageSrc::svg_markup(BRAND_Z_SVG).size(size(px(side), px(side)));
+    let scaled = crate::ui::scale::f(side);
+    let source = ImageSrc::svg_markup(BRAND_Z_SVG).size(size(px(scaled), px(scaled)));
     svg(source)
-        .size(px(side))
+        .size(px(scaled))
         .pointer_events(PointerEvents::None)
 }
 
@@ -191,12 +192,12 @@ impl Art {
         }
     }
 
-    /// 图钉元素：`size` 是边长（点）。不接指针
+    /// 图钉元素：`size` 是 100% 时的边长（点），按当前界面缩放换算。不接指针
     pub(crate) fn view(self, size: f32) -> Svg {
         let head = COLOR_SVG.replace("0 0 1024 1024", self.view_box());
         let markup = format!("{head}{}</svg>", self.inner());
         svg(ImageSrc::svg_markup(&markup))
-            .size(px(size))
+            .size(crate::ui::scale::sp(size))
             .flex_none()
             .pointer_events(PointerEvents::None)
     }

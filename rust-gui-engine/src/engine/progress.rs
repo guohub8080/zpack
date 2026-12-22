@@ -11,7 +11,7 @@
 //! 这里收到的已经是去掉时间戳的正文。
 
 /// 一行进度
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Progress {
     /// 百分比（0–100）；没有总量的那一行没有百分比，页面沿用上一次的
     pub percent: Option<f64>,

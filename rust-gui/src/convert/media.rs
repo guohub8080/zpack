@@ -606,7 +606,7 @@ fn target_row(state: VideoCompressState) -> AnyElement {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(TARGET_GAP))
+                .gap(crate::ui::scale::sp(TARGET_GAP))
                 .child(toolkit::dropdown(
                     "目标体积",
                     &TARGETS_WITH_CUSTOM,
@@ -634,7 +634,9 @@ fn target_row(state: VideoCompressState) -> AnyElement {
                             .on_change(move |text: &String| state.custom.set(text.clone()))
                             .placeholder(CUSTOM_PLACEHOLDER)
                             .accessibility_label("自定义目标体积")
-                            .app_class(Some(format!("w-[{CUSTOM_WIDTH:.0}px]").into()))
+                            .app_class(Some(
+                                format!("w-[{:.0}px]", crate::ui::scale::f(CUSTOM_WIDTH)).into(),
+                            ))
                     },
                 )),
         ),

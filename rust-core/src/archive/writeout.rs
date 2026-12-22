@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use super::EngineError;
 use super::common::LogSink;
@@ -25,8 +26,25 @@ const DEFAULT_FILE_MODE: u32 = 0o644;
 /// 新建目录的权限位
 pub const DIRECTORY_MODE: u32 = 0o755;
 
-/// 拷贝缓冲大小（`io.Copy` 的缺省块）
-const COPY_BUFFER_BYTES: usize = 32 * 1024;
+/// 拷贝缓冲大小：256 KiB（相对 Go `io.Copy` 32 KiB 显著减少大文件落盘系统调用）
+const COPY_BUFFER_BYTES: usize = 256 * 1024;
+
+/// 触发目标文件预分配（`set_len`）的最小声明尺寸：小文件省一次额外元数据调用，大文件减少碎片
+const PREALLOC_MIN_BYTES: u64 = 256 * 1024;
+
+thread_local! {
+    /// 解压工作线程复用的拷贝缓冲，避免海量小文件反复分配/清零 256 KiB 堆内存
+    static REUSABLE_COPY_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 落盘附加选项：已知解压尺寸（预分配）与原始修改时间（恢复 `mtime`）
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CopyFileOptions {
+    /// 声明的未压缩字节数；达到 [`PREALLOC_MIN_BYTES`] 时预先 `set_len` 减少磁盘碎片
+    pub expected_size: Option<u64>,
+    /// 归档条目记录的修改时间；写出完成后在关闭句柄前尽最大努力恢复
+    pub modified: Option<SystemTime>,
+}
 
 /// 目标文件的打开结果
 pub enum TargetFile {
@@ -187,7 +205,7 @@ pub fn create_symlink(link_target: &OsStr, link_path: &OsStr) -> io::Result<()> 
     #[cfg(windows)]
     {
         // 目标此刻是否存在决定链接类型；不存在（悬空链接）按文件链接建
-        let resolved_target = parent_dir(link_path).join(link_target);
+        let resolved_target = PathBuf::from(parent_dir(link_path)).join(link_target);
         match std::fs::metadata(&resolved_target) {
             Ok(target_info) if target_info.is_dir() => {
                 std::os::windows::fs::symlink_dir(link_target, link_path)
@@ -243,7 +261,13 @@ pub fn open_target_file(
     let _ = file_mode;
     match open_options.open(target_path) {
         Ok(target_file) => Ok(TargetFile::Created(target_file)),
-        Err(open_err) if !force_overwrite && open_err.kind() == io::ErrorKind::AlreadyExists => {
+        Err(open_err)
+            if !force_overwrite
+                && (open_err.kind() == io::ErrorKind::AlreadyExists
+                    || (cfg!(windows)
+                        && open_err.kind() == io::ErrorKind::PermissionDenied
+                        && Path::new(target_path).is_dir())) =>
+        {
             if let Some(log) = log {
                 crate::contract::emit_log(
                     log.as_ref(),
@@ -265,7 +289,17 @@ pub fn copy_into_file(
     target_file: File,
     target_path: &OsStr,
 ) -> io::Result<u64> {
-    let copy_result = copy_into_open_file(reader, target_file, target_path);
+    copy_into_file_with_options(reader, target_file, target_path, CopyFileOptions::default())
+}
+
+/// 同 [`copy_into_file`]，附加预分配尺寸与原始修改时间恢复
+pub fn copy_into_file_with_options(
+    reader: &mut (impl Read + ?Sized),
+    target_file: File,
+    target_path: &OsStr,
+    options: CopyFileOptions,
+) -> io::Result<u64> {
+    let copy_result = copy_into_open_file(reader, target_file, target_path, options);
     match copy_result {
         Ok(written_total) => Ok(written_total),
         Err(copy_err) if super::cancel::is_cancel_error(&copy_err) => Err(copy_err),
@@ -293,16 +327,63 @@ pub fn discard_created_file_on_failure<T>(
     }
 }
 
-/// 拷贝本体：读完读流写进打开的文件
+/// 尽最大努力把目标文件修改时间恢复为归档记录值（不支持的文件系统静默忽略）
+pub fn apply_modified_time(target_file: &File, modified: Option<SystemTime>) {
+    if let Some(mtime) = modified {
+        let _ = target_file.set_modified(mtime);
+    }
+}
+
+/// 拷贝本体：读完读流写进打开的文件（复用线程本地 256 KiB 缓冲；大文件预分配；收尾恢复 `mtime`）
 fn copy_into_open_file(
     reader: &mut (impl Read + ?Sized),
     mut target_file: File,
     target_path: &OsStr,
+    options: CopyFileOptions,
 ) -> io::Result<u64> {
-    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let preallocated = options
+        .expected_size
+        .filter(|&size| size >= PREALLOC_MIN_BYTES)
+        .filter(|&size| target_file.set_len(size).is_ok());
+
+    let written_total = REUSABLE_COPY_BUFFER.with(|slot| match slot.try_borrow_mut() {
+        Ok(mut reusable) => {
+            if reusable.len() != COPY_BUFFER_BYTES {
+                reusable.resize(COPY_BUFFER_BYTES, 0);
+            }
+            copy_loop(reader, &mut target_file, target_path, &mut reusable)
+        }
+        Err(_) => {
+            let mut fallback = vec![0u8; COPY_BUFFER_BYTES];
+            copy_loop(reader, &mut target_file, target_path, &mut fallback)
+        }
+    })?;
+
+    // 预分配尺寸大于实际写出字节（例如稀疏或声明偏大）时截回真实长度，绝不留尾零
+    if let Some(expected_len) = preallocated
+        && written_total < expected_len
+    {
+        target_file.set_len(written_total).map_err(|truncate_err| {
+            io::Error::other(gopath::go_path_error_os(
+                "truncate",
+                target_path,
+                &truncate_err,
+            ))
+        })?;
+    }
+    apply_modified_time(&target_file, options.modified);
+    Ok(written_total)
+}
+
+fn copy_loop(
+    reader: &mut (impl Read + ?Sized),
+    target_file: &mut File,
+    target_path: &OsStr,
+    buffer: &mut [u8],
+) -> io::Result<u64> {
     let mut written_total: u64 = 0;
     loop {
-        let read_len = reader.read(&mut buffer)?;
+        let read_len = reader.read(buffer)?;
         if read_len == 0 {
             return Ok(written_total);
         }
@@ -511,5 +592,40 @@ mod tests {
         assert!(dir.join("fresh/full/file.txt").exists());
         assert!(dir.join("untracked").exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 预分配 + 短流截断 + 修改时间恢复：声明尺寸大于实际读流时不留尾零，mtime 准确落盘
+    #[test]
+    fn preallocation_truncates_and_restores_mtime() {
+        let dir = temp_dir("prealloc-mtime");
+        let target = dir.join("payload.bin");
+        let expected_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let payload = vec![b'z'; 300_000];
+        let TargetFile::Created(file) =
+            open_target_file(target.as_os_str(), 0o644, false, None).unwrap()
+        else {
+            panic!("目标不存在时不应跳过");
+        };
+        let written = copy_into_file_with_options(
+            &mut payload.as_slice(),
+            file,
+            target.as_os_str(),
+            CopyFileOptions {
+                expected_size: Some(400_000),
+                modified: Some(expected_mtime),
+            },
+        )
+        .unwrap();
+        assert_eq!(written, payload.len() as u64);
+        let restored_meta = std::fs::metadata(&target).unwrap();
+        assert_eq!(restored_meta.len(), payload.len() as u64, "不能残留预分配尾零");
+        assert_eq!(std::fs::read(&target).unwrap(), payload);
+        let restored_mtime = restored_meta.modified().unwrap();
+        let diff = restored_mtime
+            .duration_since(expected_mtime)
+            .or_else(|_| expected_mtime.duration_since(restored_mtime))
+            .unwrap();
+        assert!(diff.as_secs() <= 2, "mtime 应被恢复: diff={diff:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -17,7 +17,10 @@ use crate::contract::json::Json;
 use crate::office::{self, ConvertResult, Engine, Pick};
 
 /// `zpack office` 后面跟的不是已知子命令时的用法
-const USAGE: &str = "用法: office convert <输入> <输出> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]\n       office detect（探测本机装了哪些转换引擎）\n全格式矩阵：doc/wps→docx、xls/et→xlsx、ppt/dps→pptx（族匹配强制，跨族拒绝）\n.wps/.et/.dps = 现代 WPS 文件（MS 格式同构，魔数识别）；--try-* / --engine-priority = 本机套件后台转换";
+const USAGE: &str = "用法: office convert <输入> <输出> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]\n       office to-pdf <输入> <输出.pdf> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]\n       office detect（探测本机装了哪些转换引擎）\n全格式矩阵：doc/wps→docx、xls/et→xlsx、ppt/dps→pptx（族匹配强制，跨族拒绝）；to-pdf 支持 Word/Excel/PPT/WPS/ODF 全家族导出 PDF\n.wps/.et/.dps = 现代 WPS 文件（MS 格式同构，魔数识别）；--try-* / --engine-priority = 本机套件后台转换";
+
+/// `office to-pdf` 的位置参数不是两个时的用法
+const TO_PDF_USAGE: &str = "用法: office to-pdf <输入> <输出.pdf> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]";
 
 /// `office convert` 的位置参数不是两个时的用法
 const CONVERT_USAGE: &str = "用法: office convert <输入> <输出> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]\n--try-* = 探测本机已装套件，隐藏后台进程转换（三旗标互斥）\n--engine-priority = 引擎优先级，逗号分隔（builtin、msoffice、wps、libreoffice，可写「引擎=路径」点名一份安装）：排前面的先用，没装或转不动换下一个\n--libreoffice-path = 显式指路 LibreOffice（根目录或 soffice.exe 均可；便携版/自定义安装位场景）\noffice detect = 列出本机装了哪些引擎、各在哪、什么版本";
@@ -37,20 +40,20 @@ const ENGINE_PRIORITY_MISSING: &str =
 /// 既给了优先级列表、又点了 `--try-*`
 const ENGINE_PRIORITY_EXCLUSIVE: &str = "--engine-priority 与 --try-msoffice / --try-wps / --try-libreoffice 不能同时给（--try-msoffice 即 --engine-priority msoffice）";
 
-/// `zpack office <convert | detect> [参数]`
+/// `zpack office <convert | to-pdf | detect> [参数]`
 pub fn run_office(command_args: &[String], hooks: &Hooks) -> Outcome {
     let subcommand = args::first_positional(command_args).unwrap_or_default();
     let rest_args = args::rest_after_positional(command_args, &subcommand);
     match subcommand.as_str() {
-        "convert" => run_convert(&rest_args, hooks),
+        "convert" => run_convert(&rest_args, hooks, false),
+        "to-pdf" => run_convert(&rest_args, hooks, true),
         "detect" => Outcome::success_json(&detect_json()),
         _ => Outcome::error(USAGE),
     }
 }
 
-/// `office convert <输入> <输出>`：缺省内置引擎；`--try-*` 点名一个套件、`--engine-priority` 给一份
-/// 先后顺序，本机已装的在后台转
-fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
+/// `office convert` / `office to-pdf` 共用参数解析与执行
+fn run_convert(command_args: &[String], hooks: &Hooks, to_pdf: bool) -> Outcome {
     let mut try_engine: Option<Engine> = None;
     let mut try_flags = 0;
     let mut positional: Vec<String> = Vec::new();
@@ -99,26 +102,45 @@ fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
         return Outcome::error(ENGINE_PRIORITY_EXCLUSIVE);
     }
     if positional.len() != 2 {
-        return Outcome::error(CONVERT_USAGE);
+        return Outcome::error(if to_pdf { TO_PDF_USAGE } else { CONVERT_USAGE });
     }
     let mut picks = priority.unwrap_or_else(|| {
-        vec![Pick {
-            engine: try_engine.unwrap_or(office::BUILTIN),
-            path: None,
-        }]
+        if to_pdf {
+            match try_engine {
+                Some(engine) => vec![Pick { engine, path: None }],
+                None => Vec::new(),
+            }
+        } else {
+            vec![Pick {
+                engine: try_engine.unwrap_or(office::BUILTIN),
+                path: None,
+            }]
+        }
     });
     // `--libreoffice-path` 是给 LibreOffice 引擎点的名：列表里没自带路径的 LibreOffice 都用它
     if let Some(pointed) = libreoffice_path {
-        for pick in &mut picks {
-            if pick.engine == office::LIBREOFFICE && pick.path.is_none() {
-                pick.path = Some(pointed.clone());
+        if picks.is_empty() && to_pdf {
+            picks.push(Pick {
+                engine: office::LIBREOFFICE,
+                path: Some(pointed),
+            });
+        } else {
+            for pick in &mut picks {
+                if pick.engine == office::LIBREOFFICE && pick.path.is_none() {
+                    pick.path = Some(pointed.clone());
+                }
             }
         }
     }
     let absolute_input = absolute(&positional[0]);
     let absolute_output = absolute(&positional[1]);
     let log = |message: String| hooks.logf(message);
-    match office::convert(&absolute_input, &absolute_output, &picks, &log) {
+    let result = if to_pdf {
+        office::convert_to_pdf(&absolute_input, &absolute_output, &picks, &log)
+    } else {
+        office::convert(&absolute_input, &absolute_output, &picks, &log)
+    };
+    match result {
         Ok(result) => Outcome::success_json(&result_json(&result)),
         Err(reason) => Outcome::error(reason),
     }

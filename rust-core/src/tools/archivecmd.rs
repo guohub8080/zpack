@@ -145,6 +145,15 @@ pub fn extract(cli_args: ExtractArgs, hooks: &Hooks) -> Outcome {
         Err(jobs_err) => return Outcome::error(jobs_err),
     };
 
+    if let Err(smb_err) = gopath::resolve_smb_uri(&cli_args.archive) {
+        return Outcome::error(smb_err);
+    }
+    let resolved_output_dir = match gopath::resolve_smb_uri(&cli_args.output_dir) {
+        Ok(Some(mapped)) => mapped,
+        Ok(None) => cli_args.output_dir.clone(),
+        Err(smb_err) => return Outcome::error(smb_err),
+    };
+
     let absolute_archive = gopath::abs(&cli_args.archive).unwrap_or(cli_args.archive.clone());
     if std::fs::metadata(&absolute_archive).is_err() {
         return Outcome::error(format!("路径不存在：{absolute_archive}"));
@@ -152,7 +161,7 @@ pub fn extract(cli_args: ExtractArgs, hooks: &Hooks) -> Outcome {
 
     let mut engine_options = ExtractOptions {
         archive_path: absolute_archive,
-        output_dir: cli_args.output_dir,
+        output_dir: resolved_output_dir,
         force: cli_args.force,
         jobs,
         password: cli_args.password,
@@ -213,6 +222,9 @@ pub fn run_extract(command_args: &[String], hooks: &Hooks) -> Outcome {
 fn resolve_archive_input(archive_path: &str) -> Result<String, Outcome> {
     if archive_path.is_empty() {
         return Err(Outcome::error("请指定归档文件路径"));
+    }
+    if let Err(smb_err) = gopath::resolve_smb_uri(archive_path) {
+        return Err(Outcome::error(smb_err));
     }
     let absolute_path = gopath::abs(archive_path).unwrap_or_else(|_| archive_path.to_string());
     if std::fs::metadata(&absolute_path).is_err() {

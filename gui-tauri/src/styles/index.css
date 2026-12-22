@@ -1,0 +1,176 @@
+@import "./fonts.css";
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * 覆盖 Tailwind v4 字体变量（@layer utilities 的 .font-sans / .font-mono 直接读取此处）：
+ * --font-mono 在 JetBrains Mono Z 之后紧接 MiSans Z 与 Microsoft YaHei UI，且不留泛用 monospace 尾项，
+ * 避免 Windows Chromium 遇中文回落到新宋体（NSimSun / SimSun）。
+ */
+@theme {
+  --font-sans: "MiSans Z", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono Z", "MiSans Z", "Microsoft YaHei UI", "PingFang SC", ui-monospace, Consolas, sans-serif;
+}
+
+:root {
+  --bg: #fafbfc;
+  --surface: #ffffff;
+  --surface-hover: #f1f4f8;
+  --rail: #eceff3;
+  --rail-hover: rgba(63, 63, 70, 0.06);
+  --rail-pressed: rgba(63, 63, 70, 0.12);
+  --foreground: #3f3f46;
+  --muted-foreground: rgba(60, 60, 67, 0.62);
+  --border: #e3e8ee;
+  --border-strong: #cfd7e1;
+  --primary: #376db5;
+  --primary-hover: #2b568c;
+  --primary-pressed: #24486f;
+  --primary-foreground: #ffffff;
+  --pill: #376db5;
+  --pill-hover: #497cc0;
+  --brand-green: #72c3a0;
+  --success: #3e9d76;
+  --warning: #d97706;
+  --danger: #dc2626;
+  --danger-hover: rgba(220, 38, 38, 0.08);
+  --remove-badge: #d8262c;
+  --drop-haze: rgba(55, 109, 181, 0.08);
+  color-scheme: light;
+}
+
+.dark {
+  --bg: #151a21;
+  --surface: #1d242e;
+  --surface-hover: #26303c;
+  --rail: #1b2230;
+  --rail-hover: rgba(228, 228, 231, 0.06);
+  --rail-pressed: rgba(228, 228, 231, 0.12);
+  --foreground: #e4e4e7;
+  --muted-foreground: rgba(235, 235, 245, 0.6);
+  --border: #2c3644;
+  --border-strong: #394658;
+  --primary: #5b9bd5;
+  --primary-hover: #73ace0;
+  --primary-pressed: #4a88bd;
+  --primary-foreground: #ffffff;
+  --pill: #2b568c;
+  --pill-hover: #3d6ca6;
+  --brand-green: #72c3a0;
+  --success: #6fcba4;
+  --warning: #f59e0b;
+  --danger: #ef4444;
+  --danger-hover: rgba(239, 68, 68, 0.16);
+  --remove-badge: #d47474;
+  --drop-haze: rgba(91, 155, 213, 0.11);
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    overflow: hidden;
+  }
+
+  code,
+  pre {
+    font-family: var(--font-mono);
+  }
+
+  button,
+  select,
+  input[type="range"],
+  label[data-clickable="true"] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+/* 裁剪大写英文行框上下多余升/降部，使大写文字与同排 SVG 图标在像素中心精准对齐 */
+.cap-trim {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+}
+
+/* 细窄精致滚动条（桌面原生质感） */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--foreground) 18%, transparent);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--foreground) 32%, transparent);
+}
+
+/* 透明交互 range 滑块：使原生滑块热区宽度与自定义圆钮像素对齐 */
+input[type="range"].zpack-range-overlay {
+  -webkit-appearance: none;
+  appearance: none;
+  margin: 0;
+}
+
+input[type="range"].zpack-range-md::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+}
+
+input[type="range"].zpack-range-sm::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+}
+
+@keyframes zpack-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.animate-indeterminate {
+  animation: zpack-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes zpack-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-popover-in {
+  animation: zpack-popover-in 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}

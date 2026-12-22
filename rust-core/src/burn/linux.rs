@@ -195,6 +195,7 @@ fn failure_reason(output: &RunOutput) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::sync::Mutex;
 
     use super::*;
@@ -262,13 +263,13 @@ mod tests {
     /// 跑外部程序的那一层：命令行先记进过程日志，输出逐行跟上；失败原因取末几行
     #[test]
     fn running_a_program_logs_and_explains() {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&lines);
-        let log: Log = Arc::new(move |line| {
-            sink.lock().expect("日志锁").push(line.message.clone());
-        });
         #[cfg(unix)]
         {
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&lines);
+            let log: Log = Arc::new(move |line| {
+                sink.lock().expect("日志锁").push(line.message.clone());
+            });
             let script = "echo first; echo second 1>&2; exit 3";
             let mut command = Command::new("sh");
             command.args(["-c", script]);
@@ -281,6 +282,7 @@ mod tests {
             // 两个流各一个线程，先后不保证
             logged.sort();
             assert_eq!(logged, ["first", "second"]);
+            assert!(program_on_path("sh").is_some());
         }
 
         // 不超过 3 行全要，多了只要末 3 行
@@ -303,7 +305,6 @@ mod tests {
         };
         assert_eq!(failure_reason(&output), "退出码 9");
 
-        assert!(program_on_path("sh").is_some());
         assert_eq!(program_on_path("zpack-no-such-program-please"), None);
     }
 

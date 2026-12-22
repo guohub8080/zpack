@@ -139,9 +139,11 @@ fn write_one_volume(
         let read_len = archive_file
             .read(&mut buffer[..chunk_len])
             .map_err(|io_err| gopath::go_path_error("read", archive_path, &io_err))?;
-        // 提前读到 EOF（归档在切分途中被改）：这一卷就到此为止
+        // 提前读到 EOF（归档在切分途中被截短）：删掉半成品并报错，绝不返回 Ok(0) 触发外层死循环
         if read_len == 0 {
-            break;
+            drop(volume_file);
+            let _ = std::fs::remove_file(volume_path);
+            return Err(format!("归档在分卷期间被改动（变短了）: {archive_path}"));
         }
         volume_file
             .write_all(&buffer[..read_len])
@@ -292,6 +294,36 @@ mod tests {
         assert!(
             logged.contains(&format!("已有旧分卷未被改动: {archive_path}.001")),
             "{logged:?}"
+        );
+    }
+
+    /// 回归：分卷途中若原归档被截短导致提前 EOF，必须立即报错并清理半成品卷，绝不陷入死循环
+    #[test]
+    fn write_one_volume_errors_on_unexpected_eof() {
+        let scratch = Scratch::new();
+        let archive_path = scratch.path("shrunk.zip");
+        let volume_out = scratch.path("shrunk.zip.001");
+        std::fs::write(&archive_path, b"short-data").unwrap();
+
+        let mut archive_file = File::open(&archive_path).unwrap();
+        let mut remaining = 100_000i64;
+        let mut buffer = vec![0u8; 4096];
+        let failure = write_one_volume(
+            &mut archive_file,
+            &archive_path,
+            &volume_out,
+            65_536,
+            &mut remaining,
+            &mut buffer,
+        )
+        .unwrap_err();
+        assert!(
+            failure.starts_with("归档在分卷期间被改动（变短了）: "),
+            "{failure}"
+        );
+        assert!(
+            !std::path::Path::new(&volume_out).exists(),
+            "提前 EOF 时半成品卷必须被清理"
         );
     }
 }

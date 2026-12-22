@@ -12,12 +12,14 @@
 pub mod archive;
 pub mod burn;
 pub mod contract;
+pub mod ebook;
 pub mod image;
 pub mod media;
 pub mod office;
 pub mod pdf;
 /// 跑外部程序（office 的 soffice / osascript、刻录的 hdiutil / drutil）
 pub(crate) mod process;
+pub mod rename;
 pub mod tools;
 
 /// 构建期注入的版本号：`git rev-parse --short HEAD`（build.rs），与 Go CLI 的 ldflags 注入同源同值。

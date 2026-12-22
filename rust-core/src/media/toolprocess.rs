@@ -13,7 +13,7 @@
 //! 取消：等子进程的时候看着取消标记（`archive::cancel`）。信号只发给本进程时（GUI 的「停止」、`kill <pid>`）
 //! 子进程收不到，得由这里结束它；终端里按 Ctrl+C 时子进程自己也收到信号、以失败的退出码收场——同样按取消报。
 
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
@@ -77,29 +77,121 @@ impl ToolRunner {
         }
     }
 
-    /// 起一个子进程跑 `tool`：标准输入接空设备（工具不读父进程的输入），两个输出流接管道
+    /// 起一个子进程跑 `tool`：标准输入接空设备（工具不读父进程的输入），两个输出流接管道。
+    /// 静态完整版拉起自身内部命令；未静态内嵌时若检测到开发期外置回退工具则直接拉起外置二进制
     pub fn spawn(&self, tool: Tool, args: &[String]) -> Result<Child, String> {
-        if tool_tracing() {
-            eprintln!(
-                "[zpack 工具调用] {} {}",
-                tool.internal_command(),
-                args.join(" ")
-            );
+        let mut command = if tool.builtin_available() {
+            if tool_tracing() {
+                eprintln!(
+                    "[zpack 工具调用] {} {}",
+                    tool.internal_command(),
+                    args.join(" ")
+                );
+            }
+            let mut cmd = Command::new(&self.program);
+            cmd.arg(tool.internal_command()).args(args);
+            cmd
+        } else if let Some(external_bin) = tool.resolve_external() {
+            if tool_tracing() {
+                eprintln!(
+                    "[zpack 外置工具调用] {} {}",
+                    external_bin.display(),
+                    args.join(" ")
+                );
+            }
+            let mut cmd = Command::new(&external_bin);
+            cmd.args(args);
+            cmd
+        } else {
+            return Err(super::ffmpegcli::needs_full_build_text(tool.name()));
+        };
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            /// Windows 下禁止子进程弹出黑色控制台闪烁窗口（CREATE_NO_WINDOW）
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
         }
-        Command::new(&self.program)
-            .arg(tool.internal_command())
-            .args(args)
+
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|run_err| {
                 format!(
-                    "无法启动内置 {}（{}）：{run_err}",
+                    "无法启动 {}（{}）：{run_err}",
                     tool.name(),
                     self.program.display()
                 )
             })
+    }
+
+    /// 同 [`ToolRunner::spawn`]，但允许调用方通过标准输入管道喂入内存字节（用于零落盘图片/音频管道编码）
+    pub fn run_with_stdin(
+        &self,
+        tool: Tool,
+        args: &[String],
+        stdin_bytes: &[u8],
+        limit: Option<Duration>,
+    ) -> Result<ToolRun, String> {
+        if cancel::is_cancel_requested() {
+            return Err(cancelled_run());
+        }
+        let mut command = if tool.builtin_available() {
+            let mut cmd = Command::new(&self.program);
+            cmd.arg(tool.internal_command()).args(args);
+            cmd
+        } else if let Some(external_bin) = tool.resolve_external() {
+            let mut cmd = Command::new(&external_bin);
+            cmd.args(args);
+            cmd
+        } else {
+            return Err(super::ffmpegcli::needs_full_build_text(tool.name()));
+        };
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|run_err| {
+                format!(
+                    "无法启动 {}（{}）：{run_err}",
+                    tool.name(),
+                    self.program.display()
+                )
+            })?;
+        let kill_on_exit = KillOnExit::register(&child);
+        let mut stdin_pipe = child.stdin.take();
+        let payload = stdin_bytes.to_vec();
+        let writer_handle = std::thread::spawn(move || {
+            if let Some(mut pipe) = stdin_pipe.take() {
+                let _ = pipe.write_all(&payload);
+                let _ = pipe.flush();
+            }
+        });
+        let stdout_reader = spawn_reader(child.stdout.take());
+        let stderr_reader = spawn_reader(child.stderr.take());
+        let status = wait_for_child(&mut child, tool, limit);
+        let _ = writer_handle.join();
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        drop(kill_on_exit);
+        let status = status?;
+        Ok(ToolRun {
+            exit_code: status.code().unwrap_or(1),
+            stdout,
+            stderr,
+        })
     }
 
     /// 跑完收齐。两个流各起一个读线程——子进程可能先把任一根管道写满，串行读会互相等死。

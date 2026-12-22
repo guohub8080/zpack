@@ -43,12 +43,24 @@ pub fn convert(
     if needs_full && probe.video.is_some() {
         mode = Mode::Full;
     }
-    // 音频质量旗标贯穿：同格式 + 指定码率 = 强制重编码（压缩语义）
+    // 音频质量旗标与高级编码选项贯穿：同格式 + 指定码率/CRF/两遍 = 强制重编码
     params.audio_bitrate = options.audio_bitrate;
     params.audio_mono = options.mono;
     params.audio_sample_rate = options.sample_rate;
+    params.crf = options.crf;
+    params.two_pass = options.two_pass;
+    params.hwaccel = options.hwaccel.clone();
+    let baked_kinds = apply_bake_option(&probe, options.bake, &mut params);
+    if (options.crf.is_some() || options.two_pass || !baked_kinds.is_empty())
+        && probe.video.is_some()
+    {
+        mode = Mode::Full;
+    }
     if audio_quality_active(&params) {
         mode = force_audio_encode(mode, &probe);
+    }
+    if !baked_kinds.is_empty() {
+        log(format!("同步烘焙显示元数据进像素: [{}]", baked_kinds.join(" ")));
     }
     log(format!(
         "决策: {}（{} → {target_ext}）",
@@ -57,6 +69,7 @@ pub fn convert(
     ));
     let mut result = execute(runner, input, output, mode, &probe, &params, log)?;
     result.mode = Some(mode);
+    result.baked = baked_kinds;
     Ok(result)
 }
 
@@ -125,9 +138,17 @@ fn compress_probed(
         ExecParams::default(),
     )
     .map_err(EngineError::Message)?;
+    let baked_kinds = apply_bake_option(probe, options.bake, &mut params);
     let already_within_target = probe.size_bytes <= target_bytes;
-    if already_within_target && !picture_changes && decide(probe, target_ext) == Mode::Remux {
+    if already_within_target
+        && !picture_changes
+        && baked_kinds.is_empty()
+        && decide(probe, target_ext) == Mode::Remux
+    {
         return copy_as_already_fit(runner, input, output, target_bytes, probe, log);
+    }
+    if !baked_kinds.is_empty() {
+        log(format!("同步烘焙显示元数据进像素: [{}]", baked_kinds.join(" ")));
     }
     let source_audio_bitrate = probe.audio.as_ref().map_or(0, |audio| audio.bitrate);
     let plan = plan_compression(
@@ -140,6 +161,9 @@ fn compress_probed(
     .map_err(EngineError::Message)?;
     params.video_bitrate = plan.video_bitrate;
     params.audio_bitrate = plan.audio_bitrate;
+    params.crf = options.crf;
+    params.two_pass = options.two_pass;
+    params.hwaccel = options.hwaccel.clone();
     if already_within_target {
         // 目标比源大时公式给出的码率远高于源：封顶在源码率，不写更大的文件
         params.video_bitrate = cap_to_source_bitrate(
@@ -171,7 +195,40 @@ fn compress_probed(
         retries += 1;
     }
     result.mode = Some(Mode::Full);
+    result.baked = baked_kinds;
     Ok(result)
+}
+
+/// `--bake` 启用时，将可烤显示元数据（旋转 / SAR / VFR / HDR）叠加到单遍执行参数，避免二次重编
+fn apply_bake_option(
+    probe: &ProbeResult,
+    bake_requested: bool,
+    params: &mut ExecParams,
+) -> Vec<String> {
+    if !bake_requested || probe.video.is_none() {
+        return Vec::new();
+    }
+    let plan = plan_bake(probe);
+    if plan.kinds.is_empty() {
+        return Vec::new();
+    }
+    params.rotation = probe.rotation;
+    if params.scale_width == 0
+        && params.scale_height == 0
+        && plan.scale_width > 0
+        && plan.scale_height > 0
+    {
+        params.scale_width = plan.scale_width;
+        params.scale_height = plan.scale_height;
+    }
+    if !plan.lossy_filter.is_empty() {
+        if params.video_filter.is_empty() {
+            params.video_filter = plan.lossy_filter;
+        } else {
+            params.video_filter = format!("{},{}", params.video_filter, plan.lossy_filter);
+        }
+    }
+    plan.kinds.iter().map(|kind| (*kind).to_string()).collect()
 }
 
 /// 体检：探测事实 + 压缩建议
@@ -190,6 +247,19 @@ pub fn convert_preset(
     codec: &str,
     log: LogFn<'_>,
 ) -> Result<ExecResult, EngineError> {
+    convert_preset_with_bake(runner, input, output, preset, codec, false, log)
+}
+
+/// 预设转换（支持 `--bake` 单遍同步烘焙显示元数据）
+pub fn convert_preset_with_bake(
+    runner: &ToolRunner,
+    input: &str,
+    output: &str,
+    preset: &Preset,
+    codec: &str,
+    bake_requested: bool,
+    log: LogFn<'_>,
+) -> Result<ExecResult, EngineError> {
     let probe = probe::probe(runner, input)?;
     let target_ext = container_ext_of(output);
     if !target_ext.is_empty() && target_ext != preset.container {
@@ -203,10 +273,14 @@ pub fn convert_preset(
     let (params, preset_needs_full) =
         super::preset::apply_preset_to_params(preset, &probe, ExecParams::default());
     // `--codec` 与正交指令同一套判定
-    let (params, codec_needs_full) =
+    let (mut params, codec_needs_full) =
         apply_directives(&probe, "", codec, params).map_err(EngineError::Message)?;
-    if (preset_needs_full || codec_needs_full) && probe.video.is_some() {
+    let baked_kinds = apply_bake_option(&probe, bake_requested, &mut params);
+    if (preset_needs_full || codec_needs_full || !baked_kinds.is_empty()) && probe.video.is_some() {
         mode = Mode::Full;
+    }
+    if !baked_kinds.is_empty() {
+        log(format!("同步烘焙显示元数据进像素: [{}]", baked_kinds.join(" ")));
     }
     log(format!(
         "预设 {}（{}）决策: {}",
@@ -216,6 +290,7 @@ pub fn convert_preset(
     ));
     let mut result = execute(runner, input, output, mode, &probe, &params, log)?;
     result.mode = Some(mode);
+    result.baked = baked_kinds;
     Ok(result)
 }
 

@@ -8,6 +8,7 @@ use crate::tasks;
 use crate::ui::colors;
 use crate::ui::icons;
 use crate::ui::parts::CONTENT_PAD_X;
+use crate::ui::scale::{self, sp, st};
 
 /// 侧栏宽
 const SIDEBAR_WIDTH: f32 = 176.0;
@@ -60,7 +61,7 @@ pub(crate) fn shell() -> impl IntoElement {
         .flex_row()
         .bg(colors::background())
         .text_color(colors::text())
-        .text_size(px(13.0))
+        .text_size(st(13.0))
         .child(sidebar())
         .child(pane())
 }
@@ -69,12 +70,12 @@ pub(crate) fn shell() -> impl IntoElement {
 fn sidebar() -> impl IntoElement {
     let route = nav::route();
     view()
-        .w(px(SIDEBAR_WIDTH))
+        .w(sp(SIDEBAR_WIDTH))
         .flex_none()
         .bg(colors::rail())
         .child(view().h(px(top_clearance())).flex_none().window_drag(true))
         .child(brand_row())
-        .child(view().h(px(AFTER_BRAND)).flex_none())
+        .child(view().h(sp(AFTER_BRAND)).flex_none())
         .child(
             scroll()
                 .flex_1()
@@ -82,23 +83,23 @@ fn sidebar() -> impl IntoElement {
                 .child(
                     view()
                         .flex_none()
-                        .mx(px(NAV_COLUMN_INSET))
-                        .pb(px(8.0))
+                        .mx(sp(NAV_COLUMN_INSET))
+                        .pb(sp(8.0))
                         .children(
                             nav::groups()
                                 .iter()
                                 .map(|group| group_column(route, group.title, group.pages)),
-                        ),
-                )
-                .child(view().h(px(BEFORE_SETTINGS)).flex_none())
-                .child(nav_item(route, Page::Settings, None)),
+                        )
+                        .child(view().h(sp(BEFORE_SETTINGS)).flex_none())
+                        .child(nav_item(route, Page::Settings, None)),
+                ),
         )
         .child(
             view()
                 .flex_none()
-                .mt(px(PINNED_GAP))
-                .mx(px(NAV_COLUMN_INSET))
-                .mb(px(PINNED_BOTTOM))
+                .mt(sp(PINNED_GAP))
+                .mx(sp(NAV_COLUMN_INSET))
+                .mb(sp(PINNED_BOTTOM))
                 .child(nav_item(route, Page::Tasks, Some(tasks::running_count()))),
         )
 }
@@ -108,24 +109,24 @@ fn top_clearance() -> f32 {
     if cfg!(target_os = "macos") {
         TRAFFIC_LIGHTS_CLEARANCE
     } else {
-        TOP_BREATH
+        scale::f(TOP_BREATH)
     }
 }
 
 /// 品牌行：双色 Z + 字标（整行可拖窗口）
 fn brand_row() -> impl IntoElement {
     view()
-        .h(px(BRAND_ROW_HEIGHT))
+        .h(sp(BRAND_ROW_HEIGHT))
         .flex_none()
         .flex_row()
         .items_center()
-        .pl(px(BRAND_INSET))
-        .gap(px(8.0))
+        .pl(sp(BRAND_INSET))
+        .gap(sp(8.0))
         .window_drag(true)
         .child(icons::brand_z(BRAND_Z_SIZE))
         .child(
             text("zpack")
-                .text_size(px(14.0))
+                .text_size(st(14.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(colors::text()),
         )
@@ -135,7 +136,7 @@ fn brand_row() -> impl IntoElement {
 fn group_column(route: Signal<Route>, title: &'static str, pages: &[Page]) -> impl IntoElement {
     view()
         .flex_none()
-        .gap(px(NAV_ROW_GAP))
+        .gap(sp(NAV_ROW_GAP))
         .child(section_header(title))
         .children(pages.iter().map(|page| nav_item(route, *page, None)))
 }
@@ -143,11 +144,11 @@ fn group_column(route: Signal<Route>, title: &'static str, pages: &[Page]) -> im
 /// 侧栏分区小标：小号弱化文字，与导航项左对齐
 fn section_header(title: &'static str) -> impl IntoElement {
     text(title)
-        .text_size(px(12.0))
+        .text_size(st(12.0))
         .text_color(colors::text_muted())
-        .mt(px(8.0))
-        .mb(px(2.0))
-        .ml(px(NAV_PAD_X))
+        .mt(sp(8.0))
+        .mb(sp(2.0))
+        .ml(sp(NAV_PAD_X))
 }
 
 /// 侧栏导航项：选中 = 深蓝胶囊 + 白字白图标。悬停与按下各有反馈（未选中按下比悬停再深一档，
@@ -157,10 +158,10 @@ fn nav_item(route: Signal<Route>, page: Page, badge: Option<Memo<usize>>) -> imp
     view()
         .flex_row()
         .items_center()
-        .gap(px(NAV_GAP))
-        .py(px(NAV_PAD_Y))
-        .px(px(NAV_PAD_X))
-        .rounded(px(NAV_RADIUS))
+        .gap(sp(NAV_GAP))
+        .py(sp(NAV_PAD_Y))
+        .px(sp(NAV_PAD_X))
+        .rounded(sp(NAV_RADIUS))
         .cursor_pointer()
         .role(AccessibilityRole::Button)
         .label(page.label())
@@ -187,7 +188,7 @@ fn nav_item(route: Signal<Route>, page: Page, badge: Option<Memo<usize>>) -> imp
                 }
             })
         })
-        .child(page.icon().view().size(px(16.0)).text_color(move || {
+        .child(page.icon().view().size(sp(16.0)).text_color(move || {
             if chosen.get() {
                 colors::on_accent()
             } else {
@@ -196,7 +197,7 @@ fn nav_item(route: Signal<Route>, page: Page, badge: Option<Memo<usize>>) -> imp
         }))
         .child(
             text(page.label())
-                .text_size(px(13.0))
+                .text_size(st(13.0))
                 .flex_1()
                 .min_w(px(0.0))
                 .number_of_lines(1)
@@ -221,8 +222,8 @@ fn nav_item(route: Signal<Route>, page: Page, badge: Option<Memo<usize>>) -> imp
 fn running_badge(chosen: Memo<bool>, count: Memo<usize>) -> impl IntoElement {
     view()
         .flex_none()
-        .px(px(6.0))
-        .py(px(1.0))
+        .px(sp(6.0))
+        .py(sp(1.0))
         .rounded_full()
         .bg(move || {
             if chosen.get() {
@@ -233,7 +234,7 @@ fn running_badge(chosen: Memo<bool>, count: Memo<usize>) -> impl IntoElement {
         })
         .child(
             text(move || count.get().to_string())
-                .text_size(px(11.0))
+                .text_size(st(11.0))
                 .text_color(move || {
                     if chosen.get() {
                         colors::on_accent()
@@ -274,24 +275,24 @@ fn pane() -> impl IntoElement {
 fn watermark() -> impl IntoElement {
     icons::brand_z(WATERMARK_SIZE)
         .absolute()
-        .right(px(-WATERMARK_OVERFLOW))
-        .bottom(px(-WATERMARK_OVERFLOW))
+        .right(sp(-WATERMARK_OVERFLOW))
+        .bottom(sp(-WATERMARK_OVERFLOW))
         .opacity(WATERMARK_OPACITY)
 }
 
 /// 页面标题条：与侧栏导航同名，整条可拖窗口；右边给系统的窗口控制钮让位
 fn title_bar() -> impl IntoElement {
     view()
-        .h(px(crate::TITLE_BAR_HEIGHT))
+        .h(px(scale::title_bar_height()))
         .flex_none()
         .flex_row()
         .items_center()
-        .pl(px(CONTENT_PAD_X))
-        .pr(move || title_bar_inset().right + px(CONTENT_PAD_X))
+        .pl(sp(CONTENT_PAD_X))
+        .pr(move || title_bar_inset().right + sp(CONTENT_PAD_X))
         .window_drag(true)
         .child(
             text(move || nav::route().get().0.label())
-                .text_size(px(15.0))
+                .text_size(st(15.0))
                 .font_weight(FontWeight::BOLD),
         )
 }
@@ -314,8 +315,8 @@ fn current_page() -> impl IntoElement {
 fn drop_ring() -> impl IntoElement {
     view()
         .absolute()
-        .inset(px(DROP_RING_INSET))
-        .rounded(px(DROP_RING_RADIUS))
+        .inset(sp(DROP_RING_INSET))
+        .rounded(sp(DROP_RING_RADIUS))
         .border_1()
         .border_color(colors::accent())
         .bg(colors::drop_haze())

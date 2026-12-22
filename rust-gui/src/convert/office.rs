@@ -422,7 +422,7 @@ pub(crate) fn page() -> impl IntoElement {
                         "目标格式",
                         "同族换成新格式",
                         text(move || target_label(&state.source.get()))
-                            .text_size(px(parts::BODY_SIZE)),
+                            .text_size(crate::ui::scale::st(parts::BODY_SIZE)),
                     )),
             )
             .child(engines_card(state))
@@ -452,10 +452,10 @@ fn pick_document(state: OfficeState) {
 /// 哪几份、在哪、什么版本、用不了的原因
 fn engines_card(state: OfficeState) -> impl IntoElement {
     parts::card()
-        .mt(px(CARD_TOP))
-        .px(px(CARD_PAD_X))
-        .py(px(CARD_PAD_Y))
-        .gap(px(CARD_GAP))
+        .mt(crate::ui::scale::sp(CARD_TOP))
+        .px(crate::ui::scale::sp(CARD_PAD_X))
+        .py(crate::ui::scale::sp(CARD_PAD_Y))
+        .gap(crate::ui::scale::sp(CARD_GAP))
         .child(card_head(state))
         .child(card_body(state))
         // 探测没成、或还没回来时没有提示：正文已经说了
@@ -470,8 +470,8 @@ fn card_head(state: OfficeState) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(ROW_INLINE_GAP))
-        .child(text(ENGINES_TITLE).text_size(px(parts::BODY_SIZE)))
+        .gap(crate::ui::scale::sp(ROW_INLINE_GAP))
+        .child(text(ENGINES_TITLE).text_size(crate::ui::scale::st(parts::BODY_SIZE)))
         .child(dynamic(move || {
             view()
                 .flex_1()
@@ -502,7 +502,7 @@ fn card_body(state: OfficeState) -> AnyElement {
             .collect();
         view()
             .flex_col()
-            .gap(px(CARD_GAP))
+            .gap(crate::ui::scale::sp(CARD_GAP))
             .children(rows)
             .into_element()
     })
@@ -520,12 +520,12 @@ fn engine_row(state: OfficeState, engine: Engine) -> AnyElement {
     let shown = engine.clone();
     view()
         .flex_col()
-        .gap(px(DETAIL_TOP))
+        .gap(crate::ui::scale::sp(DETAIL_TOP))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(ROW_INLINE_GAP))
+                .gap(crate::ui::scale::sp(ROW_INLINE_GAP))
                 .child(
                     checkbox()
                         // 可点的东西手型（组件库缺省是箭头）
@@ -563,8 +563,8 @@ fn engine_row(state: OfficeState, engine: Engine) -> AnyElement {
         )
         .child(
             view()
-                .pl(px(DETAIL_LEFT))
-                .gap(px(DETAIL_GAP))
+                .pl(crate::ui::scale::sp(DETAIL_LEFT))
+                .gap(crate::ui::scale::sp(DETAIL_GAP))
                 .children(detail_lines(&engine)),
         )
         .into_element()
@@ -608,7 +608,7 @@ fn detail_lines(engine: &Engine) -> Vec<AnyElement> {
                     .flex_row()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(DETAIL_INLINE_GAP))
+                    .gap(crate::ui::scale::sp(DETAIL_INLINE_GAP))
                     .children((!named.is_empty()).then(|| muted_line(&named)))
                     .children(family)
                     .into_element(),
@@ -641,7 +641,7 @@ fn detail_lines(engine: &Engine) -> Vec<AnyElement> {
 fn muted_line(sentence: &str) -> impl IntoElement {
     let sentence = sentence.to_owned();
     text(move || sentence.clone())
-        .text_size(px(SIZE_LABEL_SIZE))
+        .text_size(crate::ui::scale::st(SIZE_LABEL_SIZE))
         .text_color(colors::text_muted())
 }
 
@@ -649,7 +649,7 @@ fn muted_line(sentence: &str) -> impl IntoElement {
 fn mono_line(sentence: String) -> impl IntoElement {
     text(sentence)
         .font_family(crate::assets::MONO)
-        .text_size(px(SIZE_LABEL_SIZE))
+        .text_size(crate::ui::scale::st(SIZE_LABEL_SIZE))
         .text_color(colors::text_muted())
 }
 
@@ -658,8 +658,8 @@ fn note_line(note: String) -> impl IntoElement {
     view()
         .flex_row()
         .items_start()
-        .gap(px(DETAIL_INLINE_GAP))
-        .pt(px(NOTE_ART_TOP))
+        .gap(crate::ui::scale::sp(DETAIL_INLINE_GAP))
+        .pt(crate::ui::scale::sp(NOTE_ART_TOP))
         .child(Art::Error.view(NOTE_ART_SIZE))
         .child(muted_line(&note))
 }

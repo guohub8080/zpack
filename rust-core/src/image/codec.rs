@@ -25,7 +25,7 @@ use crate::contract::gopath;
 use tiff::encoder::{Compression, DeflateLevel, TiffEncoder, colortype};
 
 use super::libav::PipeGuard;
-use super::{exif, geometry, headers, tiffgap};
+use super::{exif, extra_codecs, geometry, headers, tiffgap};
 
 /// JPEG 帧头的段标记：无损编码（SOF3）
 const JPEG_MARKER_LOSSLESS: u8 = 0xC3;
@@ -125,11 +125,11 @@ pub(crate) fn normalize_format(format: &str) -> String {
     }
 }
 
-/// 输出格式认不认（`tif` 是 `tiff` 的别名——Go 侧的名单里漏了它）
+/// 输出格式认不认（`tif` 是 `tiff` 的别名；含 `ico` / `tga` / `pcx` / `avif`）
 pub(crate) fn is_supported_output(format: &str) -> bool {
     matches!(
         normalize_format(format).as_str(),
-        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp"
+        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "ico" | "tga" | "pcx" | "avif"
     )
 }
 
@@ -139,23 +139,66 @@ pub(crate) fn read_oriented(path: &str) -> Result<DecodedImage, EngineError> {
         return super::libav::read(path);
     }
     let mut reader = open_buffered(path)?;
-    let format = sniff(&mut reader, path)?;
-    let orientation = exif::read_orientation(&mut reader, format);
-    rewind(&mut reader, path)?;
-    let pixels = decode(&mut reader, format, path)?;
-    Ok(DecodedImage {
-        pixels: geometry::apply_orientation(pixels, orientation),
-        format: format_name(format),
-    })
+    let head = read_sniff_head(&mut reader, path)?;
+    if let Some(format) = sniff_format(&head) {
+        let orientation = exif::read_orientation(&mut reader, format);
+        rewind(&mut reader, path)?;
+        let pixels = decode(&mut reader, format, path)?;
+        return Ok(DecodedImage {
+            pixels: geometry::apply_orientation(pixels, orientation),
+            format: format_name(format),
+        });
+    }
+    if let Some(extra_fmt) = extra_codecs::sniff_extra(&head, path) {
+        let bytes = gopath::read_file(path).map_err(EngineError::Message)?;
+        let pixels = extra_codecs::decode_extra(&bytes, extra_fmt)?;
+        return Ok(DecodedImage {
+            pixels,
+            format: extra_fmt.format_name(),
+        });
+    }
+    Err(EngineError::Message(format!(
+        "无法识别的图片格式（支持 {KNOWN_FORMATS_TEXT}/ico/tga/pcx）"
+    )))
 }
 
 /// 只读文件头（`image info` 用）：返回头信息与格式名
 pub(crate) fn read_header(path: &str) -> Result<(headers::ImageHeader, &'static str), EngineError> {
     let mut reader = open_buffered(path)?;
-    let format = sniff(&mut reader, path).map_err(|reason| unreadable_info(path, reason))?;
-    let header = headers::read_header(&mut reader, format)
-        .map_err(|reason| unreadable_info(path, reason))?;
-    Ok((header, format_name(format)))
+    let head = read_sniff_head(&mut reader, path).map_err(|err| unreadable_info(path, err.to_string()))?;
+    if let Some(format) = sniff_format(&head) {
+        let header = headers::read_header(&mut reader, format)
+            .map_err(|reason| unreadable_info(path, reason))?;
+        return Ok((header, format_name(format)));
+    }
+    if let Some(extra_fmt) = extra_codecs::sniff_extra(&head, path) {
+        let bytes = gopath::read_file(path).map_err(|reason| unreadable_info(path, reason))?;
+        let header = extra_codecs::read_extra_header(&bytes, extra_fmt)
+            .map_err(|reason| unreadable_info(path, reason))?;
+        return Ok((header, extra_fmt.format_name()));
+    }
+    Err(unreadable_info(
+        path,
+        format!("无法识别的图片格式（支持 {KNOWN_FORMATS_TEXT}/ico/tga/pcx）"),
+    ))
+}
+
+/// 读开头至多 32 字节用于格式嗅探（覆盖 WebP 12B 与 TGA 18B）
+fn read_sniff_head<R: Read>(reader: &mut R, path: &str) -> Result<Vec<u8>, EngineError> {
+    let mut head = [0u8; 32];
+    let mut filled = 0;
+    while filled < head.len() {
+        match reader.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(read_err) => {
+                return Err(EngineError::Message(gopath::go_path_error(
+                    "read", path, &read_err,
+                )));
+            }
+        }
+    }
+    Ok(head[..filled].to_vec())
 }
 
 fn open_buffered(path: &str) -> Result<BufReader<File>, EngineError> {
@@ -173,21 +216,6 @@ fn rewind<R: Seek>(reader: &mut R, path: &str) -> Result<(), EngineError> {
 
 fn unreadable_info(path: &str, reason: String) -> EngineError {
     EngineError::Message(format!("无法读取图片信息 {}: {reason}", gopath::base(path)))
-}
-
-/// 读头部并认格式
-fn sniff<R: Read>(reader: &mut R, path: &str) -> Result<ImageFormat, String> {
-    let mut head = [0u8; SNIFF_BYTES];
-    let mut filled = 0;
-    while filled < SNIFF_BYTES {
-        match reader.read(&mut head[filled..]) {
-            Ok(0) => break,
-            Ok(count) => filled += count,
-            Err(read_err) => return Err(gopath::go_path_error("read", path, &read_err)),
-        }
-    }
-    sniff_format(&head[..filled])
-        .ok_or_else(|| format!("无法识别的图片格式（支持 {KNOWN_FORMATS_TEXT}）"))
 }
 
 fn decode<R: BufRead + Seek>(
@@ -372,16 +400,50 @@ fn rgb_bytes(pixels: &RgbaImage) -> Vec<u8> {
         .collect()
 }
 
-/// 按格式编码成字节。`format` 是输出扩展名或格式名（不分大小写）；`quality` 只对 JPEG 有意义
-/// （WebP 只写无损、其余格式天生无损——Go 侧相同）
+/// 按格式编码成字节。`format` 是输出扩展名或格式名（不分大小写）；
+/// `quality` 对 JPEG / 有损 WebP / AVIF 生效（WebP `quality == 100` 或无 FFmpeg 时自动走纯 Rust 无损）
 pub(crate) fn encode_image(
     pixels: &RgbaImage,
     format: &str,
     quality: u8,
 ) -> Result<Vec<u8>, EngineError> {
+    encode_image_for_output(pixels, format, quality, None, None)
+}
+
+/// 扩展编码入口：支持可选 `output_hint`（AVIF 同目录临时容器）与 `exif_payload`（JPEG 保留 EXIF）
+pub(crate) fn encode_image_for_output(
+    pixels: &RgbaImage,
+    format: &str,
+    quality: u8,
+    output_hint: Option<&str>,
+    exif_payload: Option<&[u8]>,
+) -> Result<Vec<u8>, EngineError> {
     let label = normalize_format(format);
     if label == "tiff" {
         return encode_tiff(pixels);
+    }
+    if label == "ico" {
+        return encode_ico(pixels);
+    }
+    if label == "tga" {
+        return encode_tga(pixels);
+    }
+    if label == "pcx" {
+        return extra_codecs::encode_pcx(pixels);
+    }
+    if label == "avif" {
+        if !super::libav::ffmpeg_available() {
+            return Err(EngineError::Message(
+                "编码 AVIF 需要内置或外置 FFmpeg（libaom-av1）".to_string(),
+            ));
+        }
+        let hint = output_hint.unwrap_or("out.avif");
+        return super::libav::encode_avif_beside(pixels, hint, quality);
+    }
+    if label == "webp" && quality < 100 && super::libav::ffmpeg_available()
+        && let Ok(lossy_webp) = super::libav::encode_webp_lossy(pixels, quality)
+    {
+        return Ok(lossy_webp);
     }
     let (width, height) = pixels.dimensions();
     let mut buffer = Vec::new();
@@ -420,6 +482,11 @@ pub(crate) fn encode_image(
             encode_failure_reason(&encode_err)
         ))
     })?;
+    if label == "jpg"
+        && let Some(payload) = exif_payload
+    {
+        return Ok(exif::inject_jpeg_exif(&buffer, payload));
+    }
     Ok(buffer)
 }
 
@@ -444,6 +511,137 @@ fn encode_tiff(pixels: &RgbaImage) -> Result<Vec<u8>, EngineError> {
 
 fn tiff_encode_error(tiff_err: tiff::TiffError) -> EngineError {
     EngineError::Message(format!("编码 tiff 失败: {tiff_err}"))
+}
+
+/// 标准 Windows / Favicon 多尺寸 ICO 边长阶梯
+const ICO_STANDARD_SIZES: [u32; 6] = [16, 32, 48, 64, 128, 256];
+
+/// ICO 单帧最大边长（Windows PNG-in-ICO 规范上限 256，字节编码中 0 代表 256）
+const ICO_MAX_SIDE: u32 = 256;
+
+/// 多尺寸 PNG-in-ICO 编码（纯 Rust 零新依赖）：按原图最大边挑选合适的标准图标阶梯，
+/// 每帧居中适配透明正方形后以 PNG 嵌入 ICONDIR / ICONDIRENTRY，Windows / macOS / 浏览器通吃
+fn encode_ico(pixels: &RgbaImage) -> Result<Vec<u8>, EngineError> {
+    let (src_width, src_height) = pixels.dimensions();
+    if src_width == 0 || src_height == 0 {
+        return Err(EngineError::Message("编码 ico 失败: 图片尺寸为空".to_string()));
+    }
+    let max_src = src_width.max(src_height);
+    let mut target_sizes: Vec<u32> = ICO_STANDARD_SIZES
+        .iter()
+        .copied()
+        .filter(|size| *size <= max_src)
+        .collect();
+    if target_sizes.is_empty() {
+        target_sizes.push(max_src.min(ICO_MAX_SIDE).max(16));
+    }
+
+    let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(target_sizes.len());
+    for side in target_sizes {
+        let canvas = fit_square_rgba(pixels, side);
+        let mut png_bytes = Vec::new();
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Best, FilterType::Adaptive)
+            .write_image(canvas.as_raw(), side, side, ExtendedColorType::Rgba8)
+            .map_err(|enc_err| {
+                EngineError::Message(format!(
+                    "编码 ico 失败: {}",
+                    encode_failure_reason(&enc_err)
+                ))
+            })?;
+        frames.push((side, png_bytes));
+    }
+
+    let count = u16::try_from(frames.len()).unwrap_or(u16::MAX);
+    let header_size = 6usize + usize::from(count) * 16;
+    let total_payload: usize = frames.iter().map(|(_, data)| data.len()).sum();
+    let mut output = Vec::with_capacity(header_size + total_payload);
+
+    // ICONDIR: Reserved(2)=0, Type(2)=1 (ICO), Count(2)
+    output.extend_from_slice(&0u16.to_le_bytes());
+    output.extend_from_slice(&1u16.to_le_bytes());
+    output.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset = header_size as u32;
+    for (side, png_bytes) in &frames {
+        let dim_byte = if *side >= ICO_MAX_SIDE { 0u8 } else { *side as u8 };
+        output.push(dim_byte); // Width
+        output.push(dim_byte); // Height
+        output.push(0); // ColorCount
+        output.push(0); // Reserved
+        output.extend_from_slice(&1u16.to_le_bytes()); // Planes
+        output.extend_from_slice(&32u16.to_le_bytes()); // BitCount
+        let byte_len = u32::try_from(png_bytes.len()).unwrap_or(u32::MAX);
+        output.extend_from_slice(&byte_len.to_le_bytes()); // BytesInRes
+        output.extend_from_slice(&offset.to_le_bytes()); // ImageOffset
+        offset = offset.saturating_add(byte_len);
+    }
+    for (_, png_bytes) in frames {
+        output.extend_from_slice(&png_bytes);
+    }
+    Ok(output)
+}
+
+/// 等比居中适配到 `side × side` 透明正方形画布（ICO 帧用）
+fn fit_square_rgba(pixels: &RgbaImage, side: u32) -> RgbaImage {
+    let (src_width, src_height) = pixels.dimensions();
+    if src_width == side && src_height == side {
+        return pixels.clone();
+    }
+    let scale = (f64::from(side) / f64::from(src_width)).min(f64::from(side) / f64::from(src_height));
+    let target_w = ((f64::from(src_width) * scale).round() as u32).clamp(1, side);
+    let target_h = ((f64::from(src_height) * scale).round() as u32).clamp(1, side);
+    let resized = image::imageops::resize(
+        pixels,
+        target_w,
+        target_h,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let mut square = RgbaImage::from_pixel(side, side, image::Rgba([0, 0, 0, 0]));
+    let offset_x = (side - target_w) / 2;
+    let offset_y = (side - target_h) / 2;
+    image::imageops::overlay(&mut square, &resized, i64::from(offset_x), i64::from(offset_y));
+    square
+}
+
+/// 无压缩 TrueColor TGA（纯 Rust 零新依赖）：不透明写 24-bit BGR，含透明写 32-bit BGRA，原点左上
+fn encode_tga(pixels: &RgbaImage) -> Result<Vec<u8>, EngineError> {
+    let (width, height) = pixels.dimensions();
+    let (Ok(w16), Ok(h16)) = (u16::try_from(width), u16::try_from(height)) else {
+        return Err(EngineError::Message(
+            "编码 tga 失败: TGA 单边尺寸上限为 65535 像素".to_string(),
+        ));
+    };
+    let opaque = is_opaque(pixels);
+    let bpp: u8 = if opaque { 24 } else { 32 };
+    let descriptor: u8 = if opaque { 0x20 } else { 0x28 }; // bit 5 = top-left origin, low 4 bits = alpha bits
+    let bytes_per_pixel = usize::from(bpp / 8);
+    let mut output = Vec::with_capacity(
+        18 + (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(bytes_per_pixel),
+    );
+    // 18-byte TGA header
+    output.push(0); // ID length
+    output.push(0); // Color map type
+    output.push(2); // Uncompressed TrueColor
+    output.extend_from_slice(&[0u8; 5]); // Color map spec
+    output.extend_from_slice(&0u16.to_le_bytes()); // X-origin
+    output.extend_from_slice(&0u16.to_le_bytes()); // Y-origin
+    output.extend_from_slice(&w16.to_le_bytes()); // Width
+    output.extend_from_slice(&h16.to_le_bytes()); // Height
+    output.push(bpp); // Pixel depth
+    output.push(descriptor); // Image descriptor
+
+    for pixel in pixels.pixels() {
+        let [red, green, blue, alpha] = pixel.0;
+        output.push(blue);
+        output.push(green);
+        output.push(red);
+        if !opaque {
+            output.push(alpha);
+        }
+    }
+    Ok(output)
 }
 
 /// 把编码好的字节落到文件（Go `os.Create` 的权限位，受 umask 约束）

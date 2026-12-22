@@ -11,6 +11,7 @@
 
 mod accessor;
 pub mod dests;
+pub mod extras;
 pub mod merge;
 pub mod pages;
 pub mod papersize;
@@ -188,17 +189,26 @@ pub struct PageItem {
     pub rotation: i64,
     /// 这一页声明了字体（文档页）；false 不出现
     pub text: bool,
+    /// 非文字页检出的主光栅图像素尺寸（观看态宽高）；文字页或无光栅图时为 `None`（不出现）
+    pub image_px: Option<(u32, u32)>,
 }
 
 impl PageItem {
     fn of(document: &Document, page_number: usize, info: &PageInfo) -> Self {
         let (width_pt, height_pt) = info.viewing_size();
+        let text = pages::page_has_font(document, &info.dict);
+        let image_px = if text {
+            None
+        } else {
+            pages::page_primary_image_pixels(document, info)
+        };
         Self {
             page: page_number,
             width_pt,
             height_pt,
             rotation: info.rotate,
-            text: pages::page_has_font(document, &info.dict),
+            text,
+            image_px,
         }
     }
 
@@ -213,6 +223,9 @@ impl PageItem {
         }
         if self.text {
             fields.push(("text", Json::Bool(true)));
+        } else if let Some((width_px, height_px)) = self.image_px {
+            fields.push(("width_px", Json::Int(i64::from(width_px))));
+            fields.push(("height_px", Json::Int(i64::from(height_px))));
         }
         Json::object(fields)
     }
@@ -385,6 +398,42 @@ pub fn extract(
     })
 }
 
+/// 按给定顺序重排页面（可同时删去未列出的页）：严格保留 `pages_spec` 中的先后顺序，不升序重排，
+/// 同步保留仍存活页面的书签与链接并裁剪失效目标。
+pub fn reorder(
+    input: &str,
+    pages_spec: &str,
+    output: &str,
+    password: &str,
+    logf: Logf<'_>,
+) -> Result<ExtractOutcome, EngineError> {
+    let mut document = load_to_rewrite(input, password, logf)?;
+    let infos = page_infos(&document)?;
+    let ordered = spec::parse_ordered_pages_spec(pages_spec, infos.len() as i64)
+        .map_err(EngineError::Message)?;
+    ensure_pages_complete(&document, &infos, &ordered)?;
+    let kept: Vec<PageInfo> = ordered
+        .iter()
+        .map(|page| infos[(*page - 1) as usize].clone())
+        .collect();
+    tree::flatten_page_tree(&mut document, &kept)?;
+    let kept_ids: Vec<ObjectId> = kept.iter().map(|info| info.id).collect();
+    let removed_links = dests::prune_after_extract(&mut document, &kept_ids)?;
+    document.prune_objects();
+    write::save_document(&mut document, output)?;
+    Ok(ExtractOutcome {
+        report: ExtractReport {
+            input: input.to_string(),
+            output: output.to_string(),
+            pages_spec: pages_spec.to_string(),
+            pages: ordered,
+            source_page_count: infos.len(),
+            size_bytes: file_size(output),
+        },
+        removed_links,
+    })
+}
+
 // ── rotate ──
 
 /// 旋转的结果（信封 data 载荷）
@@ -473,6 +522,39 @@ pub fn rotate(
         input: input.to_string(),
         output: output.to_string(),
         direction: direction.to_string(),
+        pages_spec: pages_spec.to_string(),
+        page_count: selected.len(),
+        pages: selected,
+        total_pages: infos.len(),
+        size_bytes: file_size(output),
+    })
+}
+
+/// 观看态左右镜像指定页：不重编码原内容流，仅包裹 CTM 水平镜像矩阵并同步变换标注矩形。
+/// 原页带有 `/Rotate` 时一并折算进观看态并清零 `/Rotate`，保证镜像沿屏幕竖轴生效。`pages_spec` 空 = 全部页
+pub fn mirror(
+    input: &str,
+    pages_spec: &str,
+    output: &str,
+    password: &str,
+    logf: Logf<'_>,
+) -> Result<RotateReport, EngineError> {
+    let mut document = load_to_rewrite(input, password, logf)?;
+    let infos = page_infos(&document)?;
+    let selected = resolve_pages(pages_spec, infos.len(), logf)?;
+    ensure_pages_complete(&document, &infos, &selected)?;
+    for page_number in &selected {
+        resize::mirror_page(
+            &mut document,
+            &infos[(*page_number - 1) as usize],
+            *page_number,
+        )?;
+    }
+    write::save_document(&mut document, output)?;
+    Ok(RotateReport {
+        input: input.to_string(),
+        output: output.to_string(),
+        direction: "mirror".to_string(),
         pages_spec: pages_spec.to_string(),
         page_count: selected.len(),
         pages: selected,
@@ -585,6 +667,88 @@ mod tests {
         let output = temp_path(&dir, "plain-merged.pdf");
         merge::merge(&[plain.clone(), plain], &output, "", &logf).expect("合并");
         assert_eq!(logs.borrow().len(), 1, "不带密码的文档不提");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// 左右镜像：不改变观看态尺寸、写入水平翻转矩阵、折叠继承旋转并同步镜像标注矩形
+    #[test]
+    fn mirror_flips_viewing_content_folds_rotation_and_moves_annotations() {
+        let dir = scratch_dir("mirror");
+        let bodies = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 5 0 R /Annots [6 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Rotate 90 /Contents 5 0 R >>",
+            "<< /Length 5 >>\nstream\n0 0 m\nendstream",
+            "<< /Type /Annot /Subtype /Link /Rect [20 50 100 120] >>",
+        ];
+        let source = write_fixture(&dir, "two.pdf", &serialize(&bodies));
+        let output = temp_path(&dir, "mirrored.pdf");
+        let report = mirror(&source, "", &output, "", &|_| {}).expect("左右镜像");
+        assert_eq!(report.direction, "mirror");
+        assert_eq!(report.pages, vec![1, 2]);
+
+        let document = load_bytes(&std::fs::read(&output).expect("产物"));
+        let infos = page_infos(&document).expect("页面");
+        // 第 1 页：原 300×400，镜像后仍 300×400，且内容流前垫 -1 0 0 1 300 0 cm
+        assert_eq!(infos[0].viewing_size(), (300.0, 400.0));
+        assert_eq!(infos[0].rotate, 0);
+        let first_content =
+            String::from_utf8_lossy(&document.get_page_content(infos[0].id)).into_owned();
+        assert!(
+            first_content.contains("-1 0 0 1 300 0 cm"),
+            "第 1 页缺少水平镜像矩阵: {first_content}"
+        );
+        // 标注 [20 50 100 120] 沿 x=150 镜像后落在 [200 50 280 120]
+        let (_, annotations) =
+            dests::page_annotations(&document, infos[0].id).expect("第 1 页标注");
+        let annot_dict = match &annotations[0] {
+            Object::Reference(annot_id) => document.get_dictionary(*annot_id).expect("标注字典"),
+            Object::Dictionary(dict) => dict,
+            other => panic!("意外标注对象: {other:?}"),
+        };
+        let moved_rect =
+            pages::rect_of(&document, annot_dict.get(b"Rect").expect("Rect")).expect("矩形");
+        assert!((moved_rect.left - 200.0).abs() < 1e-6);
+        assert!((moved_rect.bottom - 50.0).abs() < 1e-6);
+        assert!((moved_rect.right - 280.0).abs() < 1e-6);
+        assert!((moved_rect.top - 120.0).abs() < 1e-6);
+
+        // 第 2 页：原 /Rotate 90（观看态 400×300），镜像后保持 400×300 且 /Rotate 归零
+        assert_eq!(infos[1].viewing_size(), (400.0, 300.0));
+        assert_eq!(infos[1].rotate, 0);
+        let second_content =
+            String::from_utf8_lossy(&document.get_page_content(infos[1].id)).into_owned();
+        assert!(
+            second_content.contains("-1 0 0 1 400 0 cm"),
+            "第 2 页缺少按观看态宽 400 的镜像矩阵: {second_content}"
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// 重排页序（含同时删页）：各页尺寸严格按指定顺序落盘，不被升序重排
+    #[test]
+    fn reorder_preserves_custom_page_order_and_drops_omitted_pages() {
+        let dir = scratch_dir("reorder");
+        let bodies = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents 6 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Contents 6 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 6 0 R >>",
+            "<< /Length 5 >>\nstream\n0 0 m\nendstream",
+        ];
+        let source = write_fixture(&dir, "three.pdf", &serialize(&bodies));
+        let output = temp_path(&dir, "reordered.pdf");
+        let outcome = reorder(&source, "3,1", &output, "", &|_| {}).expect("重排");
+        assert_eq!(outcome.report.pages, vec![3, 1]);
+        assert_eq!(outcome.report.source_page_count, 3);
+
+        let document = load_bytes(&std::fs::read(&output).expect("产物"));
+        let infos = page_infos(&document).expect("页面");
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].viewing_size(), (300.0, 400.0));
+        assert_eq!(infos[1].viewing_size(), (100.0, 200.0));
         std::fs::remove_dir_all(dir).ok();
     }
 }

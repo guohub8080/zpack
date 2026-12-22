@@ -7,7 +7,7 @@ const SIZE_UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
 const SIZE_STEP: f64 = 1024.0;
 
 /// 人读体积：整数位不带小数（`3GB` / `5MB`），否则一位小数（`2.3MB`）；数字与单位之间不留空格
-pub(crate) fn human_size(bytes: u64) -> String {
+pub fn human_size(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit_index = 0;
     while value >= SIZE_STEP && unit_index < SIZE_UNITS.len() - 1 {
@@ -37,7 +37,7 @@ const SECONDS_PER_MINUTE: u64 = 60;
 const SECONDS_PER_HOUR: u64 = 3600;
 
 /// 人读用时：`6秒`、`1分20秒`、`2小时5分`。不足一秒按一秒算
-pub(crate) fn human_duration(seconds: f64) -> String {
+pub fn human_duration(seconds: f64) -> String {
     let total = seconds.ceil().max(1.0) as u64;
     if total < SECONDS_PER_MINUTE {
         return format!("{total}秒");

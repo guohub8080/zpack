@@ -79,7 +79,8 @@ impl CompressState {
         let fresh = self.inputs.with_untracked(|inputs| {
             let mut fresh: Vec<String> = Vec::new();
             for path in paths {
-                let path = path.to_string_lossy().trim_end_matches('/').to_owned();
+                let text = path.to_string_lossy();
+                let path = crate::paths::trim_trailing_separator(&text).to_owned();
                 if !path.is_empty()
                     && path != "/"
                     && !inputs.contains(&path)

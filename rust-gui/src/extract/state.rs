@@ -60,7 +60,7 @@ impl ExtractState {
 
     /// 选定归档并请引擎体检。换归档就把解压位置与密码重置——上一档的密码不留给下一档
     pub fn set_archive(&self, path: String) {
-        let path = path.trim_end_matches('/').to_owned();
+        let path = crate::paths::trim_trailing_separator(&path).to_owned();
         if path.is_empty() || path == "/" {
             return;
         }

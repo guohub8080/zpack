@@ -15,7 +15,9 @@ use crate::contract::args;
 use crate::contract::json::Json;
 use crate::image::{self, InfoReport, Priority, ResizeOptions};
 
-use super::filecmd::{absolute, engine_failure, missing_path, scan_positional, snapshot};
+use super::filecmd::{
+    absolute, engine_failure, missing_path, scan_positional, scan_positional_with_flags, snapshot,
+};
 use super::trim_space;
 
 /// 没给子命令时的用法提示
@@ -43,6 +45,16 @@ const INFO_USAGE_TEXT: &str = "用法: image info <图片文件>";
 /// livephoto 的用法
 const LIVEPHOTO_USAGE_TEXT: &str = "用法: image livephoto <HEIC 文件> [--output-dir 目录]";
 
+/// crop 的用法
+const CROP_USAGE_TEXT: &str =
+    "用法: image crop <输入> <输出> --x N --y N --width W --height H [--quality 1-100]";
+
+/// watermark 的用法
+const WATERMARK_USAGE_TEXT: &str = "用法: image watermark <输入> <输出> (--image 水印图 | --text 文字) [--position bottom-right|top-left|center|tile|...] [--opacity 70] [--scale 22] [--margin 24] [--quality 1-100]";
+
+/// filter 的用法
+const FILTER_USAGE_TEXT: &str = "用法: image filter <输入> <输出> [--grayscale] [--invert] [--sepia] [--brightness -100..100] [--contrast -100..100] [--blur 0..20] [--sharpen 0..10] [--quality 1-100]";
+
 /// 像素密度的取值范围（`--ppi` / `--dpi`）
 const PPI_RANGE: (i64, i64) = (1, 2400);
 
@@ -64,6 +76,9 @@ pub fn run_image(command_args: &[String], hooks: &Hooks) -> Outcome {
         }
         "merge" => image_merge(&rest_args),
         "livephoto" => image_livephoto(&rest_args),
+        "crop" => image_crop(&rest_args),
+        "watermark" => image_watermark(&rest_args),
+        "filter" => image_filter(&rest_args),
         _ => Outcome::error(USAGE_TEXT),
     }
 }
@@ -179,17 +194,19 @@ fn image_new(command_args: &[String]) -> Outcome {
 
 fn image_convert(command_args: &[String]) -> Outcome {
     const QUALITY_FLAG: &str = "--quality";
+    const KEEP_EXIF_FLAG: &str = "--keep-exif";
     let mut quality = 0;
-    let positional = match scan_positional(
+    let (positional, flags_seen) = match scan_positional_with_flags(
         command_args,
         &[QUALITY_FLAG],
+        &[KEEP_EXIF_FLAG],
         |_, value| {
             quality = parse_quality(value, "--quality 需要 1-100 的整数，收到: ")?;
             Ok(())
         },
         |_| Outcome::error("--quality 缺少值（1-100）"),
     ) {
-        Ok(positional) => positional,
+        Ok(scanned) => scanned,
         Err(scan_outcome) => return scan_outcome,
     };
     let [input_path, output_path] = positional.as_slice() else {
@@ -200,8 +217,9 @@ fn image_convert(command_args: &[String]) -> Outcome {
     if std::fs::metadata(&absolute_input).is_err() {
         return missing_path(&absolute_input);
     }
+    let keep_exif = flags_seen.contains(&KEEP_EXIF_FLAG);
     let before = snapshot(&absolute_output);
-    match image::convert(&absolute_input, &absolute_output, quality) {
+    match image::convert_with_exif(&absolute_input, &absolute_output, quality, keep_exif) {
         Ok(result) => Outcome::success_json(&result.to_json()),
         Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
     }
@@ -226,9 +244,10 @@ fn image_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
         priority: Priority::SizeFirst,
         output_path: String::new(),
     };
-    let positional = match scan_positional(
+    let (positional, flags_seen) = match scan_positional_with_flags(
         command_args,
         &FLAGS,
+        &["--keep-exif"],
         |flag, value| {
             match flag {
                 "--quality" => {
@@ -260,9 +279,10 @@ fn image_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
             })
         },
     ) {
-        Ok(positional) => positional,
+        Ok(scanned) => scanned,
         Err(scan_outcome) => return scan_outcome,
     };
+    let keep_exif = flags_seen.contains(&"--keep-exif");
     let [input_path] = positional.as_slice() else {
         return Outcome::error(COMPRESS_USAGE_TEXT);
     };
@@ -297,7 +317,7 @@ fn image_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
             Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
         }
     } else {
-        match image::compress(&absolute_input, &absolute_output, cli.quality) {
+        match image::compress_with_exif(&absolute_input, &absolute_output, cli.quality, keep_exif) {
             Ok(result) => Outcome::success_json(&result.to_json()),
             Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
         }
@@ -343,16 +363,17 @@ fn heic_info_json(info: &image::ImageInfo, video_path: Option<String>) -> Json {
 fn image_transform(kind: &str, command_args: &[String]) -> Outcome {
     const QUALITY_FLAG: &str = "--quality";
     let mut quality = image::DEFAULT_QUALITY;
-    let positional = match scan_positional(
+    let (positional, flags_seen) = match scan_positional_with_flags(
         command_args,
         &[QUALITY_FLAG],
+        &["--keep-exif"],
         |_, value| {
             quality = parse_quality(value, "--quality 需 1-100 的整数，收到: ")?;
             Ok(())
         },
         |_| Outcome::error("--quality 缺少值（1-100）"),
     ) {
-        Ok(positional) => positional,
+        Ok(scanned) => scanned,
         Err(scan_outcome) => return scan_outcome,
     };
     let [input_path, output_path] = positional.as_slice() else {
@@ -365,8 +386,9 @@ fn image_transform(kind: &str, command_args: &[String]) -> Outcome {
     if std::fs::metadata(&absolute_input).is_err() {
         return missing_path(&absolute_input);
     }
+    let keep_exif = flags_seen.contains(&"--keep-exif");
     let before = snapshot(&absolute_output);
-    match image::transform(&absolute_input, &absolute_output, kind, quality) {
+    match image::transform_with_exif(&absolute_input, &absolute_output, kind, quality, keep_exif) {
         Ok(result) => Outcome::success_json(&result.to_json()),
         Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
     }
@@ -377,10 +399,12 @@ fn image_transform(kind: &str, command_args: &[String]) -> Outcome {
 fn image_merge(command_args: &[String]) -> Outcome {
     const REFERENCE_FLAGS: [&str; 2] = ["--reference", "--ref"];
     const DIRECTION_FLAG: &str = "--direction";
+    const GAP_FLAG: &str = "--gap";
     const QUALITY_FLAG: &str = "--quality";
 
     let mut reference_path = String::new();
     let mut direction = "vertical".to_string();
+    let mut gap_px: u32 = 0;
     let mut quality = image::DEFAULT_QUALITY;
     let positional = match scan_positional(
         command_args,
@@ -388,6 +412,7 @@ fn image_merge(command_args: &[String]) -> Outcome {
             REFERENCE_FLAGS[0],
             REFERENCE_FLAGS[1],
             DIRECTION_FLAG,
+            GAP_FLAG,
             QUALITY_FLAG,
         ],
         |flag, value| {
@@ -400,6 +425,12 @@ fn image_merge(command_args: &[String]) -> Outcome {
                             "--direction 需 vertical 或 horizontal，收到: {direction}"
                         )));
                     }
+                }
+                GAP_FLAG => {
+                    gap_px = value
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| Outcome::error(format!("--gap 需非负整数像素，收到: {value}")))?;
                 }
                 QUALITY_FLAG => {
                     quality = parse_quality(value, "--quality 需 1-100 的整数，收到: ")?
@@ -416,6 +447,7 @@ fn image_merge(command_args: &[String]) -> Outcome {
                 DIRECTION_FLAG => {
                     "--direction 缺少值（vertical=上下长图 / horizontal=左右排开）".to_string()
                 }
+                GAP_FLAG => "--gap 缺少值（像素间距，如 8）".to_string(),
                 _ => "--quality 缺少值（1-100）".to_string(),
             })
         },
@@ -443,11 +475,12 @@ fn image_merge(command_args: &[String]) -> Outcome {
         absolute(&reference_path)
     };
     let before = snapshot(&absolute_output);
-    match image::merge(
+    match image::merge_with_gap(
         &absolute_inputs,
         &absolute_output,
         &absolute_reference,
         &direction,
+        gap_px,
         quality,
     ) {
         Ok(result) => Outcome::success_json(&result.to_json()),
@@ -465,6 +498,8 @@ struct ResizeCli {
     inch_width: f64,
     inch_height: f64,
     ppi: i64,
+    /// 可选综合 `--size WxH[px|mm|cm|in]` 简写（配 `--exact` 决定强制拉伸或等比适配框）
+    size_spec: String,
 }
 
 /// 物理尺寸双数值规格（WxH，两侧都必须给——如 35x45）。只定一侧是显式旗标的事
@@ -563,6 +598,9 @@ impl ResizeCli {
             "--quality" => {
                 self.options.quality = parse_quality(value, "--quality 需 1-100 的整数，收到: ")?;
             }
+            "--size" => {
+                self.size_spec = value.trim().to_string();
+            }
             _ => unreachable!("扫描器只交列出的旗标"),
         }
         Ok(())
@@ -580,6 +618,7 @@ impl ResizeCli {
             "--width" | "--height" => format!("{flag} 缺少值"),
             "--percent" => "--percent 缺少值（1-99）".to_string(),
             "--max" => "--max 缺少值（如 1920x1080）".to_string(),
+            "--size" => "--size 缺少值（如 1920x1080 / 35x45mm）".to_string(),
             "--quality" => "--quality 缺少值（1-100）".to_string(),
             other => format!("{other} 缺少值（正数）"),
         })
@@ -587,7 +626,7 @@ impl ResizeCli {
 }
 
 fn image_resize(command_args: &[String], hooks: &Hooks) -> Outcome {
-    const VALUE_FLAGS: [&str; 16] = [
+    const VALUE_FLAGS: [&str; 17] = [
         "--cm",
         "--mm",
         "--cm-w",
@@ -603,6 +642,7 @@ fn image_resize(command_args: &[String], hooks: &Hooks) -> Outcome {
         "--height",
         "--percent",
         "--max",
+        "--size",
         "--quality",
     ];
     let mut cli = ResizeCli {
@@ -612,19 +652,66 @@ fn image_resize(command_args: &[String], hooks: &Hooks) -> Outcome {
         inch_width: 0.0,
         inch_height: 0.0,
         ppi: 0,
+        size_spec: String::new(),
     };
-    let positional = match scan_positional(
+    let (positional, flags_seen) = match scan_positional_with_flags(
         command_args,
         &VALUE_FLAGS,
+        &["--exact", "--keep-exif"],
         |flag, value| cli.apply_flag(flag, value),
         ResizeCli::missing_value,
     ) {
-        Ok(positional) => positional,
+        Ok(scanned) => scanned,
         Err(scan_outcome) => return scan_outcome,
     };
+    cli.options.keep_exif = flags_seen.contains(&"--keep-exif");
+    let exact_size = flags_seen.contains(&"--exact");
     let [input_path, output_path] = positional.as_slice() else {
         return Outcome::error(RESIZE_USAGE_TEXT);
     };
+    // 解析综合 `--size WxH[px|mm|cm|in]` 简写
+    if !cli.size_spec.is_empty() {
+        let lower = cli.size_spec.to_ascii_lowercase();
+        let (body, unit) = if let Some(s) = lower.strip_suffix("mm") {
+            (s, "mm")
+        } else if let Some(s) = lower.strip_suffix("cm") {
+            (s, "cm")
+        } else if let Some(s) = lower.strip_suffix("inch") {
+            (s, "in")
+        } else if let Some(s) = lower.strip_suffix("in") {
+            (s, "in")
+        } else if let Some(s) = lower.strip_suffix("px") {
+            (s, "px")
+        } else {
+            (lower.as_str(), "px")
+        };
+        let (spec_w, spec_h) = match parse_dual_spec(body, "--size") {
+            Ok(dims) => dims,
+            Err(outcome) => return outcome,
+        };
+        let (px_w, px_h) = match unit {
+            "mm" => (
+                image::cm_to_pixels(spec_w / 10.0, cli.ppi),
+                image::cm_to_pixels(spec_h / 10.0, cli.ppi),
+            ),
+            "cm" => (
+                image::cm_to_pixels(spec_w, cli.ppi),
+                image::cm_to_pixels(spec_h, cli.ppi),
+            ),
+            "in" => (
+                image::inch_to_pixels(spec_w, cli.ppi),
+                image::inch_to_pixels(spec_h, cli.ppi),
+            ),
+            _ => (spec_w.round() as i64, spec_h.round() as i64),
+        };
+        if exact_size {
+            cli.options.width = px_w.max(1);
+            cli.options.height = px_h.max(1);
+        } else {
+            cli.options.max_width = px_w.max(1);
+            cli.options.max_height = px_h.max(1);
+        }
+    }
     // 物理尺寸 → 像素换算（cm/inch 优先于像素参数；宽高独立——只给一侧另一侧按比例）
     let physical = if cli.cm_width > 0.0 || cli.cm_height > 0.0 {
         if cli.cm_width > 0.0 {
@@ -702,11 +789,19 @@ fn physical_log_line(
 // ── livephoto ──
 
 fn image_livephoto(command_args: &[String]) -> Outcome {
-    let positional: Vec<String> = command_args
-        .iter()
-        .filter(|argument| !argument.starts_with('-'))
-        .cloned()
-        .collect();
+    let mut explicit_output_dir = String::new();
+    let positional = match scan_positional(
+        command_args,
+        &["--output-dir", "-o"],
+        |_, value| {
+            explicit_output_dir = value.to_string();
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值（输出目录）")),
+    ) {
+        Ok(positional) => positional,
+        Err(scan_outcome) => return scan_outcome,
+    };
     let [heic_path, rest @ ..] = positional.as_slice() else {
         return Outcome::error(LIVEPHOTO_USAGE_TEXT);
     };
@@ -722,7 +817,11 @@ fn image_livephoto(command_args: &[String]) -> Outcome {
             ("video_path", Json::Null),
         ]));
     };
-    let output_dir = rest.first().map(String::as_str).unwrap_or("");
+    let output_dir = if !explicit_output_dir.is_empty() {
+        explicit_output_dir.as_str()
+    } else {
+        rest.first().map(String::as_str).unwrap_or("")
+    };
     match image::extract_live_photo_video(&absolute_input, output_dir) {
         Ok(extracted) => {
             let size_bytes = std::fs::metadata(&extracted)
@@ -737,6 +836,276 @@ fn image_livephoto(command_args: &[String]) -> Outcome {
             ]))
         }
         Err(engine_err) => Outcome::error(engine_err.to_string()),
+    }
+}
+
+// ── crop ──
+
+fn image_crop(command_args: &[String]) -> Outcome {
+    let mut x: Option<u32> = None;
+    let mut y: Option<u32> = None;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut quality: i64 = 0;
+    let (positional, flags_seen) = match scan_positional_with_flags(
+        command_args,
+        &["--x", "--y", "--width", "--height", "--quality"],
+        &["--keep-exif"],
+        |flag, value| {
+            match flag {
+                "--x" => {
+                    x = Some(
+                        value
+                            .trim()
+                            .parse::<u32>()
+                            .map_err(|_| Outcome::error(format!("--x 需非负整数，收到: {value}")))?,
+                    );
+                }
+                "--y" => {
+                    y = Some(
+                        value
+                            .trim()
+                            .parse::<u32>()
+                            .map_err(|_| Outcome::error(format!("--y 需非负整数，收到: {value}")))?,
+                    );
+                }
+                "--width" => {
+                    let parsed = positive_int(value, format!("--width 需正整数，收到: {value}"))?;
+                    width = Some(u32::try_from(parsed).unwrap_or(u32::MAX));
+                }
+                "--height" => {
+                    let parsed = positive_int(value, format!("--height 需正整数，收到: {value}"))?;
+                    height = Some(u32::try_from(parsed).unwrap_or(u32::MAX));
+                }
+                "--quality" => {
+                    quality = parse_quality(value, "--quality 需 1-100 的整数，收到: ")?;
+                }
+                _ => unreachable!("扫描器只交列出的旗标"),
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    let [input_path, output_path] = positional.as_slice() else {
+        return Outcome::error(CROP_USAGE_TEXT);
+    };
+    let (Some(width), Some(height)) = (width, height) else {
+        return Outcome::error(CROP_USAGE_TEXT);
+    };
+    let absolute_input = absolute(input_path);
+    let absolute_output = absolute(output_path);
+    if std::fs::metadata(&absolute_input).is_err() {
+        return missing_path(&absolute_input);
+    }
+    let keep_exif = flags_seen.contains(&"--keep-exif");
+    let before = snapshot(&absolute_output);
+    match image::edit::crop_with_exif(
+        &absolute_input,
+        &absolute_output,
+        x.unwrap_or(0),
+        y.unwrap_or(0),
+        width,
+        height,
+        quality,
+        keep_exif,
+    ) {
+        Ok(result) => Outcome::success_json(&result.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
+// ── watermark ──
+
+fn image_watermark(command_args: &[String]) -> Outcome {
+    let mut options = image::edit::WatermarkOptions::default();
+    let (positional, flags_seen) = match scan_positional_with_flags(
+        command_args,
+        &[
+            "--image",
+            "--text",
+            "--position",
+            "--opacity",
+            "--scale",
+            "--margin",
+            "--quality",
+        ],
+        &["--keep-exif"],
+        |flag, value| {
+            match flag {
+                "--image" => options.watermark_image = Some(absolute(value)),
+                "--text" => options.text = Some(value.to_string()),
+                "--position" => {
+                    options.position = image::edit::WatermarkPosition::parse(value).ok_or_else(
+                        || {
+                            Outcome::error(format!(
+                                "--position 非法（可选 top-left/top-center/top-right/center-left/center/center-right/bottom-left/bottom-center/bottom-right/tile），收到: {value}"
+                            ))
+                        },
+                    )?;
+                }
+                "--opacity" => {
+                    let parsed = parse_quality(value, "--opacity 需 1-100 的整数，收到: ")?;
+                    options.opacity = parsed as u8;
+                }
+                "--scale" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|v| (0..=100).contains(v))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--scale 需 0-100 的整数，收到: {value}"))
+                        })?;
+                    options.scale_percent = parsed as u8;
+                }
+                "--margin" => {
+                    options.margin = value
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| Outcome::error(format!("--margin 需非负整数，收到: {value}")))?;
+                }
+                "--quality" => {
+                    options.quality = parse_quality(value, "--quality 需 1-100 的整数，收到: ")?;
+                }
+                _ => unreachable!("扫描器只交列出的旗标"),
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    options.keep_exif = flags_seen.contains(&"--keep-exif");
+    let [input_path, output_path] = positional.as_slice() else {
+        return Outcome::error(WATERMARK_USAGE_TEXT);
+    };
+    let absolute_input = absolute(input_path);
+    let absolute_output = absolute(output_path);
+    if std::fs::metadata(&absolute_input).is_err() {
+        return missing_path(&absolute_input);
+    }
+    if let Some(wm_img) = &options.watermark_image
+        && std::fs::metadata(wm_img).is_err()
+    {
+        return Outcome::error(format!("水印图片不存在：{wm_img}"));
+    }
+    let before = snapshot(&absolute_output);
+    match image::edit::watermark(&absolute_input, &absolute_output, &options) {
+        Ok(result) => Outcome::success_json(&result.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
+// ── filter ──
+
+fn image_filter(command_args: &[String]) -> Outcome {
+    let mut options = image::edit::FilterOptions::default();
+    let (positional, flags_seen) = match scan_positional_with_flags(
+        command_args,
+        &[
+            "--brightness",
+            "--contrast",
+            "--saturation",
+            "--hue",
+            "--blur",
+            "--sharpen",
+            "--quality",
+        ],
+        &["--grayscale", "--invert", "--sepia", "--keep-exif"],
+        |flag, value| {
+            match flag {
+                "--brightness" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|v| (-100..=100).contains(v))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--brightness 需 -100..100 的整数，收到: {value}"))
+                        })?;
+                    options.brightness = parsed as i32;
+                }
+                "--contrast" => {
+                    let parsed = value
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (-100.0..=100.0).contains(v))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--contrast 需 -100..100 的数字，收到: {value}"))
+                        })?;
+                    options.contrast = parsed;
+                }
+                "--saturation" => {
+                    let parsed = value
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (-100.0..=100.0).contains(v))
+                        .ok_or_else(|| {
+                            Outcome::error(format!(
+                                "--saturation 需 -100..100 的数字，收到: {value}"
+                            ))
+                        })?;
+                    options.saturation = parsed;
+                }
+                "--hue" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|v| (-180..=180).contains(v))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--hue 需 -180..180 的整数角度，收到: {value}"))
+                        })?;
+                    options.hue = parsed as i32;
+                }
+                "--blur" => {
+                    let parsed = value
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=20.0).contains(v))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--blur 需 0..20 的数字，收到: {value}"))
+                        })?;
+                    options.blur = parsed;
+                }
+                "--sharpen" => {
+                    let parsed = value
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && (0.0..=10.0).contains(v))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--sharpen 需 0..10 的数字，收到: {value}"))
+                        })?;
+                    options.sharpen = parsed;
+                }
+                "--quality" => {
+                    options.quality = parse_quality(value, "--quality 需 1-100 的整数，收到: ")?;
+                }
+                _ => unreachable!("扫描器只交列出的旗标"),
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    options.grayscale = flags_seen.contains(&"--grayscale");
+    options.invert = flags_seen.contains(&"--invert");
+    options.sepia = flags_seen.contains(&"--sepia");
+    options.keep_exif = flags_seen.contains(&"--keep-exif");
+
+    let [input_path, output_path] = positional.as_slice() else {
+        return Outcome::error(FILTER_USAGE_TEXT);
+    };
+    let absolute_input = absolute(input_path);
+    let absolute_output = absolute(output_path);
+    if std::fs::metadata(&absolute_input).is_err() {
+        return missing_path(&absolute_input);
+    }
+    let before = snapshot(&absolute_output);
+    match image::edit::filter(&absolute_input, &absolute_output, &options) {
+        Ok(result) => Outcome::success_json(&result.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
     }
 }
 

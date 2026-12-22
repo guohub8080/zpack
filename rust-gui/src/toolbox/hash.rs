@@ -17,6 +17,7 @@ use crate::ui::colors;
 use crate::ui::entry_row::plain_list;
 use crate::ui::icons::Art;
 use crate::ui::parts::{self, SIZE_LABEL_SIZE};
+use crate::ui::scale::{self, sp, st};
 use crate::ui::toolkit::{self, FEEDBACK_TOP};
 use crate::validate::validate_hex_hash;
 
@@ -124,7 +125,8 @@ impl HashState {
                     skipped += 1;
                     continue;
                 }
-                let path = path.to_string_lossy().trim_end_matches('/').to_owned();
+                let text = path.to_string_lossy();
+                let path = crate::paths::trim_trailing_separator(&text).to_owned();
                 if !path.is_empty() && !inputs.contains(&path) && !fresh.contains(&path) {
                     fresh.push(path);
                 }
@@ -285,7 +287,7 @@ pub(crate) fn page() -> impl IntoElement {
 /// 清单卡：不可拖拽排序的清单
 fn list_card(state: HashState) -> impl IntoElement {
     parts::card()
-        .mt(px(LIST_TOP))
+        .mt(sp(LIST_TOP))
         .overflow_hidden()
         .child(plain_list(state.inputs, state.sizes, move |path| {
             state.remove(path)
@@ -313,7 +315,9 @@ fn algorithm_select(state: HashState) -> impl IntoElement {
             }
         })
         .accessibility_label("算法")
-        .app_class(Some(format!("min-w-[{SELECT_MIN_WIDTH:.0}px]").into()))
+        .app_class(Some(
+            format!("min-w-[{:.0}px]", scale::f(SELECT_MIN_WIDTH)).into(),
+        ))
 }
 
 /// 期望值：留空只计算；填错了红字在下面（位数与字符按当前算法判）
@@ -342,20 +346,20 @@ fn result_card(result: &HashResult) -> AnyElement {
             (MISMATCHED_LABEL, colors::danger())
         };
         text(label)
-            .text_size(px(SIZE_LABEL_SIZE))
+            .text_size(st(SIZE_LABEL_SIZE))
             .text_color(ink)
             .into_element()
     });
     parts::card()
-        .mt(px(RESULT_TOP))
-        .px(px(CARD_PAD_X))
-        .py(px(CARD_PAD_Y))
-        .gap(px(CARD_GAP))
+        .mt(sp(RESULT_TOP))
+        .px(sp(CARD_PAD_X))
+        .py(sp(CARD_PAD_Y))
+        .gap(sp(CARD_GAP))
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(CARD_HEAD_GAP))
+                .gap(sp(CARD_HEAD_GAP))
                 .child(Art::Done.view(CARD_ART_SIZE))
                 .child(parts::path_cell(result.path.clone()))
                 .child(toolkit::algo_badge(&result.algo))
@@ -368,7 +372,7 @@ fn result_card(result: &HashResult) -> AnyElement {
         .child(
             text(result.hash.clone())
                 .font_family(crate::assets::MONO)
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted()),
         )
         .into_element()

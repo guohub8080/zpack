@@ -20,6 +20,7 @@ pub mod gbk;
 #[allow(clippy::module_inception)]
 pub mod gbk_table;
 pub mod glob;
+pub mod highratio;
 pub mod isoread;
 pub mod legacy;
 pub mod passtable;
@@ -35,6 +36,7 @@ pub mod tarread;
 pub mod tarwrite;
 pub mod volumes;
 pub mod wimread;
+pub mod workqueue;
 pub mod writeout;
 pub mod zipaes;
 pub mod zipread;
@@ -164,9 +166,10 @@ pub struct CompressOptions {
     pub output: String,
     /// 按名 / glob 排除（默认垃圾清单之外追加）
     pub excludes: Vec<String>,
-    /// 0-9 压缩档：zip 的 deflate、各压缩壳与 7z 共用（0 = 全 Store 或最快档）
+    /// 0-9 压缩档：zip 的 deflate、各压缩壳与 7z 共用（0 = 全 Store 或最快档）。
+    /// zip 的整条目小文件在 7-9 档走 libdeflate（[`highratio`]），大文件分块仍是 zlib
     pub level: u32,
-    /// 并行度：zip 条目级 / 分块并行（上限 8）、tar.gz 并行 gzip；7z 交给官方引擎自己调度
+    /// 并行度：zip 条目级 / 分块并行（上限 64）、tar.gz 并行 gzip、tar.zst 多线程、7z `-mmt=`（0 交给引擎自动调度）
     pub jobs: usize,
     /// 分卷大小（字节）；> 0 = 整档写完后按此大小切分 `.001/.002/...`（下限 64KB）
     pub volume_size: i64,

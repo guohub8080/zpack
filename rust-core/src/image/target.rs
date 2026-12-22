@@ -86,7 +86,7 @@ struct Landing {
     degraded: bool,
 }
 
-/// 目标体积压缩。`logf` 是过程日志的出口
+/// 目标体积压缩。`logf` 是过程日志的出口（支持 JPEG，以及 FFmpeg 可用时的有损 WebP）
 pub(crate) fn compress_target_size(
     input: &str,
     output: &str,
@@ -95,13 +95,14 @@ pub(crate) fn compress_target_size(
     logf: &dyn Fn(String),
 ) -> Result<ImageResult, EngineError> {
     let decoded = codec::read_oriented(input)?;
-    let output_format = normalize_format(decoded.format);
-    if output_format != "jpg" {
+    let source_format = normalize_format(decoded.format);
+    let webp_lossy_ready = source_format == "webp" && super::libav::ffmpeg_available();
+    if source_format != "jpg" && !webp_lossy_ready {
         let reason = if super::libav::handles(input) {
             format!("{} 图片不重编码（没有可写的编码器）", decoded.format)
         } else {
             format!(
-                "{} 无质量维度（png / gif / bmp / tiff / webp 都是无损编码）",
+                "{} 无质量维度（png / gif / bmp / tiff 都是无损编码，有损 WebP 需 FFmpeg）",
                 decoded.format
             )
         };
@@ -109,18 +110,20 @@ pub(crate) fn compress_target_size(
             "{reason}——目标体积请先转 jpg（image convert）或缩尺寸（image resize）"
         )));
     }
+    let output_format = source_format;
     let input_size = file_size(input)?;
     let plan = TargetPlan {
         input,
         output,
         target_bytes,
         source_format: decoded.format,
+        target_format: &output_format,
         input_size,
         pixels: &decoded.pixels,
         logf,
     };
-    // 源已达标：直拷贝（零画质损失）
-    if input_size <= target_bytes {
+    // 源已达标且同格式：直拷贝（零画质损失）
+    if input_size <= target_bytes && normalize_format(decoded.format) == output_format {
         let source_bytes = gopath::read_file(input)?;
         codec::write_file(output, &source_bytes, TARGET_FILE_MODE)?;
         let (width, height) = decoded.pixels.dimensions();
@@ -148,6 +151,7 @@ struct TargetPlan<'a> {
     output: &'a str,
     target_bytes: i64,
     source_format: &'a str,
+    target_format: &'a str,
     input_size: i64,
     pixels: &'a RgbaImage,
     logf: &'a dyn Fn(String),
@@ -158,10 +162,14 @@ impl TargetPlan<'_> {
     fn search_quality(&self, pixels: &RgbaImage) -> Result<SearchHit<Vec<u8>>, EngineError> {
         let mut best: SearchHit<Vec<u8>> = None;
         let mut low = TARGET_QUALITY_FLOOR;
-        let mut high = TARGET_QUALITY_CEILING;
+        let mut high = if self.target_format == "webp" {
+            99
+        } else {
+            TARGET_QUALITY_CEILING
+        };
         while low <= high {
             let mid = low + (high - low) / 2;
-            let encoded = codec::encode_image(pixels, "jpg", quality_byte(mid))?;
+            let encoded = codec::encode_image(pixels, self.target_format, quality_byte(mid))?;
             if byte_count(&encoded) <= self.target_bytes {
                 best = Some((mid, encoded));
                 low = mid + 1;
@@ -180,7 +188,8 @@ impl TargetPlan<'_> {
         while low <= high {
             let mid = low + (high - low) / 2;
             let scaled = geometry::scale_percent(self.pixels, mid)?;
-            let encoded = codec::encode_image(&scaled, "jpg", quality_byte(quality))?;
+            let encoded =
+                codec::encode_image(&scaled, self.target_format, quality_byte(quality))?;
             if byte_count(&encoded) <= self.target_bytes {
                 best = Some((mid, scaled));
                 low = mid + 1;
@@ -198,7 +207,11 @@ impl TargetPlan<'_> {
         let Some((scale_percent, scaled)) = self.search_scale(SIZE_PRIORITY_QUALITY)? else {
             return self.last_resort(SIZE_PRIORITY_QUALITY);
         };
-        let encoded = codec::encode_image(&scaled, "jpg", quality_byte(SIZE_PRIORITY_QUALITY))?;
+        let encoded = codec::encode_image(
+            &scaled,
+            self.target_format,
+            quality_byte(SIZE_PRIORITY_QUALITY),
+        )?;
         self.finish(
             &scaled,
             encoded,
@@ -221,7 +234,11 @@ impl TargetPlan<'_> {
                 self.target_bytes
             )));
         };
-        let encoded = codec::encode_image(&scaled, "jpg", quality_byte(SIZE_PRIORITY_QUALITY))?;
+        let encoded = codec::encode_image(
+            &scaled,
+            self.target_format,
+            quality_byte(SIZE_PRIORITY_QUALITY),
+        )?;
         self.finish(
             &scaled,
             encoded,
@@ -286,7 +303,11 @@ impl TargetPlan<'_> {
             Some((quality, encoded)) if quality >= SMART_QUALITY_FLOOR => (quality, encoded),
             _ => (
                 SMART_QUALITY_FLOOR,
-                codec::encode_image(&scaled, "jpg", quality_byte(SMART_QUALITY_FLOOR))?,
+                codec::encode_image(
+                    &scaled,
+                    self.target_format,
+                    quality_byte(SMART_QUALITY_FLOOR),
+                )?,
             ),
         };
         self.finish(
@@ -338,7 +359,7 @@ impl TargetPlan<'_> {
             self.input,
             self.output,
             self.source_format,
-            "jpg",
+            self.target_format,
             (width, height),
             (self.input_size, byte_count(&encoded)),
         );

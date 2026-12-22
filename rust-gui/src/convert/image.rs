@@ -635,7 +635,7 @@ fn single_field(state: ImageCompressState) -> impl IntoElement {
 /// 清单卡：不排序的清单（先后不影响结果）
 fn list_card(state: ImageCompressState) -> impl IntoElement {
     parts::card()
-        .mt(px(LIST_TOP))
+        .mt(crate::ui::scale::sp(LIST_TOP))
         .overflow_hidden()
         .child(plain_list(state.inputs, state.sizes, move |path| {
             state.remove(path)
@@ -658,7 +658,7 @@ fn target_row(state: ImageCompressState) -> impl IntoElement {
             view()
                 .flex_row()
                 .items_center()
-                .gap(px(TARGET_GAP))
+                .gap(crate::ui::scale::sp(TARGET_GAP))
                 .child(toolkit::dropdown(
                     "目标体积",
                     &TARGETS_WITH_CUSTOM,
@@ -683,7 +683,9 @@ fn target_row(state: ImageCompressState) -> impl IntoElement {
                             .on_change(move |text: &String| state.custom.set(text.clone()))
                             .placeholder(CUSTOM_PLACEHOLDER)
                             .accessibility_label("自定义目标体积")
-                            .app_class(Some(format!("w-[{CUSTOM_WIDTH:.0}px]").into()))
+                            .app_class(Some(
+                                format!("w-[{:.0}px]", crate::ui::scale::f(CUSTOM_WIDTH)).into(),
+                            ))
                     },
                 )),
         ),
@@ -713,7 +715,7 @@ fn strategy_group(state: ImageCompressState) -> impl IntoElement {
     let current = move || STRATEGIES[chosen.with(|index| (*index).min(STRATEGIES.len() - 1))];
     // 竖排但不给 `items_start`：给了子项就不拉伸，单选组会缩到一项那么窄（无头测试抓到的）
     view()
-        .gap(px(STRATEGY_NOTE_TOP))
+        .gap(crate::ui::scale::sp(STRATEGY_NOTE_TOP))
         .child(
             radio_group()
                 .accessibility_label("压缩策略")
@@ -730,8 +732,8 @@ fn strategy_group(state: ImageCompressState) -> impl IntoElement {
                 // `app_class` 时实测四项挤成一行、组缩到内容那么窄（原因没深究）——别改回去
                 .flex_row()
                 .flex_wrap()
-                .gap_x(px(STRATEGY_COLUMN_GAP))
-                .gap_y(px(STRATEGY_ROW_GAP))
+                .gap_x(crate::ui::scale::sp(STRATEGY_COLUMN_GAP))
+                .gap_y(crate::ui::scale::sp(STRATEGY_ROW_GAP))
                 .children(STRATEGIES.iter().map(|(value, title, _)| {
                     // 两列：每一项占一半，带 `flex-1` 才留得出中间的空当
                     view().flex_1().min_w(px(0.0)).child(
@@ -745,7 +747,7 @@ fn strategy_group(state: ImageCompressState) -> impl IntoElement {
         )
         .child(
             text(move || current().2.to_owned())
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(crate::ui::scale::st(SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted()),
         )
 }

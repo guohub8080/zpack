@@ -34,7 +34,7 @@ use crate::contract::gopath;
 mod builtin;
 mod content;
 pub mod libreoffice;
-mod process;
+pub(crate) mod process;
 mod staged;
 mod suite;
 
@@ -300,6 +300,53 @@ pub fn mac_word_present() -> bool {
     cfg!(target_os = "macos") && suite::word_present_on_mac()
 }
 
+/// `office to-pdf` 支持的输入扩展名：涵盖 MS 旧格式、OOXML、WPS 与 ODF/RTF 全家族
+const TO_PDF_INPUTS: [(&str, Family, bool); 13] = [
+    (".doc", Family::Word, false),
+    (".docx", Family::Word, false),
+    (".wps", Family::Word, true),
+    (".rtf", Family::Word, false),
+    (".odt", Family::Word, false),
+    (".xls", Family::Sheet, false),
+    (".xlsx", Family::Sheet, false),
+    (".et", Family::Sheet, true),
+    (".ods", Family::Sheet, false),
+    (".ppt", Family::Show, false),
+    (".pptx", Family::Show, false),
+    (".dps", Family::Show, true),
+    (".odp", Family::Show, false),
+];
+
+/// 按优先级把 Office / WPS 文档导出为 PDF：缺省按 Microsoft Office → WPS → LibreOffice 顺序尝试
+pub fn convert_to_pdf(
+    input: &str,
+    output: &str,
+    picks: &[Pick],
+    log: Log<'_>,
+) -> Result<ConvertResult, String> {
+    let default_picks = [
+        Pick {
+            engine: MSOFFICE,
+            path: None,
+        },
+        Pick {
+            engine: WPS,
+            path: None,
+        },
+        Pick {
+            engine: LIBREOFFICE,
+            path: None,
+        },
+    ];
+    let effective_picks: &[Pick] = if picks.is_empty() {
+        &default_picks
+    } else {
+        picks
+    };
+    let request = validate_to_pdf(input, output)?;
+    run_picks(input, output, &request, effective_picks, log)
+}
+
 /// 按优先级转换：`picks` 里排在前面的先用。没装、这个平台用不了、装了却转失败——都记一条日志换
 /// 下一个；整个列表都没转成才报错，挨个说原因。只点名了一个引擎（`--try-*`）时报的就是它的原因。
 /// 列表是空的话按缺省的内置引擎走
@@ -317,6 +364,16 @@ pub fn convert(
         return convert(input, output, &default, log);
     }
     let request = validate(input, output)?;
+    run_picks(input, output, &request, picks, log)
+}
+
+fn run_picks(
+    input: &str,
+    output: &str,
+    request: &Request,
+    picks: &[Pick],
+    log: Log<'_>,
+) -> Result<ConvertResult, String> {
     let mut failures: Vec<String> = Vec::new();
     for (position, pick) in picks.iter().enumerate() {
         let engine = pick.engine;
@@ -328,11 +385,11 @@ pub fn convert(
         };
         let found = (engine.detect)(&probe);
         let attempt = match found.installs.into_iter().find(|install| install.usable) {
-            Some(install) => (engine.convert)(&install, input, output, &request, log),
+            Some(install) => (engine.convert)(&install, input, output, request, log),
             None => Err(unusable(engine, &found.missing)),
         };
         let Err(reason) = attempt else {
-            return Ok(finished(input, output, engine.result_name, &request));
+            return Ok(finished(input, output, engine.result_name, request));
         };
         let is_last = position + 1 == picks.len();
         if is_last && picks.len() == 1 {
@@ -447,6 +504,32 @@ impl Family {
             Family::Show => "PowerPoint 演示",
         }
     }
+}
+
+/// `office to-pdf` 校验：目标必须是 `.pdf`，输入覆盖 Word/Excel/PowerPoint/WPS/ODF/RTF 全家族
+pub(crate) fn validate_to_pdf(input: &str, output: &str) -> Result<Request, String> {
+    let output_extension = gopath::ext(output).to_lowercase();
+    if output_extension != ".pdf" {
+        return Err(format!("to-pdf 目标扩展名须为 .pdf，收到: {output_extension}"));
+    }
+    if std::fs::metadata(input).is_err() {
+        return Err(format!("路径不存在: {input}"));
+    }
+    let input_extension = gopath::ext(input).to_lowercase();
+    let Some((_, family, alias)) = TO_PDF_INPUTS
+        .iter()
+        .find(|(ext, _, _)| *ext == input_extension)
+    else {
+        return Err(format!(
+            "输入暂只支持 .doc/.docx/.wps/.rtf/.odt/.xls/.xlsx/.et/.ods/.ppt/.pptx/.dps/.odp，收到: {input_extension}"
+        ));
+    };
+    Ok(Request {
+        family: *family,
+        alias: *alias,
+        input_extension,
+        output_extension,
+    })
 }
 
 /// 四步校验，所有引擎同一个口径（引擎开跑之前）：目标扩展名 → 族匹配（按扩展名）→ 输入存在 → 输入扩展名

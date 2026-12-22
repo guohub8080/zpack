@@ -24,12 +24,21 @@ skip_dirs = [
 require_dev_temp_ignore = true   # 校验 .gitignore 含 dev_temp/ 且 git 未跟踪 dev_temp 任何文件
 block_ai_push = true             # hook pre-push / agent-guard 拦截 git push
 block_tmp_paths = true           # hook agent-guard 拦截持久 /tmp/ 与 /private/tmp/ 写入
-# 当前启用 3 条全仓零违规内置规则（运行 `exdevai rules list` 查看全部规则）。
+# 当前启用 4 条全仓内置规则（运行 `exdevai rules list` 查看全部规则）。
 # 暂未启用项备忘：
 # - rust-no-unwrap：Rust 生产代码当前 0 处 .unwrap()，但 5 个由父模块 #[cfg(test)] mod 引入的
 #   外置单测文件（rust-core/src/archive/*tests.rs、rust-gui/src/headless.rs，共 186 处）会被规则误报，待适配后开启。
 # - no-tmp-hardcode：历史存量主要在 verify/verify.sh 与 Rust #[cfg(test)] 路径断言中，待专项清理后开启。
-rules = ["git-lf", "no-tracked-bin", "py-utf8"]
+# - rust-sccache-probe：待 Windows/macOS 开发机均装好 sccache 并在 ~/.cargo/config.toml 配好 rustc-wrapper = "sccache" 后开启。
+rules = ["git-lf", "no-tracked-bin", "py-utf8", "no-manual-path-concat"]
+
+# 仅豁免 3 处历史单测文件中的 format!("{dir}/...") 存量（生产代码 0 豁免；archive/*_tests.rs 当前由 archive-002 持锁，后续专项清理）
+[rules.no-manual-path-concat]
+exclude = [
+  "rust-core/src/archive/tarread_tests.rs",
+  "rust-core/src/archive/zipread_tests.rs",
+  "rust-core/src/image/livephoto.rs",
+]
 
 # 跨平台门禁目标：用 `exdevai verify <target>` 执行
 # 临时单条命令复用资源保护：`exdevai verify rust -- cargo test -p rust-core <case>`

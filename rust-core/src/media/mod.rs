@@ -20,5 +20,6 @@ pub mod plan;
 pub mod preset;
 pub mod probe;
 pub mod resultjson;
+pub mod studio;
 pub mod toolprocess;
 pub mod transform;

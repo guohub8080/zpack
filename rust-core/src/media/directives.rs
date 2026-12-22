@@ -246,9 +246,10 @@ mod tests {
             validate_codec("vp9", "mp4"),
             Err("--codec vp9 与容器 mp4 不兼容（该容器接受: av1/h264/hevc）".to_string())
         );
-        // mkv 全兼容；没登记的容器不校验
+        // mkv 全兼容；avi 接受 h264；没登记的容器不校验
         assert_eq!(validate_codec("av1", "mkv"), Ok(()));
-        assert_eq!(validate_codec("av1", "avi"), Ok(()));
+        assert_eq!(validate_codec("h264", "avi"), Ok(()));
+        assert_eq!(validate_codec("av1", "rmvb"), Ok(()));
     }
 
     /// 缩放必须重编；换的码与源不同才重编

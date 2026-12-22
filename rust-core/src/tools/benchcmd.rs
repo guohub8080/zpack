@@ -1,10 +1,11 @@
 //! bench 的 CLI 面：`cli/bench.go` 的移植——生成标准语料（可压文本 + 随机数据各半）→
 //! 各格式 × 各级别压缩计时 → 解压计时 → 结果 JSON。
 //!
-//! 比 Go 多做的：多三行基准（tar.zst / tar.xz / 7z——Go 的 bench 只有 zip / tar.gz / tar）；
-//! 「tar.gz 并行」这一行是真的并行——Go 的这一行把 `--jobs 0` 交给一个「>1 才并行」的引擎，
-//! 测出来和顺序写一样；`--size` 给错了报错（Go 解析失败时悄悄按 50MB 跑）；临时目录建不出来
-//! 报错（Go 忽略错误，接着往当前目录里写语料）。
+//! 比 Go 多做的：多四行基准（tar.zst / tar.zst 并行 / tar.xz / 7z——Go 的 bench 只有
+//! zip / tar.gz / tar）；「tar.gz 并行」「tar.zst 并行」这两行是真的并行——Go 的 tar.gz 并行
+//! 把 `--jobs 0` 交给一个「>1 才并行」的引擎，测出来和顺序写一样；`--size` 给错了报错
+//! （Go 解析失败时悄悄按 50MB 跑）；临时目录建不出来报错（Go 忽略错误，接着往当前目录里
+//! 写语料）。
 //!
 //! 7z 那一行要官方 7-Zip 静态库：库不在（没跑过本平台产线）就没有这一行。
 //! 引擎要 chdir（进程级状态），库测试里不跑带 7z 的行——那一行在 `tests/sevenz_write.rs` 里跑。
@@ -73,15 +74,15 @@ struct BenchRow {
     jobs_mode: JobsMode,
 }
 
-/// 这一行的 `--jobs`：单线程，或压缩侧缺省（min(核数, 8)）
+/// 这一行的 `--jobs`：单线程，或压缩侧缺省（min(核数, 32)）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum JobsMode {
     Single,
     Default,
 }
 
-/// 缺省的基准行：zip 与 tar.gz 各三个级别、tar.gz 并行、tar，再加 Go 没有的 tar.zst / tar.xz
-/// 与 7z（库在才有）
+/// 缺省的基准行：zip 与 tar.gz 各三个级别、tar.gz 并行、tar，再加 Go 没有的 tar.zst（单线程
+/// 与并行）、tar.xz 与 7z（库在才有）
 fn bench_rows() -> Vec<BenchRow> {
     let mut rows = Vec::new();
     for level in [1, 6, 9] {
@@ -120,6 +121,13 @@ fn bench_rows() -> Vec<BenchRow> {
             jobs_mode: JobsMode::Single,
         });
     }
+    // tar.zst 多线程压缩（libzstd 按并行度起线程池）：与单线程那一行对照
+    rows.push(BenchRow {
+        name: "tar.zst 并行",
+        extension: ".tar.zst",
+        level: 6,
+        jobs_mode: JobsMode::Default,
+    });
     if sevenzcli::available() {
         rows.push(BenchRow {
             name: "7z",
@@ -551,7 +559,57 @@ mod tests {
         assert_eq!(cwd_names(), names_before, "当前目录多了东西");
     }
 
-    /// 缺省的基准行：Go 的八行在前，多出来的是 tar.zst / tar.xz 与（库在才有）7z
+    /// 缺省基准行逐行跑一遍（7z 行除外——它要 chdir，在 `tests/sevenz_write.rs` 里跑）：
+    /// 每一行都有结果，自己刚写出的归档自己必须解得开。P0 回归：`zip lvl=1` 压随机大文件
+    /// 曾产出损坏流（日志里出现「解压失败」），`tar.gz` 单流写满约 2.4MB 后曾因缓冲翻倍
+    /// 申请 64GiB 直接崩溃——语料取 4MB，单流 tar.gz 越过那条线
+    #[test]
+    fn every_default_row_round_trips_cleanly() {
+        let temp_base =
+            std::env::temp_dir().join(format!("zpack-benchcmd-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_base);
+        let rows: Vec<BenchRow> = bench_rows()
+            .into_iter()
+            .filter(|row| row.name != "7z")
+            .collect();
+        let (outcome, logs) = run(
+            &["--size", "4", "--temp-dir", temp_base.to_str().unwrap()],
+            rows,
+        );
+        let stdout = String::from_utf8_lossy(&outcome.stdout).into_owned();
+        assert_eq!(outcome.exit_code, 0, "{stdout}");
+        for row in bench_rows().into_iter().filter(|row| row.name != "7z") {
+            assert!(
+                stdout.contains(&format!(
+                    "{{\"format\":\"{}\",\"level\":{},",
+                    row.name, row.level
+                )),
+                "缺 {row:?} 这一行: {stdout}"
+            );
+        }
+        for (row_name, row_level) in [("zip", 1), ("tar.gz", 6)] {
+            assert!(
+                logs.iter()
+                    .any(|line| line.starts_with(&format!("{row_name} lvl={row_level}: 压缩 "))),
+                "{logs:?}"
+            );
+        }
+        assert!(
+            logs.iter()
+                .all(|line| !line.contains("解压失败") && !line.contains("压缩失败")),
+            "自己写出的归档自己解不开: {logs:?}"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(&temp_base)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(leftovers.is_empty(), "语料目录没清: {leftovers:?}");
+    }
+
+    /// 缺省的基准行：Go 的八行在前，多出来的是 tar.zst（单线程 / 并行）、tar.xz 与（库在才有）7z
     #[test]
     fn default_rows() {
         let names: Vec<&str> = bench_rows().iter().map(|row| row.name).collect();
@@ -572,17 +630,23 @@ mod tests {
         assert_eq!(levels[..8], [1, 6, 9, 1, 6, 9, 6, 0]);
         assert!(names.contains(&"tar.zst") && names.contains(&"tar.xz"));
         assert_eq!(names.contains(&"7z"), sevenzcli::available());
-        assert_eq!(names.len(), if sevenzcli::available() { 11 } else { 10 });
-        // 只有「tar.gz 并行」这一行拿压缩侧的缺省并行度，其余都是单线程
+        assert_eq!(
+            names.len(),
+            if sevenzcli::available() { 12 } else { 11 },
+            "{names:?}"
+        );
+        // 「tar.gz 并行」与「tar.zst 并行」两行拿压缩侧的缺省并行度，其余都是单线程
         let parallel_rows: Vec<BenchRow> = bench_rows()
             .into_iter()
             .filter(|row| row.jobs_mode == JobsMode::Default)
             .collect();
-        assert_eq!(parallel_rows.len(), 1);
+        assert_eq!(parallel_rows.len(), 2);
         assert_eq!(parallel_rows[0].name, "tar.gz 并行");
+        assert_eq!(parallel_rows[1].name, "tar.zst 并行");
+        // 缺省并行度：min(核数, 32)——16~28 线程的桌面 CPU 缺省跑满
         assert_eq!(
             resolve_compress_jobs("", false).unwrap(),
-            cpu_count().min(8)
+            cpu_count().min(32)
         );
     }
 

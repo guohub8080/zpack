@@ -59,6 +59,22 @@ const MP4_VIDEO: &[&str] = &["h264", "hevc", "av1"];
 const MP4_AUDIO: &[&str] = &["aac", "mp3", "ac3", "eac3", "alac"];
 const WEBM_VIDEO: &[&str] = &["vp8", "vp9", "av1"];
 const WEBM_AUDIO: &[&str] = &["opus", "vorbis"];
+const FLV_VIDEO: &[&str] = &["h264", "flv1"];
+const FLV_AUDIO: &[&str] = &["aac", "mp3"];
+const AVI_VIDEO: &[&str] = &["mpeg4", "h264", "mjpeg"];
+const AVI_AUDIO: &[&str] = &["mp3", "pcm_s16le", "ac3"];
+const WMV_VIDEO: &[&str] = &["wmv2", "wmv1", "wmv3", "vc1"];
+const WMV_AUDIO: &[&str] = &["wmav2", "wmav1", "mp3"];
+const MPG_VIDEO: &[&str] = &["mpeg2video", "mpeg1video"];
+const MPG_AUDIO: &[&str] = &["mp2", "mp3", "ac3"];
+const THREEGP_VIDEO: &[&str] = &["h264", "mpeg4", "h263"];
+const THREEGP_AUDIO: &[&str] = &["aac", "amr_nb"];
+const OGV_VIDEO: &[&str] = &["theora", "vp8", "vp9"];
+const OGV_AUDIO: &[&str] = &["opus", "vorbis"];
+const MPEGTS_VIDEO: &[&str] = &["h264", "hevc", "mpeg2video"];
+const MPEGTS_AUDIO: &[&str] = &["aac", "mp2", "ac3", "mp3"];
+const SWF_VIDEO: &[&str] = &["flv1"];
+const SWF_AUDIO: &[&str] = &["mp3"];
 /// wav 里一条视频流都放不下
 const NO_VIDEO: &[&str] = &[];
 const WAV_AUDIO: &[&str] = &["pcm_s16le", "pcm_s24le", "pcm_f32le"];
@@ -73,6 +89,38 @@ pub fn container_compat(container: &str) -> ContainerCompat {
         "webm" => ContainerCompat {
             video: Some(WEBM_VIDEO),
             audio: Some(WEBM_AUDIO),
+        },
+        "flv" => ContainerCompat {
+            video: Some(FLV_VIDEO),
+            audio: Some(FLV_AUDIO),
+        },
+        "avi" => ContainerCompat {
+            video: Some(AVI_VIDEO),
+            audio: Some(AVI_AUDIO),
+        },
+        "wmv" => ContainerCompat {
+            video: Some(WMV_VIDEO),
+            audio: Some(WMV_AUDIO),
+        },
+        "mpg" => ContainerCompat {
+            video: Some(MPG_VIDEO),
+            audio: Some(MPG_AUDIO),
+        },
+        "3gp" => ContainerCompat {
+            video: Some(THREEGP_VIDEO),
+            audio: Some(THREEGP_AUDIO),
+        },
+        "ogv" => ContainerCompat {
+            video: Some(OGV_VIDEO),
+            audio: Some(OGV_AUDIO),
+        },
+        "mpegts" => ContainerCompat {
+            video: Some(MPEGTS_VIDEO),
+            audio: Some(MPEGTS_AUDIO),
+        },
+        "swf" => ContainerCompat {
+            video: Some(SWF_VIDEO),
+            audio: Some(SWF_AUDIO),
         },
         "wav" => ContainerCompat {
             video: Some(NO_VIDEO),
@@ -96,11 +144,21 @@ impl ContainerCompat {
 pub const AUDIO_ONLY_TARGETS: &[(&str, &str)] = &[
     ("mp3", "mp3"),
     ("m4a", "aac"),
+    ("m4r", "aac"),
     ("aac", "aac"),
     ("flac", "flac"),
     ("opus", "opus"),
     ("ogg", "opus"),
     ("wav", "pcm_s16le"),
+    ("ac3", "ac3"),
+    ("wma", "wmav2"),
+    ("mp2", "mp2"),
+    ("amr", "amr_nb"),
+    ("wv", "wavpack"),
+    ("aiff", "pcm_s16be"),
+    ("aif", "pcm_s16be"),
+    ("caf", "pcm_s16le"),
+    ("dts", "dts"),
 ];
 
 /// 扩展名是纯音频容器时给出目标编码名
@@ -126,6 +184,14 @@ pub fn container_for_ext(ext: &str) -> &'static str {
         "mp4" | "m4v" | "mov" => "mp4",
         "mkv" => "mkv",
         "webm" => "webm",
+        "avi" => "avi",
+        "flv" => "flv",
+        "wmv" => "wmv",
+        "mpg" | "mpeg" | "vob" => "mpg",
+        "ts" | "m2ts" => "mpegts",
+        "swf" => "swf",
+        "3gp" | "3g2" => "3gp",
+        "ogv" => "ogv",
         "wav" => "wav",
         audio_target => AUDIO_ONLY_TARGETS
             .iter()
@@ -252,8 +318,11 @@ mod tests {
             // 纯音频容器 → 抽音轨
             ("mp3", Some("h264"), Some("aac"), Mode::AudioTrack),
             ("m4a", Some("h264"), Some("aac"), Mode::AudioTrack),
+            // avi 已登记容器：h264+mp3 直拷，h264+aac 只重编音频
+            ("avi", Some("h264"), Some("mp3"), Mode::Remux),
+            ("avi", Some("h264"), Some("aac"), Mode::AudioOnly),
             // 没登记的容器 → 全编
-            ("avi", Some("h264"), Some("aac"), Mode::Full),
+            ("rmvb", Some("h264"), Some("aac"), Mode::Full),
             // 扩展名区分大小写：.MP4 不认
             ("MP4", Some("h264"), Some("aac"), Mode::Full),
             // wav 也是纯音频容器：一律抽音轨
@@ -278,7 +347,10 @@ mod tests {
         assert_eq!(container_for_ext("m4v"), "mp4");
         assert_eq!(container_for_ext("m4a"), "m4a");
         assert_eq!(container_for_ext("ogg"), "ogg");
-        assert_eq!(container_for_ext("avi"), "");
+        assert_eq!(container_for_ext("avi"), "avi");
+        assert_eq!(container_for_ext("flv"), "flv");
+        assert_eq!(container_for_ext("m4r"), "m4r");
+        assert_eq!(container_for_ext("rmvb"), "");
         assert_eq!(audio_only_target_codec("ogg"), Some("opus"));
         assert_eq!(audio_only_target_codec("wav"), Some("pcm_s16le"));
         assert_eq!(audio_only_target_codec("mp4"), None);

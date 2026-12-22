@@ -12,14 +12,15 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use super::cancel::{self, CancelAwareReader};
 use super::common::{
     LogSink, ProgressReporter, ProgressStopper, ScannedEntry, clean_entry_name, decode_entry_name,
-    is_unsafe_entry_path, prepare_extract_root,
+    duplicate_check_key, is_unsafe_entry_path, prepare_extract_root,
 };
 use super::source::ArchiveSource;
-use super::writeout::{self, TargetFile};
+use super::writeout::{self, CopyFileOptions, TargetFile};
 use super::{EngineError, ExtractOptions, ExtractStats, Logger};
 use crate::contract::gopath;
 use crate::contract::gostr::GoStr;
@@ -60,6 +61,8 @@ pub struct ContainerEntry {
     pub compressed_size: u64,
     /// 条目数据带加密
     pub encrypted: bool,
+    /// 原始修改时间（可恢复的格式由预扫填上）
+    pub modified: Option<SystemTime>,
     /// 普通文件的开读流闭包（目录 / 符号链接没有）
     pub opener: Option<EntryOpener>,
 }
@@ -76,6 +79,7 @@ impl ContainerEntry {
             size: 0,
             compressed_size: 0,
             encrypted: false,
+            modified: None,
             opener: Some(opener),
         }
     }
@@ -91,6 +95,7 @@ impl ContainerEntry {
             size: 0,
             compressed_size: 0,
             encrypted: false,
+            modified: None,
             opener: None,
         }
     }
@@ -106,6 +111,7 @@ impl ContainerEntry {
             size: 0,
             compressed_size: 0,
             encrypted: false,
+            modified: None,
             opener: None,
         }
     }
@@ -207,7 +213,8 @@ impl NameRegistry {
         clean_name: &GoStr,
         kind: ContainerEntryKind,
     ) -> Result<(), EngineError> {
-        if kind != ContainerEntryKind::Dir && !self.seen_names.insert(clean_name.clone()) {
+        let key = duplicate_check_key(clean_name);
+        if kind != ContainerEntryKind::Dir && !self.seen_names.insert(key) {
             return Err(format!("归档含重复条目名: {}", clean_name.lossy_text()).into());
         }
         Ok(())
@@ -543,8 +550,17 @@ impl ExtractPlan {
         target_file: std::fs::File,
     ) -> Result<EntryOutcome, EngineError> {
         let mut cancel_aware = CancelAwareReader::new(reader);
-        writeout::copy_into_file(&mut cancel_aware, target_file, &self.target_path(entry))
-            .map_err(|io_err| EngineError::from_io(&io_err))?;
+        let copy_options = CopyFileOptions {
+            expected_size: (entry.size > 0).then_some(entry.size),
+            modified: entry.modified,
+        };
+        writeout::copy_into_file_with_options(
+            &mut cancel_aware,
+            target_file,
+            &self.target_path(entry),
+            copy_options,
+        )
+        .map_err(|io_err| EngineError::from_io(&io_err))?;
         Ok(EntryOutcome::Extracted)
     }
 

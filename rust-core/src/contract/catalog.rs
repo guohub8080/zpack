@@ -323,3 +323,26 @@ Simply type zpack help [path to command] for full details."#,
         flag_lines: &[r#"  -h, --help   help for test"#],
     },
 ];
+
+/// Rust 阶段新增的扩展顶层命令（独立于 Go 历史 golden 目录，避免破坏 golden 帮助逐字节比对）
+pub static EXTRA_COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        path: r#"ebook"#,
+        short: r#"电子书格式互转（内置纯 Rust txt/md/html ↔ epub；装有 Calibre 时支持 mobi/azw3）"#,
+        long: None,
+        usage_line: r#"zpack ebook <convert|detect> [参数] [flags]"#,
+        flag_lines: &[r#"  -h, --help   help for ebook"#],
+    },
+    CommandSpec {
+        path: r#"rename"#,
+        short: r#"批量文件重命名（前/后缀、查找替换、序号、文件/EXIF 日期、大小写、预览与撤销）"#,
+        long: None,
+        usage_line: r#"zpack rename <文件...> [规则旗标] [--dry-run] [flags]"#,
+        flag_lines: &[r#"  -h, --help   help for rename"#],
+    },
+];
+
+/// 在扩展命令表中按路径查找
+pub fn find_extra(path: &str) -> Option<&'static CommandSpec> {
+    EXTRA_COMMANDS.iter().find(|spec| spec.path == path)
+}

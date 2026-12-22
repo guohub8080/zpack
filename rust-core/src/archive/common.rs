@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use unicode_normalization::{IsNormalized, UnicodeNormalization as _};
+
 use super::glob::match_glob;
 use crate::contract::LogLine;
 use crate::contract::gopath;
@@ -44,7 +46,7 @@ pub fn is_excluded_path(rel_path: &[u8], is_dir: bool, exclude_items: &[String])
     }
     if DEFAULT_EXCLUDED_NAMES
         .iter()
-        .any(|default_name| default_name.as_bytes() == name)
+        .any(|default_name| default_name.as_bytes().eq_ignore_ascii_case(name))
     {
         return true;
     }
@@ -90,13 +92,53 @@ pub fn to_slash_name(name: &GoStr) -> Vec<u8> {
         .collect()
 }
 
-/// 条目名解码后的归一（反斜杠归一 + Clean）；根占位条目（`.`）返回空串
+/// Unicode NFC 规范化：macOS APFS/HFS+ 常产出 NFD 组合字符，统一规整为 NFC 防跨平台乱码或撞名。
+/// ASCII 与已是 NFC 的合法 UTF-8 走快路径零重分配；非合法 UTF-8 字节串原样保留
+pub fn normalize_nfc_bytes(raw_bytes: &[u8]) -> GoStr {
+    if raw_bytes.is_ascii() {
+        return GoStr::from_bytes(raw_bytes);
+    }
+    let Ok(text) = std::str::from_utf8(raw_bytes) else {
+        return GoStr::from_bytes(raw_bytes);
+    };
+    if unicode_normalization::is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        return GoStr::from_bytes(raw_bytes);
+    }
+    let normalized: String = text.nfc().collect();
+    GoStr::from_utf8(normalized)
+}
+
+/// 预扫重名判定键：在 Windows / macOS 这类大小写不敏感宿主文件系统上按 NFC + 小写折叠判重，
+/// 防止并行解压向同一底层文件竞态写入；Linux 上保持 NFC 区分大小写
+pub fn duplicate_check_key(clean_name: &GoStr) -> GoStr {
+    duplicate_check_key_for(clean_name, cfg!(any(windows, target_os = "macos")))
+}
+
+/// [`duplicate_check_key`] 的可测内核：按指定大小写敏感度生成重名键
+pub fn duplicate_check_key_for(clean_name: &GoStr, case_insensitive: bool) -> GoStr {
+    let nfc_name = normalize_nfc_bytes(clean_name.as_bytes());
+    if !case_insensitive {
+        return nfc_name;
+    }
+    match nfc_name.as_str() {
+        Some(text) => GoStr::from_utf8(text.to_lowercase()),
+        None => GoStr::from_bytes(
+            nfc_name
+                .as_bytes()
+                .iter()
+                .map(u8::to_ascii_lowercase)
+                .collect::<Vec<u8>>(),
+        ),
+    }
+}
+
+/// 条目名解码后的归一（反斜杠归一 + Clean + NFC 规范化）；根占位条目（`.`）返回空串
 pub fn clean_entry_name(decoded_name: &GoStr) -> GoStr {
     let cleaned = gopath::clean_bytes(&to_slash_name(decoded_name));
     if cleaned == b"." {
         GoStr::default()
     } else {
-        GoStr::from_bytes(cleaned)
+        normalize_nfc_bytes(&cleaned)
     }
 }
 
@@ -500,6 +542,57 @@ mod tests {
                 .filter(|&c| c == '█')
                 .count(),
             7
+        );
+    }
+
+    /// 系统垃圾排除不区分大小写（Windows 常见 thumbs.db / Desktop.ini）
+    #[test]
+    fn default_exclusions_are_case_insensitive() {
+        for junk in [
+            b"thumbs.db".as_slice(),
+            b"dir/THUMBS.DB".as_slice(),
+            b"Desktop.ini".as_slice(),
+            b"sub/DESKTOP.INI".as_slice(),
+            b".ds_store".as_slice(),
+            b"__macosx".as_slice(),
+            b"a/__MACOSX".as_slice(),
+        ] {
+            assert!(
+                is_excluded_path(junk, false, &[]),
+                "{} 应命中默认垃圾排除",
+                String::from_utf8_lossy(junk)
+            );
+        }
+    }
+
+    /// macOS NFD → NFC 规范化 + 大小写不敏感冲突键
+    #[test]
+    fn nfc_normalization_and_case_insensitive_duplicate_keys() {
+        // 拉丁重音 `cafe\u{0301}`（NFD）→ `caf\u{00e9}`（NFC）
+        let nfd = GoStr::from("dir/cafe\u{0301}.txt");
+        let nfc = GoStr::from("dir/caf\u{00e9}.txt");
+        assert_ne!(nfd.as_bytes(), nfc.as_bytes());
+        assert_eq!(clean_entry_name(&nfd), nfc);
+        // 韩文 Hangul NFD (`\u{1112}\u{1161}\u{11ab}`) → NFC (`한`)
+        let hangul_nfd = GoStr::from("\u{1112}\u{1161}\u{11ab}.txt");
+        assert_eq!(clean_entry_name(&hangul_nfd), GoStr::from("한.txt"));
+        // 非法 UTF-8 字节原样保留不丢失
+        let invalid = GoStr::from_bytes(vec![0xff, b'/', b'a']);
+        assert_eq!(normalize_nfc_bytes(invalid.as_bytes()), invalid);
+
+        // 大小写不敏感键：README.md 与 readme.md、NFD 与 NFC 均折叠为同一键
+        assert_eq!(
+            duplicate_check_key_for(&GoStr::from("README.md"), true),
+            duplicate_check_key_for(&GoStr::from("readme.md"), true)
+        );
+        assert_eq!(
+            duplicate_check_key_for(&nfd, false),
+            duplicate_check_key_for(&nfc, false)
+        );
+        // Linux 大小写敏感键：README.md 与 readme.md 保持区分
+        assert_ne!(
+            duplicate_check_key_for(&GoStr::from("README.md"), false),
+            duplicate_check_key_for(&GoStr::from("readme.md"), false)
         );
     }
 }

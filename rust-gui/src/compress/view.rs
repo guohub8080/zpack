@@ -22,6 +22,7 @@ use crate::ui::fields;
 use crate::ui::icons::Icon;
 use crate::ui::parts::{self, BODY_SIZE, SIZE_LABEL_SIZE};
 use crate::ui::reorder_list::reorder_list;
+use crate::ui::scale::{self, sp, st};
 use crate::validate::{VOLUME_MIN_BYTES, validate_byte_size};
 
 /// 清单卡的上距
@@ -201,7 +202,7 @@ fn form(state: CompressState, settings: SettingsStore) -> impl IntoElement {
 /// 清单卡：可拖拽排序
 fn list_card(state: CompressState) -> impl IntoElement {
     parts::card()
-        .mt(px(LIST_TOP))
+        .mt(sp(LIST_TOP))
         .overflow_hidden()
         .child(reorder_list(
             state.inputs,
@@ -220,8 +221,8 @@ fn list_card(state: CompressState) -> impl IntoElement {
 fn params(state: CompressState, settings: SettingsStore) -> impl IntoElement {
     let default_dir = computed(move || plan::default_dir(&state.inputs.with(Vec::clone)));
     view()
-        .mt(px(PARAMS_TOP))
-        .gap(px(PARAM_ROW_GAP))
+        .mt(sp(PARAMS_TOP))
+        .gap(sp(PARAM_ROW_GAP))
         // 保存位置：字段 + 尾部「选择」钮；空着时在下面说明默认存到哪（完整路径）
         .child(parts::setting_row(
             "保存位置",
@@ -252,7 +253,9 @@ fn params(state: CompressState, settings: SettingsStore) -> impl IntoElement {
                             )))
                         })
                         .accessibility_label("新压缩包名字")
-                        .app_class(Some(format!("max-h-[{NAME_MAX_HEIGHT:.0}px]").into())),
+                        .app_class(Some(
+                            format!("max-h-[{:.0}px]", scale::f(NAME_MAX_HEIGHT)).into(),
+                        )),
                 )
                 .child(
                     input_group_addon().align(InputGroupAlign::InlineEnd).child(
@@ -315,20 +318,23 @@ fn advanced(state: CompressState) -> impl IntoElement {
             Easing::EaseOut,
         );
     });
+    let adv_radius = scale::f(ADVANCED_RADIUS);
+    let adv_pad_x = scale::f(ADVANCED_HEAD_PAD_X);
+    let adv_pad_y = scale::f(ADVANCED_HEAD_PAD_Y);
     let head_classes = move || {
         // 悬停底色的圆角随形态：折叠时四角全圆（头行独占整卡），展开时只圆上面两角
         let corners = if open.get() {
-            format!("rounded-t-[{ADVANCED_RADIUS:.0}px]")
+            format!("rounded-t-[{adv_radius:.0}px]")
         } else {
-            format!("rounded-[{ADVANCED_RADIUS:.0}px]")
+            format!("rounded-[{adv_radius:.0}px]")
         };
         Some(SharedString::from(format!(
-            "w-full cursor-pointer justify-start px-[{ADVANCED_HEAD_PAD_X:.0}px] py-[{ADVANCED_HEAD_PAD_Y:.0}px] {corners}"
+            "w-full cursor-pointer justify-start px-[{adv_pad_x:.0}px] py-[{adv_pad_y:.0}px] {corners}"
         )))
     };
     view()
-        .mt(px(ADVANCED_TOP))
-        .rounded(px(ADVANCED_RADIUS))
+        .mt(sp(ADVANCED_TOP))
+        .rounded(px(adv_radius))
         .border_1()
         .border_color(colors::border())
         .bg(move || {
@@ -348,16 +354,16 @@ fn advanced(state: CompressState) -> impl IntoElement {
                 .active(|style| style.bg(parts::pressed_shade()))
                 .child(
                     text("高级设置")
-                        .text_size(px(BODY_SIZE))
+                        .text_size(st(BODY_SIZE))
                         .font_weight(FontWeight::NORMAL),
                 )
                 .child(when(
                     move || active.get() > 0 && !open.get(),
                     move || {
                         text(move || format!("已启用 {} 项", active.get()))
-                            .text_size(px(SIZE_LABEL_SIZE))
+                            .text_size(st(SIZE_LABEL_SIZE))
                             .text_color(colors::text_muted())
-                            .ml(px(ADVANCED_HEAD_GAP))
+                            .ml(sp(ADVANCED_HEAD_GAP))
                             .into_element()
                     },
                 ))
@@ -365,7 +371,7 @@ fn advanced(state: CompressState) -> impl IntoElement {
                 .child(
                     Icon::ChevronDown
                         .view()
-                        .size(px(CHEVRON_SIZE))
+                        .size(sp(CHEVRON_SIZE))
                         .text_color(colors::text_muted())
                         .bind_rotate(&chevron),
                 ),
@@ -379,9 +385,9 @@ fn advanced_body(state: CompressState) -> impl IntoElement {
         .w_full()
         .border_t_1()
         .border_color(colors::border())
-        .pt(px(ADVANCED_BODY_PAD_TOP))
-        .pb(px(ADVANCED_BODY_PAD_BOTTOM))
-        .px(px(ADVANCED_HEAD_PAD_X))
+        .pt(sp(ADVANCED_BODY_PAD_TOP))
+        .pb(sp(ADVANCED_BODY_PAD_BOTTOM))
+        .px(sp(ADVANCED_HEAD_PAD_X))
         .child(level_row(state))
         // 添加密码：ZIP 与 7Z 支持加密（7z 连文件名一起加密），选其他格式时整行自然消失
         .child(when(
@@ -401,7 +407,7 @@ fn level_row(state: CompressState) -> impl IntoElement {
             .flex_1()
             .min_w(px(0.0))
             .items_center()
-            .gap(px(CONTROL_GAP))
+            .gap(sp(CONTROL_GAP))
             .child(
                 // 滑杆的长度就是它自己的宽度：外面裹一层吃满剩余空间，滑杆再把这层撑满
                 view().flex_1().min_w(px(0.0)).child(
@@ -420,9 +426,9 @@ fn level_row(state: CompressState) -> impl IntoElement {
             .child(
                 text(move || state.level.get().to_string())
                     .font_family(crate::assets::MONO)
-                    .text_size(px(BODY_SIZE))
+                    .text_size(st(BODY_SIZE))
                     .text_color(colors::text_muted())
-                    .w(px(LEVEL_LABEL_WIDTH)),
+                    .w(sp(LEVEL_LABEL_WIDTH)),
             ),
     )
 }
@@ -437,7 +443,7 @@ fn password_row(state: CompressState) -> impl IntoElement {
             .flex_1()
             .min_w(px(0.0))
             .items_center()
-            .gap(px(CONTROL_GAP))
+            .gap(sp(CONTROL_GAP))
             .child(
                 select()
                     // 可点的东西手型：库在触发器上钉了箭头，要改的是触发器
@@ -488,7 +494,7 @@ fn volume_row(state: CompressState) -> impl IntoElement {
                         .flex_row()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(CONTROL_GAP))
+                        .gap(sp(CONTROL_GAP))
                         .child(
                             select()
                                 // 可点的东西手型：库在触发器上钉了箭头，要改的是触发器
@@ -508,7 +514,8 @@ fn volume_row(state: CompressState) -> impl IntoElement {
                                 })
                                 .accessibility_label("分卷压缩")
                                 .app_class(Some(
-                                    format!("min-w-[{VOLUME_SELECT_MIN_WIDTH:.0}px]").into(),
+                                    format!("min-w-[{:.0}px]", scale::f(VOLUME_SELECT_MIN_WIDTH))
+                                        .into(),
                                 )),
                         )
                         .child(when(
@@ -526,8 +533,11 @@ fn volume_row(state: CompressState) -> impl IntoElement {
                                     .placeholder("如 300MB / 2GB")
                                     .accessibility_label("自定义分卷体积")
                                     .app_class(Some(
-                                        format!("flex-1 min-w-[{VOLUME_INPUT_MIN_WIDTH:.0}px]")
-                                            .into(),
+                                        format!(
+                                            "flex-1 min-w-[{:.0}px]",
+                                            scale::f(VOLUME_INPUT_MIN_WIDTH)
+                                        )
+                                        .into(),
                                     ))
                                     .into_element()
                             },
@@ -538,9 +548,9 @@ fn volume_row(state: CompressState) -> impl IntoElement {
                     move || volume_issue(state).with(String::is_empty),
                     move || {
                         text(move || state.volume_mode.with(|mode| mode.hint()))
-                            .text_size(px(SIZE_LABEL_SIZE))
+                            .text_size(st(SIZE_LABEL_SIZE))
                             .text_color(colors::text_muted())
-                            .mt(px(VOLUME_HINT_TOP))
+                            .mt(sp(VOLUME_HINT_TOP))
                             .into_element()
                     },
                 )),

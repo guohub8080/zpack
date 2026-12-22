@@ -17,6 +17,7 @@ use crate::ui::colors;
 use crate::ui::entry_row::input_row;
 use crate::ui::parts::{self, BODY_SIZE, SIZE_LABEL_SIZE};
 use crate::ui::reorder_list::reorder_list;
+use crate::ui::scale::{self, sp, st};
 use crate::ui::toolkit;
 
 /// 清单卡的上距
@@ -125,7 +126,7 @@ fn lead_tools(state: BurnState, has_inputs: Memo<bool>) -> AnyElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(LEAD_TOOLS_GAP))
+        .gap(sp(LEAD_TOOLS_GAP))
         .child(parts::folder_button(FOLDER_LABEL, move || {
             toolkit::pick_folder(FOLDER_PICK_TITLE, move |dir| {
                 state.add(vec![PathBuf::from(dir)])
@@ -140,7 +141,7 @@ fn lead_tools(state: BurnState, has_inputs: Memo<bool>) -> AnyElement {
 /// 清单卡：可拖拽排序
 fn list_card(state: BurnState) -> impl IntoElement {
     parts::card()
-        .mt(px(LIST_TOP))
+        .mt(sp(LIST_TOP))
         .overflow_hidden()
         .child(reorder_list(
             state.inputs,
@@ -191,7 +192,7 @@ fn device_row(state: BurnState) -> impl IntoElement {
                     view()
                         .flex_row()
                         .items_center()
-                        .gap(px(CONTROL_GAP))
+                        .gap(sp(CONTROL_GAP))
                         .child(when(move || count.get() > 0, move || device_select(state)))
                         .child(toolkit::bordered_button(
                             REFRESH_LABEL,
@@ -252,7 +253,7 @@ fn device_select(state: BurnState) -> impl IntoElement {
         })
         .accessibility_label(DEVICE_ROW_LABEL)
         .app_class(Some(
-            format!("flex-1 min-w-[{DEVICE_SELECT_MIN_WIDTH:.0}px]").into(),
+            format!("flex-1 min-w-[{:.0}px]", scale::f(DEVICE_SELECT_MIN_WIDTH)).into(),
         ))
 }
 
@@ -329,7 +330,7 @@ fn speed_row(state: BurnState) -> impl IntoElement {
             .flex_1()
             .min_w(px(0.0))
             .items_center()
-            .gap(px(CONTROL_GAP))
+            .gap(sp(CONTROL_GAP))
             .child(
                 // 滑杆的长度就是它自己的宽度：外面裹一层吃满剩余空间，滑杆再把这层撑满
                 view().flex_1().min_w(px(0.0)).child(
@@ -350,9 +351,9 @@ fn speed_row(state: BurnState) -> impl IntoElement {
             .child(
                 text(move || SPEEDS[state.speed.get()].0.to_owned())
                     .font_family(crate::assets::MONO)
-                    .text_size(px(BODY_SIZE))
+                    .text_size(st(BODY_SIZE))
                     .text_color(colors::text_muted())
-                    .w(px(SPEED_LABEL_WIDTH)),
+                    .w(sp(SPEED_LABEL_WIDTH)),
             ),
     )
 }
@@ -377,9 +378,9 @@ fn erase_row(state: BurnState) -> impl IntoElement {
 /// 控件下面的一行说明：12 号灰字，放不下就换行
 fn note_row(sentence: impl Fn() -> String + 'static) -> impl IntoElement {
     text(sentence)
-        .text_size(px(SIZE_LABEL_SIZE))
+        .text_size(st(SIZE_LABEL_SIZE))
         .text_color(colors::text_muted())
-        .mt(px(NOTE_TOP))
+        .mt(sp(NOTE_TOP))
         .flex_1()
         .min_w(px(0.0))
 }

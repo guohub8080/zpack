@@ -10,12 +10,10 @@ mod background;
 mod burn;
 mod compress;
 mod convert;
-mod engine;
 mod extract;
-mod format;
-mod paths;
 mod sizing;
-pub mod validate;
+pub use zpack_gui_engine::validate;
+pub(crate) use zpack_gui_engine::{engine, format, paths};
 
 #[cfg(test)]
 mod headless;
@@ -89,15 +87,15 @@ fn native(registry: &mut Registry) {
 /// 应用的根。字体与主题随根走——`cargo run` 编出来的程序没有 nsh 的运行器替它读 nsh.json，
 /// 无头测试也从这里起；`nsh run` / `nsh package` 则各自从清单登记同一批文件。
 pub fn root() -> Root {
-    let mut root = Root::of::<App>().app_id(APP_ID).tokens(tokens());
+    let mut root = Root::of::<App>().app_id(APP_ID).tokens(base_tokens());
     for face in assets::FACES {
         root = root.font(Arc::<[u8]>::from(face.data));
     }
     root
 }
 
-/// theme.json 的令牌，解析一次。
-fn tokens() -> Tokens {
+/// theme.json 的基准令牌（100%），解析一次。
+pub(crate) fn base_tokens() -> Tokens {
     static TOKENS: LazyLock<Tokens> = LazyLock::new(|| {
         nsh_base::Theme::from_json(THEME_JSON)
             .expect("theme.json 随二进制内嵌，单测守着它能解析")
@@ -110,9 +108,15 @@ fn tokens() -> Tokens {
 #[component]
 pub fn App() -> impl IntoElement {
     let settings = settings::SettingsStore::load();
-    // 记着的外观来源在窗口建起来之前就施加
+    // 记着的外观来源与界面缩放在窗口建起来之前就施加
     settings::apply_stored_appearance(settings);
+    settings::apply_stored_scale(settings);
     provide_context(settings);
+    // 缩放快捷键（Ctrl/Cmd + +/-/0）：任何页面随时调档并落盘
+    on_key("mod+=", move |_| settings.zoom_in());
+    on_key("mod+shift+=", move |_| settings.zoom_in());
+    on_key("mod+-", move |_| settings.zoom_out());
+    on_key("mod+0", move |_| settings.zoom_reset());
     // 压缩台的状态也由根组件建一份：换页回来清单还在
     let compress_state = compress::CompressState::new();
     provide_context(compress_state);
@@ -171,12 +175,18 @@ pub fn App() -> impl IntoElement {
                 let shown = window.clone();
                 on_reopen(move || shown.show());
             }
-            view()
-                .flex_1()
-                .bg(colors::background())
-                .text_color(colors::text())
-                .child(shell::shell())
-                .child(toast_stack())
+            dynamic(move || {
+                // 订阅界面缩放档位：切档位即整壳重排，所有页面状态留在 context 里不丢
+                let _scale = ui::scale::signal().get();
+                untracked(|| {
+                    view()
+                        .flex_1()
+                        .bg(colors::background())
+                        .text_color(colors::text())
+                        .child(shell::shell())
+                        .child(toast_stack())
+                })
+            })
         })
 }
 
@@ -190,7 +200,9 @@ fn toast_stack() -> impl IntoElement {
     nsh_longbridge::toaster()
         .placement(ToastPlacement::TopCenter)
         .offset(ToastOffset {
-            top: Some(f64::from(TITLE_BAR_HEIGHT + TOAST_TOP_GAP)),
+            top: Some(f64::from(
+                ui::scale::title_bar_height() + ui::scale::f(TOAST_TOP_GAP),
+            )),
             ..ToastOffset::default()
         })
 }

@@ -1,0 +1,32 @@
+[package]
+name = "zpack-tauri"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "zpack 桌面壳（Tauri 2 + React）"
+authors = ["guohub8080"]
+repository = "https://github.com/guohub8080/zpack"
+publish = false
+
+[lib]
+name = "zpack_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "zpack-tauri"
+path = "src/main.rs"
+
+[features]
+# 启用后直接把 ../dist 内嵌进二进制（standalone 与 release 构建用）；关闭时连 Vite devUrl
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+zpack-gui-engine = { path = "../../rust-gui-engine" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

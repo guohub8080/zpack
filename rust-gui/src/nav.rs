@@ -288,71 +288,104 @@ pub(crate) fn paths_from_uris(uris: &[String]) -> Vec<PathBuf> {
     uris.iter().filter_map(|uri| path_from_uri(uri)).collect()
 }
 
-/// 一个 `file:` URL → 路径
+/// 一个 `file:` URL → 本地路径：走标准 `url::Url::to_file_path` 处理各平台盘符 / UNC / 编码，
+/// 仅对尾斜杠做平台根目录安全裁剪（Finder 拖目录带尾 `/`），读不出或含残缺百分号编码一律跳过
 fn path_from_uri(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    // `file:///a/b` 的路径是 `/a/b`；`file://localhost/a/b` 要先去掉主机名
-    let path = if rest.starts_with('/') {
-        rest.to_owned()
-    } else {
-        let (_, tail) = rest.split_once('/')?;
-        format!("/{tail}")
-    };
-    let decoded = percent_decode(path.as_bytes())?;
-    let text = String::from_utf8(decoded).ok()?;
-    Some(PathBuf::from(text.trim_end_matches('/')))
+    let parsed = url::Url::parse(uri).ok()?;
+    if parsed.scheme() != "file" || has_invalid_percent_escape(parsed.path()) {
+        return None;
+    }
+    let path = parsed.to_file_path().ok()?;
+    let text = path.to_string_lossy();
+    let trimmed = crate::paths::trim_trailing_separator(&text);
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
 }
 
-/// 百分号编码还原：`%XX` 还原成字节，其余原样；百分号后面不是两位十六进制 = 这个 URL 写坏了，
-/// 不猜（系统给的 URL 里文件名自带的百分号一定编成 `%25`）
-fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' {
-            let pair = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
-            out.push(u8::from_str_radix(pair, 16).ok()?);
-            index += 3;
+/// 校验 URL 路径段里的 `%` 后是否都是合法两位十六进制（系统发出的合法 `file://` URL 里，
+/// 文件名本身的 `%` 会被编成 `%25`，出现 `%zz` 说明 URL 写坏了）
+fn has_invalid_percent_escape(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let valid_pair = bytes
+                .get(idx + 1..idx + 3)
+                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit));
+            if !valid_pair {
+                return true;
+            }
+            idx += 3;
         } else {
-            out.push(bytes[index]);
-            index += 1;
+            idx += 1;
         }
     }
-    Some(out)
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 三种写法的 `file:` URL 都读得出路径：中文与空格还原、尾斜杠剥掉
+    /// 各类 `file:` URL 经 `url::Url::to_file_path` 还原为当前平台原生路径：中文与空格还原、尾斜杠剥掉
     #[test]
     fn file_uris_become_paths() {
-        let uris = [
-            "file:///Users/me/a%20b.txt".to_owned(),
-            "file://localhost/tmp/%E4%B8%AD%E6%96%87.zip".to_owned(),
-            "file:///Users/me/folder/".to_owned(),
-        ];
-        assert_eq!(
-            paths_from_uris(&uris),
-            vec![
-                PathBuf::from("/Users/me/a b.txt"),
-                PathBuf::from("/tmp/中文.zip"),
-                PathBuf::from("/Users/me/folder"),
-            ]
-        );
+        #[cfg(unix)]
+        {
+            let uris = [
+                "file:///Users/me/a%20b.txt".to_owned(),
+                "file://localhost/tmp/%E4%B8%AD%E6%96%87.zip".to_owned(),
+                "file:///Users/me/folder/".to_owned(),
+            ];
+            assert_eq!(
+                paths_from_uris(&uris),
+                vec![
+                    PathBuf::from("/Users/me/a b.txt"),
+                    PathBuf::from("/tmp/中文.zip"),
+                    PathBuf::from("/Users/me/folder"),
+                ]
+            );
+        }
+        #[cfg(windows)]
+        {
+            let uris = [
+                "file:///C:/Users/user/a%20b.txt".to_owned(),
+                "file:///D:/%E4%B8%AD%E6%96%87/folder/".to_owned(),
+                "file:///E:/".to_owned(),
+                "file://localhost/C:/docs/report.docx".to_owned(),
+                "file://fileserver/share/a%20b.iso".to_owned(),
+            ];
+            assert_eq!(
+                paths_from_uris(&uris),
+                vec![
+                    PathBuf::from(r"C:\Users\user\a b.txt"),
+                    PathBuf::from(r"D:\中文\folder"),
+                    PathBuf::from(r"E:\"),
+                    PathBuf::from(r"C:\docs\report.docx"),
+                    PathBuf::from(r"\\fileserver\share\a b.iso"),
+                ]
+            );
+        }
     }
 
     /// 不是本地文件的 URL、写坏了的百分号编码都跳过，不拖垮整批
     #[test]
     fn other_uris_are_skipped() {
+        #[cfg(unix)]
+        let (valid_uri, expected_path) = ("file:///ok.txt", PathBuf::from("/ok.txt"));
+        #[cfg(windows)]
+        let (valid_uri, expected_path) = ("file:///C:/ok.txt", PathBuf::from(r"C:\ok.txt"));
+
         let uris = [
             "https://example.com/x".to_owned(),
+            "file:///C:/a/%zz".to_owned(),
             "file:///a/%zz".to_owned(),
             "file://".to_owned(),
-            "file:///ok.txt".to_owned(),
+            valid_uri.to_owned(),
         ];
-        assert_eq!(paths_from_uris(&uris), vec![PathBuf::from("/ok.txt")]);
+        assert_eq!(paths_from_uris(&uris), vec![expected_path]);
     }
 
     /// 侧栏上每一页都有名字和图标，没有哪一页掉在分组外、也没有哪一页出现两次

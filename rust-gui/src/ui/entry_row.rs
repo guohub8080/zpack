@@ -11,6 +11,7 @@ use super::colors;
 use super::icons::Art;
 use super::parts::{self, SIZE_LABEL_SIZE};
 use super::reorder_list::RowHover;
+use super::scale::{self, sp, st};
 use crate::sizing::Sizer;
 
 /// 行的上下、左右内边距，图钉与文字之间
@@ -47,12 +48,13 @@ pub(crate) fn entry_row(
     effect(move || {
         reveal.timing(f32::from(hovered.get()), REVEAL_MS, Easing::EaseOut);
     });
+    let slot_side = scale::f(SLOT_SIDE);
     view()
         .flex_row()
         .items_center()
-        .gap(px(ROW_GAP))
-        .py(px(ROW_PAD_Y))
-        .px(px(ROW_PAD_X))
+        .gap(sp(ROW_GAP))
+        .py(sp(ROW_PAD_Y))
+        .px(sp(ROW_PAD_X))
         // 行间 1px 分隔线（末行不加）
         .style_when(
             move || !last.get(),
@@ -64,14 +66,14 @@ pub(crate) fn entry_row(
             view()
                 .flex_none()
                 .relative()
-                .h(px(SLOT_SIDE))
-                .min_w(px(SLOT_SIDE))
+                .h(px(slot_side))
+                .min_w(px(slot_side))
                 .items_center()
                 .justify_end()
                 .child(
                     text(size_label)
                         .font_family(crate::assets::MONO)
-                        .text_size(px(SIZE_LABEL_SIZE))
+                        .text_size(st(SIZE_LABEL_SIZE))
                         .text_color(colors::text_muted())
                         .bind_opacity(&reveal.interpolate(&[0.0, 1.0], &[1.0, 0.0])),
                 )
@@ -89,7 +91,10 @@ pub(crate) fn entry_row(
                         })
                         .active(|style| style.translate_y(px(1.0)))
                         .app_class(Some(
-                            "absolute right-0 top-0 h-6 w-6 cursor-pointer rounded-md".into(),
+                            format!(
+                                "absolute right-0 top-0 h-[{slot_side:.0}px] w-[{slot_side:.0}px] cursor-pointer rounded-md"
+                            )
+                            .into(),
                         ))
                         .bind_opacity(&reveal)
                         .bind_translate_x(

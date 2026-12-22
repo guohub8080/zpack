@@ -7,6 +7,7 @@ use nsh_longbridge::{ButtonVariant, button, textarea};
 use crate::ui::colors;
 use crate::ui::icons::Icon;
 use crate::ui::parts::{self, BODY_SIZE, SIZE_LABEL_SIZE};
+use crate::ui::scale::{self, sp, st};
 use crate::ui::toolkit::{self, FEEDBACK_TOP};
 
 /// 输入框的占位话
@@ -162,8 +163,8 @@ pub(crate) fn page() -> impl IntoElement {
             ))
             .child(
                 view()
-                    .mt(px(INPUT_TOP))
-                    .gap(px(INPUT_GAP))
+                    .mt(sp(INPUT_TOP))
+                    .gap(sp(INPUT_GAP))
                     .child(status_row(state))
                     .child(input_area(state)),
             )
@@ -200,7 +201,7 @@ fn status_row(state: Base64State) -> impl IntoElement {
         .items_center()
         .child(
             text(move || format!("已输入 {}", state.input.with(|input| input.chars().count())))
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted()),
         )
         .child(view().flex_1())
@@ -212,20 +213,22 @@ fn status_row(state: Base64State) -> impl IntoElement {
 
 /// 输入框
 fn input_area(state: Base64State) -> impl IntoElement {
+    let min_h = scale::f(INPUT_MIN_HEIGHT);
+    let max_h = scale::f(INPUT_MAX_HEIGHT);
     textarea()
         .value(move || Some(state.input.get().into()))
         .on_change(move |text: &String| state.input.set(text.clone()))
         .placeholder(INPUT_PLACEHOLDER)
         .accessibility_label(INPUT_PLACEHOLDER)
         .app_class(Some(
-            format!("min-h-[{INPUT_MIN_HEIGHT:.0}px] max-h-[{INPUT_MAX_HEIGHT:.0}px]").into(),
+            format!("min-h-[{min_h:.0}px] max-h-[{max_h:.0}px]").into(),
         ))
 }
 
 /// 一张历史卡：头行（序号 + 方向胶囊 + 计数 + 删除）+ 原文行 + 结果行
 fn card(state: Base64State, number: usize, record: &Record) -> AnyElement {
     parts::card()
-        .mt(px(CARD_TOP))
+        .mt(sp(CARD_TOP))
         .overflow_hidden()
         .child(head_row(state, number, record))
         .child(copy_row(
@@ -262,20 +265,20 @@ fn head_row(state: Base64State, number: usize, record: &Record) -> AnyElement {
     view()
         .flex_row()
         .items_center()
-        .gap(px(HEAD_GAP))
-        .py(px(HEAD_PAD_Y))
-        .px(px(HEAD_PAD_X))
+        .gap(sp(HEAD_GAP))
+        .py(sp(HEAD_PAD_Y))
+        .px(sp(HEAD_PAD_X))
         .border_b_1()
         .border_color(colors::border())
         .child(
             text(number.to_string())
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted()),
         )
         .child(toolkit::pill(name, fill, ink))
         .child(
             text(counts)
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .text_color(colors::text_muted()),
         )
         .child(view().flex_1())
@@ -301,6 +304,8 @@ fn copy_row(
     tinted: bool,
 ) -> AnyElement {
     let copied = content.clone();
+    let pad_x = scale::f(ROW_PAD_X);
+    let pad_y = scale::f(ROW_PAD_Y);
     view()
         .bg(move || {
             if tinted {
@@ -317,7 +322,7 @@ fn copy_row(
                 .on_press(move |_: &_| parts::copy_showing(copied.clone(), said))
                 .app_class(Some(
                     format!(
-                        "w-full cursor-pointer justify-start rounded-none px-[{ROW_PAD_X:.0}px] py-[{ROW_PAD_Y:.0}px]"
+                        "w-full cursor-pointer justify-start rounded-none px-[{pad_x:.0}px] py-[{pad_y:.0}px]"
                     )
                     .into(),
                 ))
@@ -325,7 +330,7 @@ fn copy_row(
                 .active(|style| style.bg(parts::pressed_shade()))
                 .child(
                     text(content)
-                        .text_size(px(BODY_SIZE))
+                        .text_size(st(BODY_SIZE))
                         .font_weight(FontWeight::NORMAL)
                         .flex_1()
                         .min_w(px(0.0)),

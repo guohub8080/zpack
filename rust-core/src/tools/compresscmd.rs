@@ -18,8 +18,9 @@ use crate::contract::json::Json;
 /// `--level` 缺省值（与标准库 DefaultCompression 的实际级别一致）
 const DEFAULT_COMPRESS_LEVEL: i64 = 6;
 
-/// `--jobs` 缺省值上限：min(核数, 8)——8 与压缩侧的线程预算对齐
-const DEFAULT_JOBS_CAP: usize = 8;
+/// `--jobs` 缺省值上限：min(核数, 32)——16~28 线程的桌面 CPU 缺省跑满（与压缩侧 64 的
+/// 线程预算对齐）
+const DEFAULT_JOBS_CAP: usize = 32;
 
 /// `--jobs` 取值上限
 const MAX_JOBS: i64 = 64;
@@ -190,7 +191,7 @@ pub(super) fn resolve_compress_level(level_text: &str, has_level: bool) -> Resul
     }
 }
 
-/// 压缩侧 `--jobs`：1-64 严格校验；缺省 min(核数, 8)
+/// 压缩侧 `--jobs`：1-64 严格校验；缺省 min(核数, 32)
 pub(super) fn resolve_compress_jobs(jobs_text: &str, has_jobs: bool) -> Result<usize, String> {
     if !has_jobs {
         return Ok(super::cpu_count().min(DEFAULT_JOBS_CAP));
@@ -236,9 +237,13 @@ fn parse_volume_size(text: &str) -> Result<i64, String> {
         1
     };
     let value_text = trim_space(&normalized);
-    match args::parse_int_strict(&value_text) {
-        Some(value) if value > 0 => Ok(value.wrapping_mul(multiplier)),
-        _ => Err(format!(
+    match args::parse_int_strict(&value_text).and_then(|value| {
+        (value > 0)
+            .then(|| value.checked_mul(multiplier))
+            .flatten()
+    }) {
+        Some(total_bytes) => Ok(total_bytes),
+        None => Err(format!(
             "--volume-size 需要 >0 的尺寸（如 100MB、1GB、65536）或模板（gmail/cd650/cd/vcd/fat32/dvd/dvd9/bd/bd50），收到: {value_text}"
         )),
     }
@@ -598,7 +603,17 @@ mod tests {
         assert_eq!(parse_volume_size("1G"), Ok(1024 * 1024 * 1024));
         assert_eq!(parse_volume_size("65536"), Ok(65_536));
         assert_eq!(parse_volume_size("4096B"), Ok(4_096));
-        for bad in ["", "0", "-5", "abc", "12MBx", "100 XB"] {
+        for bad in [
+            "",
+            "0",
+            "-5",
+            "abc",
+            "12MBx",
+            "100 XB",
+            "9000000000GB",
+            "17179869184GB",
+            "9223372036854775807KB",
+        ] {
             assert!(parse_volume_size(bad).is_err(), "{bad:?} 应当报错");
         }
     }

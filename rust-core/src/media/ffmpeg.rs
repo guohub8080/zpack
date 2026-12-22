@@ -45,13 +45,17 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(2000);
 /// 每涨这么多个百分点报一次
 const PROGRESS_STEP: i64 = 10;
 
-/// 视频编码名 → ffmpeg 的编码器（与 Go 用的 libav 缺省编码器是同一批）
+/// 视频编码名 → ffmpeg 的编码器（与 Go 用的 libav 缺省编码器是同一批，并补充老容器兼容编码器）
 const VIDEO_ENCODERS: &[(&str, &str)] = &[
     ("h264", "libx264"),
     ("hevc", "libx265"),
     ("vp9", "libvpx-vp9"),
     ("vp8", "libvpx"),
     ("av1", "libaom-av1"),
+    ("mpeg4", "mpeg4"),
+    ("mpeg2video", "mpeg2video"),
+    ("wmv2", "wmv2"),
+    ("flv1", "flv"),
 ];
 
 /// 音频编码名 → ffmpeg 的编码器
@@ -61,6 +65,13 @@ const AUDIO_ENCODERS: &[(&str, &str)] = &[
     ("flac", "flac"),
     ("opus", "libopus"),
     ("pcm_s16le", "pcm_s16le"),
+    ("pcm_s16be", "pcm_s16be"),
+    ("ac3", "ac3"),
+    ("wmav2", "wmav2"),
+    ("mp2", "mp2"),
+    ("amr_nb", "libopencore_amrnb"),
+    ("wavpack", "wavpack"),
+    ("dts", "dca"),
 ];
 
 /// 字幕编码名 → ffmpeg 的编码器
@@ -70,7 +81,8 @@ const SUBTITLE_ENCODERS: &[(&str, &str)] = &[("mov_text", "mov_text"), ("webvtt"
 const TEXT_SUBTITLE_CODECS: &[&str] = &["subrip", "srt", "ssa", "ass", "mov_text", "webvtt"];
 
 /// 不吃码率选项的音频编码器（无损编码，给码率没有意义）
-pub(crate) const BITRATELESS_AUDIO_ENCODERS: &[&str] = &["flac", "pcm_s16le"];
+pub(crate) const BITRATELESS_AUDIO_ENCODERS: &[&str] =
+    &["flac", "pcm_s16le", "pcm_s16be", "wavpack"];
 
 /// 各编码器认的采样率。给的采样率不在表里时取表首（Go 同款规则：libopus 只吃 48k 系，
 /// 直接把 44.1k 喂给 libopus 会报错）
@@ -199,16 +211,23 @@ fn audio_quality_active(params: &ExecParams) -> bool {
     params.audio_bitrate > 0 || params.audio_mono || params.audio_sample_rate > 0
 }
 
-/// 目标视频编码名：容器的缺省（webm 是 vp9，其余 h264），`--codec` 指令覆盖
+/// 目标视频编码名：容器的缺省（webm/ogv 是 vp9，avi 是 mpeg4，wmv 是 wmv2，mpg 是 mpeg2video，其余 h264），`--codec` 指令覆盖
 fn target_video_codec(params: &ExecParams, container: &str) -> &'static str {
-    let default = if container == "webm" { "vp9" } else { "h264" };
+    let default = match container {
+        "webm" | "ogv" => "vp9",
+        "avi" => "mpeg4",
+        "wmv" => "wmv2",
+        "mpg" => "mpeg2video",
+        "swf" => "flv1",
+        _ => "h264",
+    };
     VIDEO_ENCODERS
         .iter()
         .find(|(codec, _)| *codec == params.video_codec)
         .map_or(default, |(codec, _)| *codec)
 }
 
-/// 目标音频编码名：音频容器由容器定；其余 webm 是 opus、aac 是缺省
+/// 目标音频编码名：音频容器由容器定；其余按容器生态选最通用默认编码器
 fn target_audio_codec(
     container: &str,
     audio_container_codec: Option<&'static str>,
@@ -216,7 +235,13 @@ fn target_audio_codec(
     if let Some(codec) = audio_container_codec {
         return codec;
     }
-    if container == "webm" { "opus" } else { "aac" }
+    match container {
+        "webm" | "ogv" => "opus",
+        "avi" | "swf" => "mp3",
+        "wmv" => "wmav2",
+        "mpg" => "mp2",
+        _ => "aac",
+    }
 }
 
 /// 按模式生成每条流的计划。`mode` 只会是一级瀑布的四种（remux / audio-only / full / audio-only-output）——
@@ -541,6 +566,7 @@ fn build_args(
     plans: &[StreamPlan],
     probe: &ProbeResult,
     params: &ExecParams,
+    hw_encoder_override: Option<&'static str>,
 ) -> Option<Vec<String>> {
     let mut args: Vec<String> = plain_args();
     // 旋转由决策层显式烤入，不让 ffmpeg 自作主张（净角度 = 源旋转 + 命令增量）。
@@ -598,16 +624,30 @@ fn build_args(
                 args.push("copy".to_string());
             }
             (StreamKind::Video, StreamAction::Encode) => {
-                let encoder = encoder_name(VIDEO_ENCODERS, plan.target_codec);
+                let encoder = hw_encoder_override
+                    .unwrap_or_else(|| encoder_name(VIDEO_ENCODERS, plan.target_codec));
                 args.push(format!("-c:{spec}"));
                 args.push(encoder.to_string());
-                match plan.rate_control {
-                    RateControl::Target => {
-                        args.push(format!("-b:{spec}"));
-                        args.push(plan.bitrate.to_string());
+                if let Some(crf) = params.crf {
+                    if encoder.ends_with("_nvenc") {
+                        args.push("-cq".to_string());
+                        args.push(crf.to_string());
+                    } else if encoder.ends_with("_qsv") {
+                        args.push("-global_quality".to_string());
+                        args.push(crf.to_string());
+                    } else {
+                        args.push("-crf".to_string());
+                        args.push(crf.to_string());
                     }
-                    RateControl::Ceiling | RateControl::Quality => {
-                        encoder_quality_args(encoder, plan.bitrate, spec, &mut args);
+                } else {
+                    match plan.rate_control {
+                        RateControl::Target => {
+                            args.push(format!("-b:{spec}"));
+                            args.push(plan.bitrate.to_string());
+                        }
+                        RateControl::Ceiling | RateControl::Quality => {
+                            encoder_quality_args(encoder, plan.bitrate, spec, &mut args);
+                        }
                     }
                 }
                 encoder_tuning(encoder, container, &mut args);
@@ -635,6 +675,13 @@ fn build_args(
                 if plan.sample_rate > 0 {
                     args.push(format!("-ar:{spec}"));
                     args.push(plan.sample_rate.to_string());
+                } else if container == "swf" {
+                    // SWF 容器只允许 11025 / 22050 / 44100 Hz MP3
+                    args.push(format!("-ar:{spec}"));
+                    args.push("44100".to_string());
+                }
+                if encoder == "dca" {
+                    args.extend(["-strict".to_string(), "-2".to_string()]);
                 }
                 // flac 是无损编码：钉 16 位采样（自动协商会挑更高精度，对有损源只是白占体积）
                 if encoder == "flac" {
@@ -653,8 +700,38 @@ fn build_args(
         args.push(format!("-filter:{spec}"));
         args.push(chain);
     }
+    match container_ext_of(output) {
+        "m4r" => args.extend(["-f".to_string(), "ipod".to_string()]),
+        "vob" => args.extend(["-f".to_string(), "vob".to_string()]),
+        "ts" | "m2ts" => args.extend(["-f".to_string(), "mpegts".to_string()]),
+        "3g2" => args.extend(["-f".to_string(), "3g2".to_string()]),
+        "swf" => args.extend(["-f".to_string(), "swf".to_string()]),
+        "aiff" | "aif" => args.extend(["-f".to_string(), "aiff".to_string()]),
+        "caf" => args.extend(["-f".to_string(), "caf".to_string()]),
+        "dts" => args.extend(["-f".to_string(), "dts".to_string()]),
+        _ => {}
+    }
     args.push(output.to_string());
     Some(args)
+}
+
+/// 清理两遍编码临时日志文件（`*-0.log` / `*-0.log.mbtree`）
+fn cleanup_pass_logs(prefix: &std::path::Path) {
+    let Some(parent) = prefix.parent() else {
+        return;
+    };
+    let Some(stem) = prefix.file_name().and_then(|name| name.to_str()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with(stem) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// 转码进度：从 ffmpeg 的进度报告里看已输出的时长。头 5 秒不吭声，之后每涨 10% 报一次
@@ -749,16 +826,26 @@ pub fn execute(
     }
 
     let staged = StagedOutput::new(output);
-    let Some(args) = build_args(input, &staged.temp_path, &plans, probe, params) else {
-        return Err(EngineError::Message("无可输出流".to_string()));
-    };
-    let main_video_encoding = probe.video.as_ref().is_some_and(|video| {
-        plans.iter().any(|plan| {
+    let main_video_plan = probe.video.as_ref().and_then(|video| {
+        plans.iter().find(|plan| {
             plan.index == video.index
                 && plan.kind == StreamKind::Video
                 && plan.action == StreamAction::Encode
         })
     });
+    let hw_encoder = main_video_plan.and_then(|plan| {
+        let resolved = super::studio::resolve_hw_encoder(runner, &params.hwaccel, plan.target_codec);
+        if let Some(enc) = resolved {
+            log(format!("启用 GPU 硬件编码器: {enc}"));
+        } else if !params.hwaccel.is_empty() && params.hwaccel != "off" {
+            log(format!("未检测到可用硬件编码器（{}），自动回退软件编码", params.hwaccel));
+        }
+        resolved
+    });
+    let Some(mut args) = build_args(input, &staged.temp_path, &plans, probe, params, hw_encoder) else {
+        return Err(EngineError::Message("无可输出流".to_string()));
+    };
+    let main_video_encoding = main_video_plan.is_some();
     if main_video_encoding {
         if params.rotation != 0 {
             log(format!(
@@ -775,10 +862,49 @@ pub fn execute(
     } else {
         0.0
     };
+    // 两遍编码（2-Pass）：仅软件视频重编码时生效；Pass 1 输出到空设备统计码率分布
+    let mut pass_log_prefix: Option<std::path::PathBuf> = None;
+    if params.two_pass && main_video_encoding && hw_encoder.is_none() {
+        let suffix: u32 = rand::RngExt::random(&mut rand::rng());
+        let prefix = std::env::temp_dir().join(format!("zpack-2pass-{suffix}"));
+        let prefix_str = prefix.to_string_lossy().into_owned();
+        let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let mut pass1_args = args.clone();
+        pass1_args.pop(); // 去掉临时输出路径
+        pass1_args.extend([
+            "-pass".to_string(),
+            "1".to_string(),
+            "-passlogfile".to_string(),
+            prefix_str.clone(),
+            "-an".to_string(),
+            "-f".to_string(),
+            "null".to_string(),
+            null_sink.to_string(),
+        ]);
+        log("两遍编码：第 1 遍码率分析中…".to_string());
+        let run1 = runner.run(Tool::Ffmpeg, &pass1_args).map_err(tool_error)?;
+        if run1.exit_code != 0 {
+            cleanup_pass_logs(&prefix);
+            return Err(ffmpeg_failure(&run1.stderr_text(), &staged));
+        }
+        let out_arg = args.pop().unwrap_or_default();
+        args.extend([
+            "-pass".to_string(),
+            "2".to_string(),
+            "-passlogfile".to_string(),
+            prefix_str,
+            out_arg,
+        ]);
+        pass_log_prefix = Some(prefix);
+        log("两遍编码：第 2 遍正式编码中…".to_string());
+    }
     let mut progress = ProgressTracker::new(progress_duration, log);
     let run = runner
         .run_streaming(Tool::Ffmpeg, &args, &mut |line| progress.on_line(line))
         .map_err(tool_error)?;
+    if let Some(prefix) = &pass_log_prefix {
+        cleanup_pass_logs(prefix);
+    }
     if run.exit_code != 0 {
         return Err(ffmpeg_failure(&run.stderr_text(), &staged));
     }
@@ -984,7 +1110,7 @@ mod tests {
 
     fn args_for(probe: &ProbeResult, mode: Mode, params: &ExecParams, output: &str) -> Vec<String> {
         let plans = plan_streams(mode, probe, params, container_ext_of(output));
-        build_args("/in/video.mkv", output, &plans, probe, params).expect("有可输出的流")
+        build_args("/in/video.mkv", output, &plans, probe, params, None).expect("有可输出的流")
     }
 
     /// 旗标对应的值（`-c:v:0 libx264` → `libx264`）
@@ -1427,7 +1553,7 @@ mod tests {
     fn nothing_left_to_output() {
         let source = probe(None, None, Some("hdmv_pgs_subtitle"));
         let plans = plan_streams(Mode::Remux, &source, &ExecParams::default(), "mp3");
-        assert!(build_args("/in", "/out.mp3", &plans, &source, &ExecParams::default()).is_none());
+        assert!(build_args("/in", "/out.mp3", &plans, &source, &ExecParams::default(), None).is_none());
     }
 
     /// 临时落点：同目录、同扩展名；提交 = 改名覆盖，没提交 = 不留文件

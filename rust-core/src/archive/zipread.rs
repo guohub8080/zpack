@@ -13,10 +13,13 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{self, Seek, SeekFrom};
-use std::sync::Arc;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::TimeZone as _;
+use zip::extra_fields::ExtraField;
 use zip::read::{HasZipMetadata, ZipArchive, ZipArchiveMetadata, ZipFileEntry, ZipReadOptions};
 use zip::result::ZipError;
 use zip::{AesMode, System};
@@ -24,12 +27,13 @@ use zip::{AesMode, System};
 use super::cancel::{self, CancelAwareReader};
 use super::common::{
     LogSink, ProgressReporter, ScannedEntry, clean_entry_name, decode_entry_name,
-    is_unsafe_entry_path, prepare_extract_root, to_slash_name,
+    duplicate_check_key, is_unsafe_entry_path, prepare_extract_root, to_slash_name,
 };
-use super::container::FailureRecord;
+use super::container::{FailureRecord, MAX_SYMLINK_TARGET_BYTES};
 use super::format::Format;
 use super::source::{ArchiveSource, read_fill};
-use super::writeout::{self, TargetFile};
+use super::tarread::is_unsafe_symlink_target;
+use super::writeout::{self, CopyFileOptions, TargetFile};
 use super::{ArchiveEntry, ArchiveListing, EngineError, ExtractOptions, ExtractStats, TestReport};
 use crate::contract::gopath;
 use crate::contract::gostr::GoStr;
@@ -38,11 +42,19 @@ use crate::contract::gotext;
 /// 解压并行度硬上限（业界主流解压器同款的 32 槽位）
 const EXTRACT_MAX_WORKERS: usize = 32;
 
+/// 每个工作线程读归档源时的缓冲大小（128 KiB，减少 Store 与 Deflate 解压的裸系统调用）
+const ZIP_READ_BUFFER_BYTES: usize = 128 * 1024;
+
 /// 条目名的 UTF-8 标志位（EFS，bit 11）
 const UTF8_FLAG_MASK: u16 = 0x800;
 
-/// Unix 文件属性里的目录类型位（`S_IFDIR`）
+/// Unix `st_mode` 文件类型掩码（`S_IFMT`）与目录 / 符号链接类型位
+const FILE_TYPE_MASK: u32 = 0o170_000;
 const FILE_TYPE_DIRECTORY: u32 = 0o040_000;
+const FILE_TYPE_SYMLINK: u32 = 0o120_000;
+
+/// Windows 无符号链接特权的错误码（ERROR_PRIVILEGE_NOT_HELD）
+const SYMLINK_PRIVILEGE_ERROR: i32 = 1314;
 
 /// 中央目录条目头的定长部分（签名 4 + 定长字段 42）
 const CENTRAL_DIRECTORY_HEADER_LEN: usize = 46;
@@ -211,10 +223,55 @@ fn entry_is_dir(entry: &ZipFileEntry, decoded_name: &GoStr) -> bool {
         )
 }
 
-/// 目录判定的字段版：名字以 `/` 结尾，或 Unix 体系的属性高 16 位带目录位
+/// 目录判定的字段版：名字以 `/` 结尾，或 Unix 体系的属性高 16 位类型字段等于 `S_IFDIR`
 fn is_directory_entry(unix_family: bool, external_attributes: u32, decoded_name: &GoStr) -> bool {
     decoded_name.ends_with(b"/")
-        || (unix_family && external_attributes >> 16 & FILE_TYPE_DIRECTORY != 0)
+        || (unix_family
+            && ((external_attributes >> 16) & FILE_TYPE_MASK) == FILE_TYPE_DIRECTORY)
+}
+
+/// 条目是不是 Unix 符号链接（属性高 16 位类型字段等于 `S_IFLNK`）
+fn entry_is_symlink(entry: &ZipFileEntry, is_dir_entry: bool) -> bool {
+    !is_dir_entry
+        && unix_mode_bits(entry).is_some_and(|mode| (mode & FILE_TYPE_MASK) == FILE_TYPE_SYMLINK)
+}
+
+/// 条目的原始修改时间（预扫阶段兜底）：MS-DOS 本地时间；读流阶段优先取扩展时间戳 `0x5455`（UTC 整秒）
+fn dos_modified_time(dos_dt: Option<zip::DateTime>) -> Option<SystemTime> {
+    let dos_dt = dos_dt?;
+    if dos_dt.year() < 1980 || dos_dt.month() == 0 || dos_dt.day() == 0 {
+        return None;
+    }
+    let local_dt = chrono::Local
+        .with_ymd_and_hms(
+            i32::from(dos_dt.year()),
+            u32::from(dos_dt.month()),
+            u32::from(dos_dt.day()),
+            u32::from(dos_dt.hour()),
+            u32::from(dos_dt.minute()),
+            u32::from(dos_dt.second()),
+        )
+        .earliest()?;
+    let secs = local_dt.timestamp();
+    if secs >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
+    }
+}
+
+/// 从打开的 `ZipFile` 读流取修改时间：优先扩展时间戳 `0x5455`（UTC 整秒），其次回退 MS-DOS 时间
+fn zip_file_modified_time<R: Read>(
+    zip_file: &zip::read::ZipFile<'_, R>,
+    fallback: Option<SystemTime>,
+) -> Option<SystemTime> {
+    if let Some(mod_secs) = zip_file.extra_data_fields().find_map(|field| match field {
+        ExtraField::ExtendedTimestamp(stamp) => stamp.mod_time(),
+        _ => None,
+    }) {
+        return UNIX_EPOCH.checked_add(Duration::from_secs(u64::from(mod_secs)));
+    }
+    dos_modified_time(zip_file.last_modified()).or(fallback)
 }
 
 /// 落盘权限位：Unix 条目取权限位；DOS 族条目只读位 → 0444、其余 0666；都没有 → 0644
@@ -254,8 +311,10 @@ struct PlannedEntry {
     /// 解码、归一后的名字（落盘用）
     clean_name: GoStr,
     is_dir_entry: bool,
+    is_symlink: bool,
     file_mode: u32,
     uncompressed_size: u64,
+    modified: Option<SystemTime>,
     /// 解密用的密码（非加密条目为空串）
     password: String,
 }
@@ -297,6 +356,7 @@ fn plan_entries(
             );
         }
         let is_dir_entry = entry_is_dir(&entry, &decoded_name);
+        let is_symlink = entry_is_symlink(&entry, is_dir_entry);
         let clean_name = clean_entry_name(&decoded_name);
         if clean_name.is_empty() {
             continue; // 空名 / 根目录占位条目：无实体，跳过
@@ -306,8 +366,10 @@ fn plan_entries(
             raw_name,
             clean_name,
             is_dir_entry,
+            is_symlink,
             file_mode: entry_file_mode(&entry),
             uncompressed_size: entry.size(),
+            modified: dos_modified_time(entry.last_modified()),
             password: entry_password,
         });
     }
@@ -319,17 +381,18 @@ fn plan_entries(
         return Err(format!("归档含重复条目名: {}", duplicate_name.lossy_text()).into());
     }
 
-    // 重复条目名拒绝：并行写出同名目标会互相践踏，无法安全解压
+    // 重复条目名拒绝：并行写出同名目标会互相践踏，无法安全解压（Windows / macOS 同步折叠大小写）
     let mut seen_names: HashSet<GoStr> = HashSet::new();
     for planned_entry in &planned {
-        if !planned_entry.is_dir_entry && seen_names.contains(&planned_entry.clean_name) {
+        let dedup_key = duplicate_check_key(&planned_entry.clean_name);
+        if !planned_entry.is_dir_entry && seen_names.contains(&dedup_key) {
             return Err(format!(
                 "归档含重复条目名: {}",
                 planned_entry.clean_name.lossy_text()
             )
             .into());
         }
-        seen_names.insert(planned_entry.clean_name.clone());
+        seen_names.insert(dedup_key);
     }
     Ok(planned)
 }
@@ -359,18 +422,23 @@ fn first_raw_duplicate(
     };
     let mut seen_names: HashSet<GoStr> = HashSet::new();
     for record in &records {
-        // 这里只认得出重名，不逐条翻目录表：不带 UTF-8 标志的名字统一按 GBK 尽力解码
-        let (decoded_name, _) = decode_entry_name(&record.raw_name, false);
+        let has_utf8 = record.flags & UTF8_FLAG_MASK != 0;
+        let (decoded_name, _) = decode_entry_name(&record.raw_name, has_utf8);
         let clean_name = clean_entry_name(&decoded_name);
         if clean_name.is_empty() {
             continue;
         }
-        // 目录条目重名不算（zip crate 判目录只看名字结尾的 `/`）
-        let is_file_entry = !record.raw_name.ends_with(b"/");
-        if is_file_entry && seen_names.contains(&clean_name) {
+        // 目录条目重名不算（沿用与 plan_entries 一致的目录判定，含无尾斜杠的 Unix 目录条目）
+        let is_dir = is_directory_entry(
+            matches!(record.made_by_system, UNIX_SYSTEM_CODE | DARWIN_SYSTEM_CODE),
+            record.external_attributes,
+            &decoded_name,
+        );
+        let dedup_key = duplicate_check_key(&clean_name);
+        if !is_dir && seen_names.contains(&dedup_key) {
             return Ok(Some(clean_name));
         }
-        seen_names.insert(clean_name);
+        seen_names.insert(dedup_key);
     }
     Ok(None)
 }
@@ -521,12 +589,26 @@ struct ZipExtractTask {
     entry_index: usize,
     /// 归档里的原始条目名（报错用）
     raw_name: GoStr,
+    /// 解码、归一后的条目名（符号链接逃逸校验用）
+    clean_name: GoStr,
     target_path: OsString,
     is_dir_entry: bool,
+    is_symlink: bool,
     file_mode: u32,
     uncompressed_size: u64,
+    modified: Option<SystemTime>,
     /// 解密用的密码（非加密条目为空串）
     password: String,
+}
+
+/// Windows 无符号链接特权时的降级待办：所有普通文件解完后再拷贝归档内目标
+struct PendingZipSymlink {
+    task_order: usize,
+    raw_name: GoStr,
+    clean_name: GoStr,
+    target_path: OsString,
+    link_target: GoStr,
+    modified: Option<SystemTime>,
 }
 
 /// 单个条目的解出结果
@@ -537,6 +619,8 @@ enum EntryOutcome {
     Skipped,
     /// 目录条目：不计数
     Directory,
+    /// Windows 无符号链接特权：延迟到全部普通文件落盘后再做内容拷贝
+    DeferredSymlink,
 }
 
 /// 并行解出的共享状态：任务队列游标、停止标记、错误记录、进度与跳过计数
@@ -551,6 +635,7 @@ struct WorkerPool<'a> {
     progress: Arc<ProgressReporter>,
     force_overwrite: bool,
     log: Option<LogSink>,
+    pending_symlinks: Mutex<Vec<PendingZipSymlink>>,
 }
 
 impl WorkerPool<'_> {
@@ -579,7 +664,7 @@ impl WorkerPool<'_> {
 
     fn run_worker(&self) {
         let mut worker_source = match self.source.open_stream() {
-            Ok(opened) => opened,
+            Ok(opened) => BufReader::with_capacity(ZIP_READ_BUFFER_BYTES, opened),
             Err(open_err) => {
                 self.fail(open_err.into());
                 return;
@@ -590,7 +675,7 @@ impl WorkerPool<'_> {
             let Some(task) = self.tasks.get(next_index) else {
                 return;
             };
-            match self.extract_one(task, &mut worker_source) {
+            match self.extract_one(next_index, task, &mut worker_source) {
                 Ok(EntryOutcome::Extracted) => {
                     self.progress.add_done_file();
                     self.progress.add_done_bytes(task.uncompressed_size as i64);
@@ -598,7 +683,7 @@ impl WorkerPool<'_> {
                 Ok(EntryOutcome::Skipped) => {
                     self.skipped_files.fetch_add(1, Ordering::SeqCst);
                 }
-                Ok(EntryOutcome::Directory) => {}
+                Ok(EntryOutcome::Directory | EntryOutcome::DeferredSymlink) => {}
                 Err(EngineError::Cancelled) => {
                     self.fail(EngineError::Cancelled);
                     return;
@@ -621,8 +706,9 @@ impl WorkerPool<'_> {
 
     fn extract_one(
         &self,
+        task_order: usize,
         task: &ZipExtractTask,
-        worker_source: &mut ArchiveSource,
+        worker_source: &mut BufReader<ArchiveSource>,
     ) -> Result<EntryOutcome, EngineError> {
         if task.is_dir_entry {
             writeout::ensure_directory(&task.target_path)?;
@@ -639,16 +725,17 @@ impl WorkerPool<'_> {
         else {
             return Ok(EntryOutcome::Skipped);
         };
-        let outcome = self.extract_opened_entry(task, target_file, worker_source);
+        let outcome = self.extract_opened_entry(task_order, task, target_file, worker_source);
         writeout::discard_created_file_on_failure(outcome, &task.target_path)
     }
 
-    /// 目标文件已经建出来：开条目读流（解密在这里就能失败）→ 拷贝
+    /// 目标文件已经建出来：开条目读流（解密在这里就能失败）→ 普通文件拷贝 / 符号链接落地
     fn extract_opened_entry(
         &self,
+        task_order: usize,
         task: &ZipExtractTask,
         target_file: std::fs::File,
-        worker_source: &mut ArchiveSource,
+        worker_source: &mut BufReader<ArchiveSource>,
     ) -> Result<EntryOutcome, EngineError> {
         let password_bytes = task.password.as_bytes();
         let mut entry_reader = self
@@ -660,11 +747,139 @@ impl WorkerPool<'_> {
                 ZipReadOptions::new().password(Some(password_bytes)),
             )
             .map_err(zip_engine_error)?;
+        let resolved_modified = zip_file_modified_time(&entry_reader, task.modified);
         let mut cancel_aware = CancelAwareReader::new(&mut entry_reader);
-        writeout::copy_into_file(&mut cancel_aware, target_file, &task.target_path)
-            .map_err(|io_err| EngineError::from_io_with(&io_err, describe_read_error))?;
+        if task.is_symlink {
+            let mut payload = Vec::new();
+            let read_result = (&mut cancel_aware)
+                .take(MAX_SYMLINK_TARGET_BYTES + 1)
+                .read_to_end(&mut payload);
+            drop(target_file);
+            drop(entry_reader);
+            read_result.map_err(|io_err| EngineError::from_io_with(&io_err, describe_read_error))?;
+            if payload.len() as u64 > MAX_SYMLINK_TARGET_BYTES {
+                return Err("符号链接目标过长".to_string().into());
+            }
+            let link_target = GoStr::from_bytes(payload);
+            if is_unsafe_symlink_target(&task.clean_name, &link_target) {
+                return Err(format!(
+                    "归档含不安全符号链接: {} -> {}",
+                    task.clean_name.lossy_text(),
+                    link_target.lossy_text()
+                )
+                .into());
+            }
+            std::fs::remove_file(&task.target_path)
+                .map_err(|remove_err| EngineError::Message(gopath::go_io_error_text(&remove_err)))?;
+            return match writeout::create_symlink(&link_target.to_os_string(), &task.target_path) {
+                Ok(()) => Ok(EntryOutcome::Extracted),
+                Err(link_err) if link_err.raw_os_error() == Some(SYMLINK_PRIVILEGE_ERROR) => {
+                    if let Some(log) = &self.log {
+                        crate::contract::emit_log(
+                            log.as_ref(),
+                            format!(
+                                "Windows 无符号链接特权，降级为内容拷贝: {} -> {}",
+                                task.clean_name.lossy_text(),
+                                link_target.lossy_text()
+                            ),
+                        );
+                    }
+                    self.pending_symlinks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(PendingZipSymlink {
+                            task_order,
+                            raw_name: task.raw_name.clone(),
+                            clean_name: task.clean_name.clone(),
+                            target_path: task.target_path.clone(),
+                            link_target,
+                            modified: resolved_modified,
+                        });
+                    Ok(EntryOutcome::DeferredSymlink)
+                }
+                Err(link_err) => Err(EngineError::Message(format!(
+                    "symlink {}: {}",
+                    task.target_path.to_string_lossy(),
+                    gopath::go_io_error_text(&link_err)
+                ))),
+            };
+        }
+        let copy_options = CopyFileOptions {
+            expected_size: (task.uncompressed_size > 0).then_some(task.uncompressed_size),
+            modified: resolved_modified,
+        };
+        writeout::copy_into_file_with_options(
+            &mut cancel_aware,
+            target_file,
+            &task.target_path,
+            copy_options,
+        )
+        .map_err(|io_err| EngineError::from_io_with(&io_err, describe_read_error))?;
         drop(entry_reader);
         Ok(EntryOutcome::Extracted)
+    }
+
+    /// Windows 无符号链接特权的降级收尾：全部普通文件落盘后再按归档内目标路径做内容拷贝
+    fn flush_pending_symlinks(&self, root_name: &GoStr) {
+        let mut pending = self
+            .pending_symlinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.sort_by_key(|item| item.task_order);
+        for item in pending.drain(..) {
+            if self.stop.load(Ordering::SeqCst) || cancel::is_cancel_requested() {
+                return;
+            }
+            let parent = match item.clean_name.iter().rposition(|&byte| byte == b'/') {
+                Some(slash_pos) if slash_pos > 0 => GoStr::from_bytes(&item.clean_name[..slash_pos]),
+                Some(_) => GoStr::from("/"),
+                None => GoStr::from("."),
+            };
+            let resolved_name = parent.join(&item.link_target);
+            let copy_source = root_name.join(&resolved_name).to_os_string();
+            let copy_result = (|| -> Result<u64, String> {
+                let mut source_file = std::fs::File::open(&copy_source).map_err(|_| {
+                    format!("符号链接目标未解出: {}", copy_source.to_string_lossy())
+                })?;
+                let TargetFile::Created(target_file) = writeout::open_target_file(
+                    &item.target_path,
+                    0o644,
+                    self.force_overwrite,
+                    self.log.as_ref(),
+                )?
+                else {
+                    self.skipped_files.fetch_add(1, Ordering::SeqCst);
+                    return Ok(0);
+                };
+                let copy_options = CopyFileOptions {
+                    expected_size: source_file.metadata().ok().map(|meta| meta.len()),
+                    modified: item.modified,
+                };
+                writeout::copy_into_file_with_options(
+                    &mut source_file,
+                    target_file,
+                    &item.target_path,
+                    copy_options,
+                )
+                .map_err(|io_err| gopath::go_io_error_text(&io_err))
+            })();
+            match copy_result {
+                Ok(written_bytes) => {
+                    self.progress.add_done_file();
+                    self.progress.add_done_bytes(written_bytes as i64);
+                }
+                Err(copy_err) => {
+                    self.fail_at(
+                        item.task_order,
+                        EngineError::Message(format!(
+                            "写出 {} 失败: {copy_err}",
+                            item.raw_name.lossy_text()
+                        )),
+                    );
+                    return;
+                }
+            }
+        }
     }
 
     /// 记下一个没有归档顺序的错误（开流失败、取消）并叫停其他工人
@@ -699,6 +914,10 @@ pub fn extract_zip(
     let absolute_target_root =
         prepare_extract_root(&options.output_dir, &source.display_path, &root_entries)?;
     let root_name = GoStr::from_utf8(absolute_target_root.clone());
+    let total_files = planned
+        .iter()
+        .filter(|planned_entry| !planned_entry.is_dir_entry)
+        .count() as i64;
     let total_bytes: u64 = planned
         .iter()
         .filter(|planned_entry| !planned_entry.is_dir_entry)
@@ -710,16 +929,19 @@ pub fn extract_zip(
             target_path: root_name.join(&planned_entry.clean_name).to_os_string(),
             entry_index: planned_entry.entry_index,
             raw_name: planned_entry.raw_name,
+            clean_name: planned_entry.clean_name,
             is_dir_entry: planned_entry.is_dir_entry,
+            is_symlink: planned_entry.is_symlink,
             file_mode: planned_entry.file_mode,
             uncompressed_size: planned_entry.uncompressed_size,
+            modified: planned_entry.modified,
             password: planned_entry.password,
         })
         .collect();
 
     // 调用方给的并行度钳到 [1, 32]，再被任务数封顶（没任务就不起线程）
     let worker_count = options.jobs.clamp(1, EXTRACT_MAX_WORKERS).min(tasks.len());
-    let progress = ProgressReporter::new(tasks.len() as i64, total_bytes as i64, log.clone());
+    let progress = ProgressReporter::new(total_files, total_bytes as i64, log.clone());
     let mut progress_stop = progress.start("解压中");
     let pool = WorkerPool {
         metadata,
@@ -732,8 +954,10 @@ pub fn extract_zip(
         progress,
         force_overwrite: options.force,
         log,
+        pending_symlinks: Mutex::new(Vec::new()),
     };
     pool.run(worker_count);
+    pool.flush_pending_symlinks(&root_name);
     progress_stop.stop();
 
     let first_error = pool.failures.take();

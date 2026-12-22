@@ -15,6 +15,7 @@ use rust_core::archive::{
     compress, extract, list_archive, test_archive,
 };
 use rust_core::contract::LogLine;
+use rust_core::contract::json::Json;
 
 /// 串行化本文件的全部测试（chdir 是进程级的）
 static ENGINE_LOCK: Mutex<()> = Mutex::new(());
@@ -469,6 +470,7 @@ fn cli_face_writes_sevenz() {
     let before_cwd = std::env::current_dir().unwrap();
 
     let output = scratch.path("out.7z");
+    let output_json = Json::str(&output).encode();
     let (outcome, logs) = run_cli(&[
         "compress",
         &project,
@@ -482,7 +484,7 @@ fn cli_face_writes_sevenz() {
     assert_eq!(
         stdout_text(&outcome),
         format!(
-            "{{\"is_success\":true,\"data\":{{\"archive\":\"{output}\",\"file_count\":2,\"size_bytes\":{archive_len}}}}}\n"
+            "{{\"is_success\":true,\"data\":{{\"archive\":{output_json},\"file_count\":2,\"size_bytes\":{archive_len}}}}}\n"
         )
     );
     assert!(
@@ -503,6 +505,7 @@ fn cli_face_writes_sevenz() {
 
     // 分卷：产物是首卷
     let split_output = scratch.path("split.7z");
+    let split_first_json = Json::str(format!("{split_output}.001")).encode();
     let (outcome, _) = run_cli(&[
         "compress",
         &project,
@@ -513,7 +516,7 @@ fn cli_face_writes_sevenz() {
         "--quiet",
     ]);
     assert_eq!(outcome.exit_code, 0);
-    assert!(stdout_text(&outcome).contains(&format!("\"archive\":\"{split_output}.001\"")));
+    assert!(stdout_text(&outcome).contains(&format!("\"archive\":{split_first_json}")));
     assert_eq!(std::env::current_dir().unwrap(), before_cwd);
     assert!(
         engine_leftovers(&scratch).is_empty(),
@@ -589,12 +592,14 @@ fn convert_to_and_from_sevenz() {
     .unwrap();
 
     let sevenz_output = scratch.path("out.7z");
+    let source_zip_json = Json::str(&source_zip).encode();
+    let sevenz_output_json = Json::str(&sevenz_output).encode();
     let (outcome, _) = run_cli(&["convert", &source_zip, &sevenz_output]);
     let stdout = stdout_text(&outcome);
     assert_eq!(outcome.exit_code, 0, "{stdout}");
     assert!(
         stdout.starts_with(&format!(
-            "{{\"is_success\":true,\"data\":{{\"source\":\"{source_zip}\",\"archive\":\"{sevenz_output}\",\"format\":\"7z\",\"source_files\":2,\"file_count\":2,\"size_bytes\":"
+            "{{\"is_success\":true,\"data\":{{\"source\":{source_zip_json},\"archive\":{sevenz_output_json},\"format\":\"7z\",\"source_files\":2,\"file_count\":2,\"size_bytes\":"
         )),
         "{stdout}"
     );
@@ -678,4 +683,106 @@ fn relative_temp_dir_with_scattered_inputs() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// 压缩档 `-mx=0..9`：0（存储）到 9（极限）全部可写可读可验，且可压语料下 9 档严格小于 0 档
+#[test]
+fn compression_levels_zero_through_nine() {
+    if !sevenzcli::available() {
+        return;
+    }
+    let _guard = engine_guard();
+    let scratch = ScratchDir::new("levels");
+    std::fs::create_dir_all(scratch.path("corpus")).unwrap();
+    let payload = "重复结构化文本 7-Zip LZMA2 压缩档位校验 0123456789\n".repeat(4000);
+    std::fs::write(scratch.path("corpus/text.txt"), payload.as_bytes()).unwrap();
+
+    let mut level_sizes = BTreeMap::new();
+    for level in [0u32, 1, 5, 9] {
+        let output = scratch.path(&format!("lvl-{level}.7z"));
+        let mut opts = options(vec![scratch.path("corpus")], &output, &scratch.path(""));
+        opts.level = level;
+        let stats = compress(&opts, None).unwrap();
+        assert_eq!(stats.file_count, 1);
+        let report = test_archive(&output, "").unwrap();
+        assert!(report.failures.is_empty(), "level={level}: {:?}", report.failures);
+        let restored = extract_all(&output, &scratch.path(&format!("out-{level}")), "").unwrap();
+        assert_eq!(restored["corpus/text.txt"], payload.as_bytes());
+        level_sizes.insert(level, stats.size_bytes);
+    }
+    assert!(
+        level_sizes[&9] < level_sizes[&0] / 4,
+        "level 9 应远小于 level 0: {level_sizes:?}"
+    );
+}
+
+/// 线程数 `--jobs` 透传 `-mmt=`：jobs=0（自动）、1（单线程）、4（多线程）在 0/5/9 档均可正常写读校验
+#[test]
+fn jobs_parameter_forwards_mmt_to_sevenz_engine() {
+    if !sevenzcli::available() {
+        return;
+    }
+    let _guard = engine_guard();
+    let scratch = ScratchDir::new("jobs-mmt");
+    std::fs::create_dir_all(scratch.path("proj")).unwrap();
+    let payload = "7-Zip -mmt 线程数透传端到端校验 0123456789abcdef\n".repeat(3000);
+    std::fs::write(scratch.path("proj/data.txt"), payload.as_bytes()).unwrap();
+
+    for (jobs, level) in [(0usize, 5u32), (1, 0), (1, 5), (4, 9)] {
+        let output = scratch.path(&format!("jobs-{jobs}-lvl-{level}.7z"));
+        let mut opts = options(vec![scratch.path("proj")], &output, &scratch.path(""));
+        opts.jobs = jobs;
+        opts.level = level;
+        let stats = compress(&opts, None).unwrap();
+        assert_eq!(stats.file_count, 1, "jobs={jobs} level={level}");
+        let report = test_archive(&output, "").unwrap();
+        assert!(
+            report.failures.is_empty(),
+            "jobs={jobs} level={level}: {:?}",
+            report.failures
+        );
+        let restored = extract_all(
+            &output,
+            &scratch.path(&format!("out-{jobs}-{level}")),
+            "",
+        )
+        .unwrap();
+        assert_eq!(restored["proj/data.txt"], payload.as_bytes());
+    }
+}
+
+/// 原子覆盖保护：覆盖已存在 `.7z` 过程中若压缩失败，原有旧归档必须完整保留且不留临时产物
+#[test]
+fn failed_overwrite_preserves_existing_sevenz_archive() {
+    if !sevenzcli::available() {
+        return;
+    }
+    let _guard = engine_guard();
+    let scratch = ScratchDir::new("atomic-overwrite");
+    let existing_output = scratch.path("existing.7z");
+    std::fs::write(&existing_output, b"ORIGINAL-7Z-BYTES").unwrap();
+
+    // 收集完成后删掉源文件制造 7z 警告缺条目失败
+    let gone_file = scratch.path("gone.txt");
+    std::fs::write(&gone_file, b"temp").unwrap();
+    let opts = options(vec![gone_file.clone()], &existing_output, &scratch.path(""));
+    let tasks = collect_for_compress(&opts, None).unwrap();
+    std::fs::remove_file(&gone_file).unwrap();
+
+    let err = compress_sevenz(&opts, &tasks, None).unwrap_err();
+    assert!(
+        err.to_string().contains("7z 引擎失败"),
+        "预期 7z 失败: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&existing_output).unwrap(),
+        b"ORIGINAL-7Z-BYTES",
+        "压缩失败绝不得摧毁原有旧归档"
+    );
+    let leftover_temps: Vec<_> = std::fs::read_dir(&scratch.0)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".zpack-7z-"))
+        .collect();
+    assert!(leftover_temps.is_empty(), "不应残留临时 7z 文件: {leftover_temps:?}");
 }

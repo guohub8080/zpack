@@ -350,16 +350,9 @@ fn bare_hands(app: &Headless, styles: &Styles) -> Vec<String> {
 }
 
 fn file_uri(path: &Path) -> String {
-    const UNRESERVED: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/";
-    let mut uri = String::from("file://");
-    for byte in path.to_string_lossy().bytes() {
-        if UNRESERVED.as_bytes().contains(&byte) {
-            uri.push(byte as char);
-        } else {
-            uri.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    uri
+    url::Url::from_file_path(path)
+        .expect("测试路径必须是绝对本地路径")
+        .into()
 }
 
 /// 打开时落在压缩台：清单空着，是空态邀请
@@ -3691,5 +3684,138 @@ fn archive_widgets_carry_the_design_tokens() -> Result<(), String> {
     let failure = app.screen().span_style(r"text:/^CRC 校验失败: a\.txt: /")?;
     assert_eq!(failure.font_size.0, 12.0);
     assert_eq!(failure.color, token("destructive"));
+    Ok(())
+}
+
+/// 侧栏「设置」项的左右缩进与宽度要和分组导航项、钉底的「处理台」完全对齐，
+/// 且落在「随机生成」之下，不贴侧栏边缘
+#[test]
+fn sidebar_settings_aligns_with_other_nav_items() -> Result<(), String> {
+    let _serial = one_app_at_a_time();
+    let mut app = start(None);
+    app.first_render()?;
+
+    let compress = app
+        .screen()
+        .layout("label:压缩台")?
+        .ok_or("侧栏没有压缩台")?
+        .bounds;
+    let random = app
+        .screen()
+        .layout("label:随机生成")?
+        .ok_or("侧栏没有随机生成")?
+        .bounds;
+    let settings = app
+        .screen()
+        .layout("label:设置")?
+        .ok_or("侧栏没有设置")?
+        .bounds;
+    let tasks = app
+        .screen()
+        .layout("label:处理台")?
+        .ok_or("侧栏没有处理台")?
+        .bounds;
+
+    assert_eq!(
+        (settings.origin.x.0, settings.size.width.0),
+        (compress.origin.x.0, compress.size.width.0),
+        "设置({settings:?}) 应与压缩台({compress:?}) 左右对齐"
+    );
+    assert_eq!(
+        (settings.origin.x.0, settings.size.width.0),
+        (tasks.origin.x.0, tasks.size.width.0),
+        "设置({settings:?}) 应与处理台({tasks:?}) 左右对齐"
+    );
+    assert!(
+        settings.origin.y.0 > random.origin.y.0,
+        "设置({settings:?}) 应在随机生成({random:?}) 下方"
+    );
+    Ok(())
+}
+
+/// 界面缩放：设置页切到 125% 后字号与侧栏宽度同步放大、侧栏各项依然对齐，落盘重开后保持；
+/// Windows 平台未设偏好时缺省落到 115%
+#[test]
+fn ui_scale_resizes_shell_persists_and_defaults_higher_on_windows() -> Result<(), String> {
+    let _serial = one_app_at_a_time();
+    let storage = Arc::new(MemoryStorage::new([]));
+    let mut app = start(Some(Arc::clone(&storage)));
+    app.wait_for(BROWSE_BUTTON)?;
+    let base_compress = app
+        .screen()
+        .layout("label:压缩台")?
+        .ok_or("侧栏没有压缩台")?
+        .bounds;
+
+    app.press("设置")?;
+    app.wait_for("界面缩放")?;
+    assert!(chosen(&app.screen(), "100%"), "macOS 默认应选中 100%");
+    let base_font = app.screen().span_style("text:界面缩放")?.font_size.0;
+    assert_eq!(base_font, 13.0);
+
+    app.press("125%")?;
+    app.wait_until("125% 被选中", TASK_TIMEOUT, |screen| {
+        chosen(screen, "125%")
+    })?;
+    let scaled_font = app.screen().span_style("text:界面缩放")?.font_size.0;
+    assert_eq!(scaled_font, 16.5, "13 * 1.25 四舍五入到 0.5pt 应为 16.5");
+
+    let scaled_compress = app
+        .screen()
+        .layout("label:压缩台")?
+        .ok_or("侧栏没有压缩台")?
+        .bounds;
+    let scaled_settings = app
+        .screen()
+        .layout("label:设置")?
+        .ok_or("侧栏没有设置")?
+        .bounds;
+    assert!(
+        scaled_compress.size.width.0 > base_compress.size.width.0,
+        "放大后侧栏导航项应随之变宽：{scaled_compress:?} vs {base_compress:?}"
+    );
+    assert_eq!(
+        (scaled_settings.origin.x.0, scaled_settings.size.width.0),
+        (scaled_compress.origin.x.0, scaled_compress.size.width.0),
+        "放大后设置项依然与压缩台对齐"
+    );
+
+    let saved = storage
+        .entries()
+        .get("settings")
+        .cloned()
+        .unwrap_or_default();
+    assert!(saved.contains("\"125\""), "存储里要记着 125：{saved}");
+
+    let mut reopened = start(Some(Arc::clone(&storage)));
+    reopened.wait_for(BROWSE_BUTTON)?;
+    reopened.press("设置")?;
+    reopened.wait_until("重开还是 125%", TASK_TIMEOUT, |screen| {
+        chosen(screen, "125%")
+    })?;
+    assert_eq!(reopened.screen().span_style("text:界面缩放")?.font_size.0, 16.5);
+    drop(reopened);
+
+    // Windows 未设偏好时缺省 115%
+    let mut windows_app = Headless::start(EngineConfig {
+        viewport: nsh_core::geometry::size(px(VIEWPORT.0), px(VIEWPORT.1)),
+        environment: Environment {
+            os: Os::Windows,
+            idiom: Idiom::Desktop,
+            file_requests: true,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(crate::root())
+    })
+    .expect("起 Windows 无头引擎");
+    windows_app.wait_for(BROWSE_BUTTON)?;
+    windows_app.press("设置")?;
+    windows_app.wait_until("Windows 默认 115%", TASK_TIMEOUT, |screen| {
+        chosen(screen, "115%")
+    })?;
+    assert_eq!(
+        windows_app.screen().span_style("text:界面缩放")?.font_size.0,
+        15.0
+    );
     Ok(())
 }

@@ -12,7 +12,7 @@ pub(super) use crate::process::run;
 pub(super) const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 在 PATH 的各个目录里找一个可执行文件，按 `names` 的顺序认名字；找不到返回 None
-pub(super) fn find_on_path(names: &[&str]) -> Option<String> {
+pub(crate) fn find_on_path(names: &[&str]) -> Option<String> {
     let search_path = std::env::var_os("PATH")?;
     std::env::split_paths(&search_path).find_map(|directory| {
         names.iter().find_map(|name| {

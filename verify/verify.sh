@@ -1111,6 +1111,18 @@ make_pdf_textdoc "$WORK/pdf-text.pdf"
 if "$NEW_CLI" pdf info "$WORK/pdf-text.pdf" 2>/dev/null | grep -q '"text_based":true'; then report_pass; else report_fail "文档型体检字段" "text_based" "缺失"; fi
 out=$("$NEW_CLI" pdf info "$WORK/pdf-text.pdf" --all-pages 2>/dev/null)
 if echo "$out" | grep -q '"page":2,"width_pt":300,"height_pt":400,"text":true'; then report_pass; else report_fail "逐页 text 标注" "第2页 text" "$out"; fi
+# 图片页 from-images 在 --all-pages 下带出内嵌光栅图像素分辨率（文字页不带）
+python3 -c '
+import struct, zlib, sys
+def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+w, h = 160, 120
+raw = b"".join(b"\x00" + b"\xcc\xdd\xee" * w for _ in range(h))
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+open(sys.argv[1], "wb").write(png)
+' "$WORK/px-probe.png"
+"$NEW_CLI" pdf from-images "$WORK/px-probe.png" "$WORK/px-probe.pdf" --size a4 >/dev/null 2>&1
+px_out=$("$NEW_CLI" pdf info "$WORK/px-probe.pdf" --all-pages --quiet 2>/dev/null)
+if echo "$px_out" | grep -q '"width_px":160,"height_px":120'; then report_pass; else report_fail "图片页像素分辨率标注" "160x120" "$px_out"; fi
 # 默认拦截 + 文案（点名具体页码——混合型可定位）
 out=$("$NEW_CLI" pdf resize "$WORK/pdf-text.pdf" --size a4 --output "$WORK/x.pdf" 2>/dev/null); ec=$?
 assert_equal "文档型 resize 拦截 exit" 1 "$ec"
@@ -1154,6 +1166,27 @@ rm -f "$WORK/pdf-c-rotated.pdf"
 if [ -s "$WORK/pdf-c-rotated.pdf" ]; then report_pass; else report_fail "pdf rotate 缺省输出名" "pdf-c-rotated.pdf" "未产出"; fi
 "$NEW_CLI" pdf rotate-right "$WORK/pdf-c.pdf" --pages 9 --output "$WORK/x.pdf" >/dev/null 2>&1; assert_equal "pdf rotate 页码越界 exit" 1 "$?"
 "$NEW_CLI" pdf rotate-sideways "$WORK/pdf-c.pdf" >/dev/null 2>&1; assert_equal "pdf 非法方向子命令 exit" 1 "$?"
+# ── pdf 左右镜像（观看态 CTM 无损翻转；支持选页与缺省输出）──
+out=$("$NEW_CLI" pdf mirror "$WORK/pdf-c.pdf" --output "$WORK/mirrored.pdf" 2>/dev/null); ec=$?
+assert_equal "pdf mirror 全页 exit" 0 "$ec"
+if echo "$out" | grep -q '"direction":"mirror"'; then report_pass; else report_fail "pdf mirror direction" "mirror" "$out"; fi
+"$NEW_CLI" pdf info "$WORK/mirrored.pdf" >/dev/null 2>&1; assert_equal "pdf mirror 产物可读" 0 "$?"
+out=$("$NEW_CLI" pdf mirror "$WORK/pdf-c.pdf" --pages 2 --output "$WORK/mirrored-p2.pdf" 2>/dev/null); ec=$?
+assert_equal "pdf mirror 选页 exit" 0 "$ec"
+if echo "$out" | grep -q '"pages":\[2\]'; then report_pass; else report_fail "pdf mirror 选页 [2]" "[2]" "$out"; fi
+rm -f "$WORK/pdf-c-mirrored.pdf"
+"$NEW_CLI" pdf mirror "$WORK/pdf-c.pdf" >/dev/null 2>&1
+if [ -s "$WORK/pdf-c-mirrored.pdf" ]; then report_pass; else report_fail "pdf mirror 缺省输出名" "pdf-c-mirrored.pdf" "未产出"; fi
+"$NEW_CLI" pdf mirror "$WORK/pdf-c.pdf" --pages 9 --output "$WORK/x.pdf" >/dev/null 2>&1; assert_equal "pdf mirror 页码越界 exit" 1 "$?"
+"$NEW_CLI" pdf mirror /nonexistent.pdf >/dev/null 2>&1; assert_equal "pdf mirror 不存在 exit" 1 "$?"
+# ── pdf 保序重排（可同时删页，不升序重排）──
+out=$("$NEW_CLI" pdf reorder "$WORK/pdf-c.pdf" --pages "5,2,1" --output "$WORK/reordered.pdf" 2>/dev/null); ec=$?
+assert_equal "pdf reorder exit" 0 "$ec"
+if echo "$out" | grep -q '"pages":\[5,2,1\]'; then report_pass; else report_fail "pdf reorder [5,2,1]" "[5,2,1]" "$out"; fi
+re_count=$("$NEW_CLI" pdf info "$WORK/reordered.pdf" 2>/dev/null | grep -o '"page_count":[0-9]*' | grep -o '[0-9]*')
+assert_equal "pdf reorder 产物页数" "3" "$re_count"
+"$NEW_CLI" pdf reorder "$WORK/pdf-c.pdf" --pages "2,1,2" --output "$WORK/x.pdf" >/dev/null 2>&1; assert_equal "pdf reorder 重复页码 exit" 1 "$?"
+"$NEW_CLI" pdf reorder "$WORK/pdf-c.pdf" --output "$WORK/x.pdf" >/dev/null 2>&1; assert_equal "pdf reorder 缺 --pages exit" 1 "$?"
 # 退化
 "$NEW_CLI" pdf extract "$WORK/pdf-c.pdf" --pages 9 --output "$WORK/x.pdf" >/dev/null 2>&1; assert_equal "pdf extract 越界 exit" 1 "$?"
 "$NEW_CLI" pdf extract "$WORK/pdf-c.pdf" --pages 6-9 --output "$WORK/x.pdf" >/dev/null 2>&1; assert_equal "pdf extract 起始越界 exit" 1 "$?"

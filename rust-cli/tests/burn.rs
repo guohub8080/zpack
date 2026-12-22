@@ -227,6 +227,7 @@ fn tricky_tree(root: &Path, numbered_files: usize) {
         .expect("写文件");
     }
     std::fs::hard_link(root.join("说明.txt"), root.join("twin.txt")).expect("硬链接");
+    #[cfg(unix)]
     std::os::unix::fs::symlink("说明.txt", root.join("link.txt")).expect("符号链接");
 }
 
@@ -318,7 +319,7 @@ fn multiple_inputs_and_a_single_file() {
 }
 
 /// 这台机器上的刻录机枚举：信封的形状（有几台不比——插没插光驱每台机器不一样）
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 #[test]
 fn devices_envelope_has_its_shape() {
     let scratch = ScratchDir::new("devices");

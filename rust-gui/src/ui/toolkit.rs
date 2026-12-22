@@ -17,6 +17,7 @@ use nsh_longbridge::{
 use super::colors;
 use super::icons::{Art, Icon};
 use super::parts::{self, BODY_SIZE, SIZE_LABEL_SIZE};
+use super::scale::{self, sp, st};
 use crate::background::spawn_detached;
 use crate::paths::file_name;
 use crate::sizing::Sizer;
@@ -90,15 +91,15 @@ const RUNNING_LABEL: &str = "处理中…";
 /// 工具页的引导句：标题条之下、参数区之上的一行灰字
 pub(crate) fn lead_text(sentence: &'static str) -> impl IntoElement {
     text(sentence)
-        .text_size(px(BODY_SIZE))
+        .text_size(st(BODY_SIZE))
         .text_color(colors::text_muted())
-        .pt(px(LEAD_PAD_TOP))
-        .pb(px(LEAD_PAD_BOTTOM))
+        .pt(sp(LEAD_PAD_TOP))
+        .pb(sp(LEAD_PAD_BOTTOM))
 }
 
 /// 参数区的容器：引导句之下的两列设置行
 pub(crate) fn params() -> View {
-    view().mt(px(PARAMS_TOP)).gap(px(PARAM_ROW_GAP))
+    view().mt(sp(PARAMS_TOP)).gap(sp(PARAM_ROW_GAP))
 }
 
 /// 段选：一项常选中。`selected` 报此刻选的是 `names` 里的第几项；选了别的就调 `choose`
@@ -159,13 +160,13 @@ pub(crate) fn file_field(
     let wants_folder = kind == FieldKind::Folder;
     view()
         .flex_1()
-        .min_w(px(FIELD_MIN_WIDTH))
-        .min_h(px(FIELD_MIN_HEIGHT))
+        .min_w(sp(FIELD_MIN_WIDTH))
+        .min_h(sp(FIELD_MIN_HEIGHT))
         .flex_row()
         .items_center()
-        .gap(px(FIELD_GAP))
-        .pl(px(FIELD_PAD_LEFT))
-        .rounded(px(FIELD_RADIUS))
+        .gap(sp(FIELD_GAP))
+        .pl(sp(FIELD_PAD_LEFT))
+        .rounded(sp(FIELD_RADIUS))
         .border_1()
         .border_color(move || {
             if drag_over.get() {
@@ -220,7 +221,7 @@ pub(crate) fn file_field(
 /// 空字段的占位话：灰字，与有图钉时的文字左对齐
 fn placeholder_text(placeholder: &'static str) -> AnyElement {
     text(placeholder)
-        .text_size(px(BODY_SIZE))
+        .text_size(st(BODY_SIZE))
         .text_color(colors::text_muted())
         .flex_1()
         .min_w(px(0.0))
@@ -237,7 +238,7 @@ fn field_content(path: Signal<String>, kind: FieldKind, sizes: Sizer) -> AnyElem
         view()
             .flex_row()
             .items_center()
-            .gap(px(FIELD_GAP))
+            .gap(sp(FIELD_GAP))
             .flex_1()
             .min_w(px(0.0))
             .child(when(
@@ -251,7 +252,7 @@ fn field_content(path: Signal<String>, kind: FieldKind, sizes: Sizer) -> AnyElem
                 move || {
                     text(sizes.label(shown.clone(), is_dir))
                         .font_family(crate::assets::MONO)
-                        .text_size(px(SIZE_LABEL_SIZE))
+                        .text_size(st(SIZE_LABEL_SIZE))
                         .text_color(colors::text_muted())
                         .flex_none()
                         .into_element()
@@ -264,6 +265,10 @@ fn field_content(path: Signal<String>, kind: FieldKind, sizes: Sizer) -> AnyElem
 
 /// 字段尾部的「选择」钮（文件夹图标 +「选择」，灰字无底）：悬停浅底、按下加深
 fn pick_button(pick_title: &'static str, on_pick: impl Fn() + 'static) -> impl IntoElement {
+    let inset = scale::f(PICK_INSET);
+    let height = scale::f(PICK_HEIGHT);
+    let radius = scale::f(PICK_RADIUS);
+    let padding_x = scale::f(PICK_PADDING_X);
     button()
         .variant(ButtonVariant::Ghost)
         .size(Size::Sm)
@@ -272,13 +277,13 @@ fn pick_button(pick_title: &'static str, on_pick: impl Fn() + 'static) -> impl I
         .on_press(move |_: &_| on_pick())
         .app_class(Some(
             format!(
-                "mr-[{PICK_INSET:.0}px] h-[{PICK_HEIGHT:.0}px] shrink-0 cursor-pointer rounded-[{PICK_RADIUS:.0}px] px-[{PICK_PADDING_X:.0}px]"
+                "mr-[{inset:.0}px] h-[{height:.0}px] shrink-0 cursor-pointer rounded-[{radius:.0}px] px-[{padding_x:.0}px]"
             )
             .into(),
         ))
         .child(
             text(PICK_LABEL)
-                .text_size(px(BODY_SIZE))
+                .text_size(st(BODY_SIZE))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(colors::text_muted()),
         )
@@ -303,7 +308,7 @@ pub(crate) fn result_row(result: ToolResult) -> AnyElement {
         return feedback_row(Art::Done, FEEDBACK_TOP)
             .child(
                 text(result.summary())
-                    .text_size(px(BODY_SIZE))
+                    .text_size(st(BODY_SIZE))
                     .text_color(colors::text_muted())
                     .flex_1()
                     .min_w(px(0.0)),
@@ -326,15 +331,15 @@ fn feedback_row(art: Art, top: f32) -> View {
     view()
         .flex_row()
         .items_center()
-        .gap(px(FEEDBACK_GAP))
-        .mt(px(top))
+        .gap(sp(FEEDBACK_GAP))
+        .mt(sp(top))
         .child(art.view(FEEDBACK_ART_SIZE))
 }
 
 /// 一句会换行的红字
 fn danger_text(reason: impl Fn() -> String + 'static) -> impl IntoElement {
     text(reason)
-        .text_size(px(BODY_SIZE))
+        .text_size(st(BODY_SIZE))
         .text_color(colors::danger())
         .flex_1()
         .min_w(px(0.0))
@@ -346,21 +351,21 @@ pub(crate) fn warning_row(reason: impl Fn() -> String + 'static, top: f32) -> im
     view()
         .flex_row()
         .items_center()
-        .gap(px(FEEDBACK_GAP))
-        .mt(px(top))
-        .py(px(WARNING_PAD_Y))
-        .px(px(WARNING_PAD_X))
-        .rounded(px(WARNING_RADIUS))
+        .gap(sp(FEEDBACK_GAP))
+        .mt(sp(top))
+        .py(sp(WARNING_PAD_Y))
+        .px(sp(WARNING_PAD_X))
+        .rounded(sp(WARNING_RADIUS))
         .bg(colors::warning().opacity(WARNING_TINT))
         .child(
             Icon::Warning
                 .view()
-                .size(px(WARNING_ART_SIZE))
+                .size(sp(WARNING_ART_SIZE))
                 .text_color(colors::warning()),
         )
         .child(
             text(reason)
-                .text_size(px(SIZE_LABEL_SIZE))
+                .text_size(st(SIZE_LABEL_SIZE))
                 .flex_1()
                 .min_w(px(0.0)),
         )
@@ -389,7 +394,7 @@ pub(crate) fn tool_cta_named(
             move || running.get(),
             move || {
                 text(RUNNING_LABEL)
-                    .text_size(px(BODY_SIZE))
+                    .text_size(st(BODY_SIZE))
                     .text_color(colors::text_muted())
                     .flex_1()
                     .into_element()
@@ -439,6 +444,9 @@ pub(crate) fn bordered_button(
     font_size: f32,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let height = scale::f(height);
+    let padding_x = scale::f(padding_x);
+    let radius = scale::f(radius);
     button()
         .variant(ButtonVariant::Outline)
         .on_press(move |_: &_| on_press())
@@ -452,7 +460,7 @@ pub(crate) fn bordered_button(
         .active(|style| style.bg(parts::pressed_shade()))
         .child(
             text(label)
-                .text_size(px(font_size))
+                .text_size(st(font_size))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(colors::text_muted()),
         )
@@ -468,13 +476,16 @@ pub(crate) fn text_link_button(
     ink: AdaptiveColor,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let height = scale::f(height);
+    let radius = scale::f(PICK_RADIUS);
+    let padding_x = scale::f(PICK_PADDING_X);
     button()
         .variant(ButtonVariant::Ghost)
         .accessibility_label(button_label)
         .on_press(move |_: &_| on_press())
         .app_class(Some(
             format!(
-                "w-full h-[{height:.0}px] cursor-pointer justify-start rounded-[{PICK_RADIUS:.0}px] px-[{PICK_PADDING_X:.0}px]"
+                "w-full h-[{height:.0}px] cursor-pointer justify-start rounded-[{radius:.0}px] px-[{padding_x:.0}px]"
             )
             .into(),
         ))
@@ -482,7 +493,7 @@ pub(crate) fn text_link_button(
         .active(|style| style.bg(parts::pressed_shade()))
         .child(
             text(shown)
-                .text_size(px(font_size))
+                .text_size(st(font_size))
                 .font_weight(FontWeight::NORMAL)
                 .text_color(ink)
                 .flex_1()
@@ -525,16 +536,16 @@ fn chip(
 ) -> impl IntoElement + 'static {
     let label = label.to_owned();
     let mut caption = text(move || label.clone())
-        .text_size(px(PILL_FONT_SIZE))
+        .text_size(st(PILL_FONT_SIZE))
         .text_color(ink);
     if mono {
         caption = caption.font_family(crate::assets::MONO);
     }
     view()
         .flex_none()
-        .py(px(pad_y))
-        .px(px(pad_x))
-        .rounded(px(radius))
+        .py(sp(pad_y))
+        .px(sp(pad_x))
+        .rounded(sp(radius))
         .bg(fill)
         .child(caption)
 }
@@ -550,15 +561,18 @@ pub(crate) fn icon_button(
     label: impl Into<SharedString>,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let side = scale::f(24.0);
     button()
         .variant(ButtonVariant::Ghost)
         .icon_only(true)
         .accessibility_label(label.into())
         .on_press(move |_: &_| on_press())
-        .app_class(Some("w-6 h-6 shrink-0 cursor-pointer rounded-md".into()))
+        .app_class(Some(
+            format!("w-[{side:.0}px] h-[{side:.0}px] shrink-0 cursor-pointer rounded-md").into(),
+        ))
         .hover(move |style| style.bg(hover))
         .active(move |style| style.bg(pressed))
-        .child(icon.view().size(px(icon_size)).text_color(icon_color))
+        .child(icon.view().size(sp(icon_size)).text_color(icon_color))
 }
 
 /// 一行开关：左列是名与提示（提示可以跟着状态变）；`name` 是开关的无障碍名（钮上没有字，得另给）
@@ -604,7 +618,9 @@ pub(crate) fn dropdown(
         .accessibility_label(label)
         // 可点的东西手型：库在触发器上钉了箭头，要改的是触发器
         .trigger_style(|style| style.cursor(Cursor::Pointer))
-        .app_class(Some(format!("min-w-[{min_width:.0}px]").into()))
+        .app_class(Some(
+            format!("min-w-[{:.0}px]", scale::f(min_width)).into(),
+        ))
 }
 
 /// 弹系统的选择框挑一个文件。选择框开着的时候页面可能被换掉：选中的结果照样交给 `take`

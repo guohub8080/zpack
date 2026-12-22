@@ -1,13 +1,14 @@
-//! 设置页：外观三态、引擎版本、引擎路径、开源仓库。
+//! 设置页：外观三态、界面缩放、引擎版本、引擎路径、开源仓库。
 
 use nsh_core::prelude::*;
 use nsh_longbridge::{ButtonVariant, ToastKind, button, toast};
 
 use crate::background::spawn_detached;
-use crate::settings::SettingsStore;
+use crate::settings::{SettingsStore, UiScale};
 use crate::tasks;
 use crate::ui::colors;
 use crate::ui::parts;
+use crate::ui::scale::{sp, st};
 use crate::ui::toolkit;
 
 /// 参数区上距、行与行之间
@@ -31,17 +32,22 @@ pub(crate) fn page() -> impl IntoElement {
     let version = tasks::engine_version_text();
     parts::scroll_page(
         view()
-            .mt(px(BLOCK_TOP))
-            .gap(px(ROW_GAP))
+            .mt(sp(BLOCK_TOP))
+            .gap(sp(ROW_GAP))
             .child(parts::setting_row(
                 "外观",
                 "深浅色来源",
                 appearance_control(settings),
             ))
             .child(parts::setting_row(
+                "界面缩放",
+                "整体文字与控件",
+                scale_control(settings),
+            ))
+            .child(parts::setting_row(
                 "引擎版本",
                 "应用内嵌引擎",
-                info_box(text(move || version.get())),
+                info_box(text(move || version.get()).text_size(st(parts::BODY_SIZE))),
             ))
             .child(parts::setting_row(
                 "引擎路径",
@@ -58,9 +64,9 @@ pub(crate) fn page() -> impl IntoElement {
             ))
             .child(
                 text("任务参数记忆（记住上次的格式/级别/分卷）在后续版本交付")
-                    .text_size(px(parts::SIZE_LABEL_SIZE))
+                    .text_size(st(parts::SIZE_LABEL_SIZE))
                     .text_color(colors::text_muted())
-                    .mt(px(FOOTER_TOP)),
+                    .mt(sp(FOOTER_TOP)),
             ),
     )
 }
@@ -86,20 +92,35 @@ fn appearance_control(settings: SettingsStore) -> impl IntoElement {
     )
 }
 
+/// 界面整体缩放：四档段选，选一项立刻整窗重排并落盘（亦支持 Ctrl/Cmd + +/-/0）
+fn scale_control(settings: SettingsStore) -> impl IntoElement {
+    let current = settings.ui_scale();
+    toolkit::segmented(
+        "界面缩放",
+        &UiScale::LABELS,
+        move || current.get().index(),
+        move |index| {
+            if let Some(scale) = UiScale::from_index(index) {
+                settings.set_ui_scale(scale);
+            }
+        },
+    )
+}
+
 /// 只读信息框：白底描边圆角，内容靠左、垂直居中
 fn info_box(content: impl IntoElement) -> impl IntoElement {
     view()
         .flex_1()
         .min_w(px(0.0))
-        .min_h(px(BOX_HEIGHT))
+        .min_h(sp(BOX_HEIGHT))
         .flex_row()
         .items_center()
-        .px(px(BOX_PADDING_X))
-        .py(px(4.0))
+        .px(sp(BOX_PADDING_X))
+        .py(sp(4.0))
         .bg(colors::surface())
         .border_1()
         .border_color(colors::border())
-        .rounded(px(BOX_RADIUS))
+        .rounded(sp(BOX_RADIUS))
         .child(content)
 }
 
@@ -108,7 +129,7 @@ fn engine_path_box() -> impl IntoElement {
     let Some(path) = tasks::engine_path() else {
         return info_box(
             text("未找到——将引擎放入应用同目录后重启（或重装）")
-                .text_size(px(parts::BODY_SIZE))
+                .text_size(st(parts::BODY_SIZE))
                 .text_color(colors::danger()),
         )
         .into_element();
@@ -116,13 +137,15 @@ fn engine_path_box() -> impl IntoElement {
     let shown = path.to_string_lossy().into_owned();
     info_box(
         view()
+            .flex_1()
+            .min_w(px(0.0))
             .flex_row()
             .items_center()
-            .gap(px(6.0))
+            .gap(sp(6.0))
             .child(
                 text(shown.clone())
                     .font_family(crate::assets::MONO)
-                    .text_size(px(parts::BODY_SIZE))
+                    .text_size(st(parts::BODY_SIZE))
                     .flex_1()
                     .min_w(px(0.0)),
             )
@@ -137,7 +160,7 @@ fn repo_link() -> impl IntoElement {
         .variant(ButtonVariant::Link)
         .on_press(move |_: &_| open_repo())
         .active(|s| s.text_color(colors::accent_pressed()))
-        .child(text(parts::REPO_URL.trim_start_matches("https://")).text_size(px(parts::BODY_SIZE)))
+        .child(text(parts::REPO_URL.trim_start_matches("https://")).text_size(st(parts::BODY_SIZE)))
 }
 
 /// 在浏览器里打开开源仓库

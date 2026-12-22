@@ -13,6 +13,7 @@ pub mod burncmd;
 pub mod compresscmd;
 pub mod convertcmd;
 pub mod crypto;
+pub mod ebookcmd;
 pub mod ffmpegcmd;
 pub mod filecmd;
 pub mod hash;
@@ -22,6 +23,7 @@ pub mod mediacmd;
 pub mod mediaextras;
 pub mod officecmd;
 pub mod pdfcmd;
+pub mod renamecmd;
 pub mod skill;
 #[cfg(test)]
 mod testutil;
@@ -69,6 +71,8 @@ pub fn dispatch(command_path: &str, command_args: &[String], hooks: &mut Hooks) 
         "ffmpeg" => ffmpegcmd::run_ffmpeg(command_args),
         "office" => officecmd::run_office(command_args, hooks),
         "burn" => burncmd::run_burn(command_args, hooks),
+        "ebook" => ebookcmd::run_ebook(command_args, hooks),
+        "rename" => renamecmd::run_rename(command_args, hooks),
         // 命令目录里有的命令上面都有；这条只挡「目录里加了、实现忘了写」
         _ => Outcome::error(format!("这个命令还没有 Rust 实现：{command_path}")),
     }

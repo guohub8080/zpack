@@ -196,9 +196,87 @@ impl<W: Write + Seek> ZipStore<W> {
         })
     }
 
+    /// 一次性写完已知全部元信息与数据的条目（局部头 + 载荷顺序写出，零 `seek` 回填）。
+    /// 供整条目在内存中压好的小文件使用：产出与 `begin_entry` + `write_data` + `end_entry`
+    /// 逐字节一致，但省掉每条 2 次 `lseek` 与 12 字节小回写
+    pub fn write_complete_entry(
+        &mut self,
+        meta: EntryMeta,
+        crc: u32,
+        uncompressed: u64,
+        data: &[u8],
+    ) -> io::Result<()> {
+        if meta.name.len() > MAX_UINT16 as usize {
+            return Err(io::Error::other(format!(
+                "条目名过长: {} 字节（zip 上限 {MAX_UINT16}）",
+                meta.name.len()
+            )));
+        }
+        let compressed = data.len() as u64;
+        let zip64 = uncompressed >= MAX_UINT32 || compressed >= MAX_UINT32;
+        let (dos_time, dos_date) = dos_time(meta.modified);
+        let mut extra: Vec<u8> = Vec::new();
+        if meta.encrypted {
+            extra.extend_from_slice(&aes_extra_field(meta.method));
+        }
+        if zip64 {
+            extra.extend_from_slice(&zip64_extra_fields(&[uncompressed, compressed]));
+        }
+        extra.extend_from_slice(&timestamp_field(meta.modified));
+
+        let mut header =
+            Vec::with_capacity((LOCAL_HEADER_LEN as usize) + meta.name.len() + extra.len());
+        put_u32(&mut header, LOCAL_HEADER_SIGNATURE);
+        put_u16(&mut header, meta.version_needed(zip64));
+        put_u16(&mut header, meta.flags());
+        put_u16(&mut header, meta.header_method());
+        put_u16(&mut header, dos_time);
+        put_u16(&mut header, dos_date);
+        put_u32(&mut header, crc);
+        put_u32(
+            &mut header,
+            if zip64 {
+                ZIP64_SENTINEL
+            } else {
+                compressed as u32
+            },
+        );
+        put_u32(
+            &mut header,
+            if zip64 {
+                ZIP64_SENTINEL
+            } else {
+                uncompressed as u32
+            },
+        );
+        put_u16(&mut header, meta.name.len() as u16);
+        put_u16(&mut header, extra.len() as u16);
+        header.extend_from_slice(&meta.name);
+        header.extend_from_slice(&extra);
+        let local_offset = self.position;
+        self.write_raw(&header)?;
+        if !data.is_empty() {
+            self.write_raw(data)?;
+        }
+        self.records.push(CentralRecord {
+            meta,
+            crc,
+            uncompressed,
+            compressed,
+            local_offset,
+        });
+        Ok(())
+    }
+
     /// 写局部头。`size_hint` 是预估的未压缩尺寸：到了 zip64 的尺寸线就预留 64 位字段
     /// （条目写完后按实际尺寸回填）
     pub fn begin_entry(&mut self, meta: EntryMeta, size_hint: u64) -> io::Result<EntrySlot> {
+        if meta.name.len() > MAX_UINT16 as usize {
+            return Err(io::Error::other(format!(
+                "条目名过长: {} 字节（zip 上限 {MAX_UINT16}）",
+                meta.name.len()
+            )));
+        }
         let zip64 = size_hint >= ZIP64_THRESHOLD;
         let (dos_time, dos_date) = dos_time(meta.modified);
         let mut extra: Vec<u8> = Vec::new();
@@ -241,7 +319,7 @@ impl<W: Write + Seek> ZipStore<W> {
     }
 
     /// 条目写完：回填 CRC 与真实尺寸，登记中央目录记录。
-    /// 没按 zip64 写、实际尺寸却超出 32 位：回填不进去，报错
+    /// 没按 zip64 写、实际尺寸却触及或超出 32 位哨兵值（`0xFFFF_FFFF`）：回填不进去，报错
     pub fn end_entry(
         &mut self,
         slot: EntrySlot,
@@ -249,7 +327,7 @@ impl<W: Write + Seek> ZipStore<W> {
         uncompressed: u64,
         compressed: u64,
     ) -> io::Result<()> {
-        if !slot.zip64 && (uncompressed > MAX_UINT32 || compressed > MAX_UINT32) {
+        if !slot.zip64 && (uncompressed >= MAX_UINT32 || compressed >= MAX_UINT32) {
             return Err(io::Error::other(format!(
                 "文件在压缩期间被改动，尺寸超出了 32 位范围: {}",
                 String::from_utf8_lossy(&slot.meta.name)
@@ -306,12 +384,18 @@ impl<W: Write + Seek> ZipStore<W> {
         Ok(())
     }
 
-    /// 写中央目录与 EOCD（条目多 / 尺寸大时带 zip64 记录），然后交回输出
+    /// 写中央目录与 EOCD（条目多 / 尺寸大时带 zip64 记录），批量攒缓冲落盘后交回输出
     pub fn finish(mut self) -> io::Result<W> {
         let central_start = self.position;
         let mut used_zip64 = false;
+        let mut central_batch = Vec::with_capacity(
+            self.records
+                .len()
+                .saturating_mul(CENTRAL_HEADER_LEN + 48)
+                .min(1 << 20),
+        );
         for record_idx in 0..self.records.len() {
-            let record = self.records[record_idx].clone();
+            let record = &self.records[record_idx];
             let needs_zip64 = record.uncompressed >= MAX_UINT32
                 || record.compressed >= MAX_UINT32
                 || record.local_offset >= MAX_UINT32;
@@ -354,30 +438,39 @@ impl<W: Write + Seek> ZipStore<W> {
             let external_attrs = ((UNIX_REGULAR_FILE | perm) << 16)
                 | if perm & 0o200 == 0 { DOS_READONLY } else { 0 };
 
-            let mut header = Vec::with_capacity(CENTRAL_HEADER_LEN + name.len() + extra.len());
-            put_u32(&mut header, CENTRAL_HEADER_SIGNATURE);
-            put_u16(&mut header, CREATOR_UNIX_HIGH | version_needed);
-            put_u16(&mut header, version_needed);
+            put_u32(&mut central_batch, CENTRAL_HEADER_SIGNATURE);
+            put_u16(&mut central_batch, CREATOR_UNIX_HIGH | version_needed);
+            put_u16(&mut central_batch, version_needed);
             put_u16(
-                &mut header,
+                &mut central_batch,
                 FLAG_UTF8 | if *encrypted { FLAG_ENCRYPTED } else { 0 },
             );
-            put_u16(&mut header, if *encrypted { METHOD_AES } else { *method });
-            put_u16(&mut header, dos_time);
-            put_u16(&mut header, dos_date);
-            put_u32(&mut header, record.crc);
-            put_u32(&mut header, record.compressed.min(MAX_UINT32) as u32);
-            put_u32(&mut header, record.uncompressed.min(MAX_UINT32) as u32);
-            put_u16(&mut header, name.len() as u16);
-            put_u16(&mut header, extra.len() as u16);
-            put_u16(&mut header, 0); // 条目注释长度
-            put_u16(&mut header, 0); // 起始磁盘号
-            put_u16(&mut header, 0); // 内部属性
-            put_u32(&mut header, external_attrs);
-            put_u32(&mut header, record.local_offset.min(MAX_UINT32) as u32);
-            header.extend_from_slice(name);
-            header.extend_from_slice(&extra);
-            self.write_raw(&header)?;
+            put_u16(&mut central_batch, if *encrypted { METHOD_AES } else { *method });
+            put_u16(&mut central_batch, dos_time);
+            put_u16(&mut central_batch, dos_date);
+            put_u32(&mut central_batch, record.crc);
+            put_u32(&mut central_batch, record.compressed.min(MAX_UINT32) as u32);
+            put_u32(
+                &mut central_batch,
+                record.uncompressed.min(MAX_UINT32) as u32,
+            );
+            put_u16(&mut central_batch, name.len() as u16);
+            put_u16(&mut central_batch, extra.len() as u16);
+            put_u16(&mut central_batch, 0); // 条目注释长度
+            put_u16(&mut central_batch, 0); // 起始磁盘号
+            put_u16(&mut central_batch, 0); // 内部属性
+            put_u32(&mut central_batch, external_attrs);
+            put_u32(&mut central_batch, record.local_offset.min(MAX_UINT32) as u32);
+            central_batch.extend_from_slice(name);
+            central_batch.extend_from_slice(&extra);
+            if central_batch.len() >= (1 << 20) {
+                self.write_raw(&central_batch)?;
+                central_batch.clear();
+            }
+        }
+        if !central_batch.is_empty() {
+            self.write_raw(&central_batch)?;
+            central_batch.clear();
         }
         let central_size = self.position - central_start;
         let entry_count = self.records.len() as u64;
@@ -388,7 +481,7 @@ impl<W: Write + Seek> ZipStore<W> {
             || central_start >= MAX_UINT32
         {
             let zip64_eocd_offset = self.position;
-            let mut zip64 = Vec::new();
+            let mut zip64 = Vec::with_capacity(76);
             put_u32(&mut zip64, ZIP64_EOCD_SIGNATURE);
             put_u64(&mut zip64, ZIP64_EOCD_PAYLOAD_LEN);
             put_u16(&mut zip64, VERSION_ZIP64); // 制作方版本
@@ -725,5 +818,79 @@ mod tests {
         let mut restored = Vec::new();
         entry.read_to_end(&mut restored).unwrap();
         assert_eq!(restored, b"small");
+    }
+
+    /// 回归：未预留 zip64 时精确等于 `0xFFFF_FFFF`（哨兵值）必须报错，防止局部头写哨兵却无 zip64 扩展；
+    /// 超过 65535 字节的条目名显式报错，不静默截断 u16
+    #[test]
+    fn rejects_exact_u32_max_without_zip64_and_oversized_name() {
+        let mut writer = ZipStore::new(Cursor::new(Vec::new()), b"").unwrap();
+        let slot = writer.begin_entry(meta("edge.bin", METHOD_STORE), 100).unwrap();
+        assert!(!slot.zip64);
+        let failure = writer
+            .end_entry(slot, 0, MAX_UINT32, 100)
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("超出了 32 位范围"), "{failure}");
+
+        let mut writer2 = ZipStore::new(Cursor::new(Vec::new()), b"").unwrap();
+        let slot2 = writer2.begin_entry(meta("edge2.bin", METHOD_STORE), 100).unwrap();
+        let failure2 = writer2
+            .end_entry(slot2, 0, 100, MAX_UINT32)
+            .unwrap_err()
+            .to_string();
+        assert!(failure2.contains("超出了 32 位范围"), "{failure2}");
+
+        let mut writer3 = ZipStore::new(Cursor::new(Vec::new()), b"").unwrap();
+        let mut huge_meta = meta("ok", METHOD_STORE);
+        huge_meta.name = vec![b'a'; (MAX_UINT16 as usize) + 1];
+        let name_err = writer3
+            .begin_entry(huge_meta, 0)
+            .unwrap_err()
+            .to_string();
+        assert!(name_err.contains("条目名过长"), "{name_err}");
+    }
+
+    /// 零 seek 完整条目写入：`write_complete_entry` 必须与 `begin_entry` + `write_data` + `end_entry` 逐字节一致
+    #[test]
+    fn write_complete_entry_is_byte_identical_to_begin_end() {
+        let payload = b"zero-seek buffered entry payload ".repeat(120);
+        let compressed = deflate(&payload);
+        let crc = super::super::deflate::chunk_crc(&payload);
+
+        let mut legacy = ZipStore::new(Cursor::new(Vec::new()), b"note").unwrap();
+        let slot1 = legacy
+            .begin_entry(meta("a.txt", METHOD_STORE), payload.len() as u64)
+            .unwrap();
+        legacy.write_data(&payload).unwrap();
+        legacy
+            .end_entry(slot1, crc, payload.len() as u64, payload.len() as u64)
+            .unwrap();
+        let slot2 = legacy
+            .begin_entry(meta("b.bin", METHOD_DEFLATE), payload.len() as u64)
+            .unwrap();
+        legacy.write_data(&compressed).unwrap();
+        legacy
+            .end_entry(slot2, crc, payload.len() as u64, compressed.len() as u64)
+            .unwrap();
+        let legacy_bytes = legacy.finish().unwrap().into_inner();
+
+        let mut fast = ZipStore::new(Cursor::new(Vec::new()), b"note").unwrap();
+        fast.write_complete_entry(
+            meta("a.txt", METHOD_STORE),
+            crc,
+            payload.len() as u64,
+            &payload,
+        )
+        .unwrap();
+        fast.write_complete_entry(
+            meta("b.bin", METHOD_DEFLATE),
+            crc,
+            payload.len() as u64,
+            &compressed,
+        )
+        .unwrap();
+        let fast_bytes = fast.finish().unwrap().into_inner();
+        assert_eq!(fast_bytes, legacy_bytes);
     }
 }

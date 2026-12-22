@@ -29,6 +29,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
 use rars::{
     Archive, ArchiveMember, ArchiveReadOptions, ArchiveReader, AttrSource, Error as RarError,
@@ -556,6 +557,11 @@ fn plan_rar_entries(
         entry.size = meta.unpacked_size;
         entry.compressed_size = meta.packed_size;
         entry.encrypted = meta.is_encrypted;
+        entry.modified = member
+            .times()
+            .ok()
+            .and_then(|times| times.modified)
+            .and_then(|stamp| SystemTime::try_from(stamp).ok());
 
         let entry_kind = match &kind {
             MemberKind::Directory => ContainerEntryKind::Dir,
@@ -684,6 +690,7 @@ impl Write for MemberTargetWriter {
             .map_err(|flush_err| self.path_error(&flush_err))?;
         if !self.reported {
             self.reported = true;
+            super::writeout::apply_modified_time(&self.target_file, self.entry.modified);
             (self.verified)(&self.entry);
         }
         Ok(())

@@ -14,6 +14,7 @@
 - **先读工单再动手**：存在活跃工单时，Worker 只修改当前工单 `writable_paths` 内文件，严禁越界修改本文件与只读规格；多 Worker 并行必须使用 `dev_temp/worktrees/<id>` 独立分支。
 - **验收全绿才算完成**：每个命令或行为必须在 `verify/` 有对应门禁用例（正常路径 + 退化输入 + 退出码），全绿才算交付。
 - **依赖准入**：静态链接优先、单文件裸机可跑、体积预算 ≤500MB，**零新增非系统动态依赖**（macOS `otool -L` 不得挂 `/opt/homebrew` 或系统外路径；Windows import 表仅系统出厂 DLL）；注意静态库许可证合规。
+- **跨平台 OS 路径纪律**：宿主文件系统路径与 `file://` URI 一律使用标准库 / 成熟路径库（Rust `Path`/`PathBuf`、TS/Node `node:path` / `node:url` / `vite` `normalizePath`、Python `pathlib.Path`），严禁手写 `/` 拼接、`\` 正则替换或 `strip_prefix("file://")`（归档条目名与 HTTP 路由等协议逻辑路径除外）；由 `exdevai` `no-manual-path-concat` 提交前硬拦截。
 - **命名规范**：变量/函数全语义命名，禁单字母（循环下标 `idx` 例外）；常量 `SCREAMING_SNAKE_CASE` + 行上注释；固定应用名引用契约层 `APP_NAME`。
 
 ## 3. exdevai 协作协议与常用命令
