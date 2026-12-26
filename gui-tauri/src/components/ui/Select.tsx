@@ -1,6 +1,6 @@
-import { Check, ChevronDown } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { Select as BaseSelect } from "@base-ui/react/select";
+import { Check, ChevronsUpDown } from "lucide-react";
+import { useMemo } from "react";
 import { cn } from "@/lib/cn";
 
 export interface SelectOption<T extends string = string> {
@@ -31,19 +31,18 @@ interface SelectProps<T extends string = string> {
   className?: string;
 }
 
-interface PopoverCoords {
-  left: number;
-  top: number;
-  minWidth: number;
-  maxHeight: number;
-  placement: "bottom" | "top";
+const EMPTY_OPTION_SENTINEL = "__zpack_empty_select_option__";
+
+function encodeOptionValue(rawValue: string): string {
+  return rawValue === "" ? EMPTY_OPTION_SENTINEL : rawValue;
+}
+
+function decodeOptionValue<T extends string>(encodedValue: string): T {
+  return (encodedValue === EMPTY_OPTION_SENTINEL ? "" : encodedValue) as T;
 }
 
 /**
- * 精致桌面端自定义下拉选择框（替代生硬的 Windows WebView2 原生 `<select>`）：
- * - Portal 挂到 `document.body`，绝不被折叠卡或 `overflow-hidden` 裁切；
- * - 圆角磨砂浮层、平滑弹入、靠近窗口底部自动向上翻转、完整支持键盘 ↑/↓/Enter/Esc；
- * - 支持独立框（`default`）与输入框尾缀连体（`attached`）两种形态。
+ * `@base-ui/react/select` + `coss ui` 官方默认初始样式的下拉框。
  */
 export function Select<T extends string = string>({
   value,
@@ -58,278 +57,107 @@ export function Select<T extends string = string>({
   ariaLabel,
   className,
 }: SelectProps<T>) {
-  const [open, setOpen] = useState(false);
-  const [activeIndex, setActiveIndex] = useState<number>(-1);
-  const [coords, setCoords] = useState<PopoverCoords | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
+  const selectedOption = useMemo(
+    () => options.find((item) => item.value === value) ?? null,
+    [options, value],
+  );
 
-  const selectedIndex = options.findIndex((item) => item.value === value);
-  const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : null;
+  const items = useMemo(
+    () =>
+      options.map((item) => ({
+        value: encodeOptionValue(item.value),
+        label: item.triggerLabel ?? item.label,
+      })),
+    [options],
+  );
 
-  const updateCoords = useCallback(() => {
-    const trigger = triggerRef.current;
-    if (!trigger) {
-      return;
-    }
-    const rect = trigger.getBoundingClientRect();
-    const margin = 10;
-    const gap = 5;
-    const estimatedHeight = Math.min(280, options.length * 32 + 12);
-    const measuredHeight = menuRef.current?.getBoundingClientRect().height ?? estimatedHeight;
-    const measuredWidth = menuRef.current?.getBoundingClientRect().width;
-    const targetMinWidth = Math.max(rect.width, minMenuWidth);
-    const panelWidth = measuredWidth ? Math.max(measuredWidth, targetMinWidth) : targetMinWidth;
-
-    const spaceBelow = window.innerHeight - rect.bottom - margin;
-    const spaceAbove = rect.top - margin;
-    const openUp = spaceBelow < measuredHeight && spaceAbove > spaceBelow;
-
-    const top = openUp
-      ? Math.max(margin, rect.top - measuredHeight - gap)
-      : Math.min(window.innerHeight - measuredHeight - margin, rect.bottom + gap);
-
-    const rawLeft = align === "end" ? rect.right - panelWidth : rect.left;
-    const left = Math.max(margin, Math.min(rawLeft, window.innerWidth - panelWidth - margin));
-
-    setCoords({
-      left,
-      top,
-      minWidth: targetMinWidth,
-      maxHeight: Math.max(120, Math.min(280, (openUp ? spaceAbove : spaceBelow) - gap)),
-      placement: openUp ? "top" : "bottom",
-    });
-  }, [align, minMenuWidth, options.length]);
-
-  useLayoutEffect(() => {
-    if (!open) {
-      setCoords(null);
-      return;
-    }
-    updateCoords();
-    // 首帧菜单挂载后按真实尺寸再精校一次，防止向上翻转或右对齐偏移
-    const frame = window.requestAnimationFrame(updateCoords);
-    return () => window.cancelAnimationFrame(frame);
-  }, [open, updateCoords]);
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-    setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);
-
-    const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) {
-        return;
-      }
-      setOpen(false);
-    };
-    const handleScroll = (event: Event) => {
-      if (menuRef.current?.contains(event.target as Node)) {
-        return;
-      }
-      updateCoords();
-    };
-    const handleResize = () => updateCoords();
-    const handleBlur = () => setOpen(false);
-
-    window.addEventListener("pointerdown", handlePointerDown, true);
-    window.addEventListener("scroll", handleScroll, true);
-    window.addEventListener("resize", handleResize);
-    window.addEventListener("blur", handleBlur);
-    return () => {
-      window.removeEventListener("pointerdown", handlePointerDown, true);
-      window.removeEventListener("scroll", handleScroll, true);
-      window.removeEventListener("resize", handleResize);
-      window.removeEventListener("blur", handleBlur);
-    };
-  }, [open, selectedIndex, updateCoords]);
-
-  const moveActive = (delta: 1 | -1) => {
-    if (options.length === 0) {
-      return;
-    }
-    let next = activeIndex;
-    for (let step = 0; step < options.length; step += 1) {
-      next = (next + delta + options.length) % options.length;
-      if (!options[next].disabled) {
-        setActiveIndex(next);
-        return;
-      }
-    }
-  };
-
-  const commitOption = (option: SelectOption<T>) => {
-    if (option.disabled) {
-      return;
-    }
-    onChange(option.value);
-    setOpen(false);
-    triggerRef.current?.focus();
-  };
-
-  const handleKeyDown = (event: React.KeyboardEvent) => {
-    if (disabled) {
-      return;
-    }
-    if (!open) {
-      if (
-        event.key === "ArrowDown" ||
-        event.key === "ArrowUp" ||
-        event.key === "Enter" ||
-        event.key === " "
-      ) {
-        event.preventDefault();
-        setOpen(true);
-      }
-      return;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      setOpen(false);
-      triggerRef.current?.focus();
-    } else if (event.key === "Tab") {
-      setOpen(false);
-    } else if (event.key === "ArrowDown") {
-      event.preventDefault();
-      moveActive(1);
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      moveActive(-1);
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      const firstEnabled = options.findIndex((item) => !item.disabled);
-      if (firstEnabled >= 0) {
-        setActiveIndex(firstEnabled);
-      }
-    } else if (event.key === "End") {
-      event.preventDefault();
-      for (let idx = options.length - 1; idx >= 0; idx -= 1) {
-        if (!options[idx].disabled) {
-          setActiveIndex(idx);
-          break;
-        }
-      }
-    } else if (event.key === "Enter" || event.key === " ") {
-      event.preventDefault();
-      const chosen = options[activeIndex];
-      if (chosen && !chosen.disabled) {
-        commitOption(chosen);
-      }
-    }
-  };
-
+  const encodedSelectedValue = selectedOption ? encodeOptionValue(selectedOption.value) : null;
   const triggerText = selectedOption
     ? (selectedOption.triggerLabel ?? selectedOption.label)
     : placeholder;
 
   return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded={open}
+    <BaseSelect.Root
+      items={items}
+      modal={false}
+      disabled={disabled}
+      value={encodedSelectedValue}
+      onValueChange={(nextEncoded) => {
+        if (typeof nextEncoded === "string") {
+          onChange(decodeOptionValue<T>(nextEncoded));
+        }
+      }}
+    >
+      <BaseSelect.Trigger
         aria-label={ariaLabel}
-        disabled={disabled}
-        onClick={() => !disabled && setOpen((prev) => !prev)}
-        onKeyDown={handleKeyDown}
         className={cn(
-          "inline-flex items-center justify-between gap-2 text-left transition-all duration-120 focus:outline-none disabled:cursor-not-allowed disabled:opacity-55",
+          "group/select relative inline-flex cursor-pointer items-center justify-between gap-2 text-left transition-shadow select-none outline-none before:pointer-events-none before:absolute before:inset-0 data-[disabled]:pointer-events-none data-[disabled]:opacity-64",
           variant === "attached"
-            ? cn(
-                "h-8.5 shrink-0 border-l border-[var(--border)] px-2.5 text-[12.5px] font-medium text-[var(--foreground)]",
-                open
-                  ? "bg-[var(--surface-hover)] text-[var(--primary)]"
-                  : "bg-[var(--surface-hover)]/45 hover:bg-[var(--surface-hover)]",
-              )
-            : cn(
-                "h-8.5 rounded-lg border bg-[var(--surface)] px-3 text-[13px] text-[var(--foreground)]",
-                open
-                  ? "border-[var(--primary)] ring-2 ring-[color-mix(in_srgb,var(--primary)_16%,transparent)]"
-                  : "border-[var(--border)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]/45",
-              ),
+            ? "h-8.5 shrink-0 border-l border-[var(--border)] bg-[var(--surface-hover)]/45 px-2.5 text-[12.5px] font-medium text-[var(--foreground)] hover:bg-[var(--surface-hover)] focus-visible:bg-[var(--surface-hover)] focus-visible:text-[var(--primary)] data-[popup-open]:bg-[var(--surface-hover)] data-[popup-open]:text-[var(--primary)]"
+            : "h-8.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] not-dark:bg-clip-padding px-3 text-[13px] text-[var(--foreground)] shadow-xs/5 before:rounded-[7px] not-data-[disabled]:not-focus-visible:not-data-[popup-open]:before:shadow-[0_1px_rgba(0,0,0,0.04)] focus-visible:border-[var(--primary)] focus-visible:shadow-none focus-visible:ring-[3px] focus-visible:ring-[var(--ring)] data-[popup-open]:border-[var(--primary)] data-[popup-open]:shadow-none data-[popup-open]:ring-[3px] data-[popup-open]:ring-[var(--ring)] dark:bg-[var(--surface-hover)]/40 dark:not-data-[disabled]:not-focus-visible:not-data-[popup-open]:before:shadow-[0_-1px_rgba(255,255,255,0.06)]",
           mono && "font-mono",
           className,
         )}
       >
-        <span className={cn("truncate", !selectedOption && "text-[var(--muted-foreground)]")}>
-          {triggerText}
-        </span>
-        <ChevronDown
-          className={cn(
-            "h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)] transition-transform duration-150",
-            open && "rotate-180 text-[var(--primary)]",
-          )}
-        />
-      </button>
+        <BaseSelect.Value
+          className={cn("truncate", !selectedOption && "text-[var(--muted-foreground)]/72")}
+        >
+          {() => triggerText}
+        </BaseSelect.Value>
+        <BaseSelect.Icon className="-me-0.5 inline-flex shrink-0 items-center">
+          <ChevronsUpDown className="size-3.75 shrink-0 opacity-75" />
+        </BaseSelect.Icon>
+      </BaseSelect.Trigger>
 
-      {open &&
-        coords &&
-        createPortal(
-          <div
-            ref={menuRef}
-            role="listbox"
-            aria-label={ariaLabel}
+      <BaseSelect.Portal>
+        <BaseSelect.Positioner
+          align={align}
+          sideOffset={4}
+          collisionPadding={10}
+          alignItemWithTrigger={false}
+          className="z-50 select-none outline-none"
+        >
+          <BaseSelect.Popup
             style={{
-              left: `${coords.left}px`,
-              top: `${coords.top}px`,
-              minWidth: `${coords.minWidth}px`,
-              maxHeight: `${coords.maxHeight}px`,
+              minWidth: `max(var(--anchor-width), ${minMenuWidth}px)`,
             }}
-            className={cn(
-              "animate-popover-in fixed z-[100] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1 shadow-[0_12px_32px_rgba(15,23,42,0.18),0_2px_6px_rgba(15,23,42,0.08)] select-none dark:shadow-[0_16px_40px_rgba(0,0,0,0.55)]",
-              coords.placement === "top" ? "origin-bottom" : "origin-top",
-            )}
+            className="relative origin-[var(--transform-origin)] overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface)] not-dark:bg-clip-padding shadow-lg/8 outline-none transition-[transform,scale,opacity] duration-150 ease-out before:pointer-events-none before:absolute before:inset-0 before:rounded-[7px] before:shadow-[0_1px_rgba(0,0,0,0.04)] data-[ending-style]:scale-98 data-[ending-style]:opacity-0 data-[instant]:transition-none data-[starting-style]:scale-98 data-[starting-style]:opacity-0 dark:shadow-[var(--shadow-popup)] dark:before:shadow-[0_-1px_rgba(255,255,255,0.06)]"
           >
-            {options.map((option, idx) => {
-              const isSelected = option.value === value;
-              const isHighlighted = idx === activeIndex;
-              return (
-                <button
-                  key={option.value}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  disabled={option.disabled}
-                  onMouseEnter={() => !option.disabled && setActiveIndex(idx)}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => commitOption(option)}
-                  className={cn(
-                    "flex w-full items-center justify-between gap-3 rounded-lg px-2 py-1.5 text-left text-[12.5px] transition-colors duration-100 disabled:cursor-not-allowed disabled:opacity-45",
-                    isSelected
-                      ? "bg-[color-mix(in_srgb,var(--primary)_11%,transparent)] font-medium text-[var(--primary)]"
-                      : isHighlighted
-                        ? "bg-[var(--surface-hover)] text-[var(--foreground)]"
-                        : "text-[var(--foreground)] hover:bg-[var(--surface-hover)]",
-                  )}
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                      {isSelected && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
-                    </span>
-                    <span className={cn("truncate", mono && "font-mono")}>{option.label}</span>
-                  </span>
-                  {option.hint && (
-                    <span
-                      className={cn(
-                        "shrink-0 text-[11px] tabular-nums",
-                        isSelected
-                          ? "text-[var(--primary)]/80"
-                          : "text-[var(--muted-foreground)]",
-                      )}
+            <BaseSelect.List className="max-h-[min(280px,var(--available-height))] overflow-y-auto p-1 outline-none">
+              {options.map((option) => {
+                const encodedVal = encodeOptionValue(option.value);
+                return (
+                  <BaseSelect.Item
+                    key={encodedVal}
+                    value={encodedVal}
+                    label={option.label}
+                    disabled={option.disabled}
+                    className="group/item flex w-full cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left text-[12.5px] text-[var(--foreground)] transition-colors select-none outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-64 data-[highlighted]:bg-[var(--primary)] data-[highlighted]:text-[var(--primary-foreground)] data-[selected]:font-medium"
+                  >
+                    <BaseSelect.ItemText
+                      className={cn("min-w-0 flex-1 truncate", mono && "font-mono")}
                     >
-                      {option.hint}
+                      {option.label}
+                    </BaseSelect.ItemText>
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      {option.hint && (
+                        <span className="text-[11px] text-[var(--muted-foreground)] tabular-nums transition-colors group-data-[highlighted]/item:text-[var(--primary-foreground)]/82">
+                          {option.hint}
+                        </span>
+                      )}
+                      <span className="flex size-3.75 shrink-0 items-center justify-center">
+                        <BaseSelect.ItemIndicator className="inline-flex items-center justify-center text-[var(--primary)] transition-colors group-data-[highlighted]/item:text-[var(--primary-foreground)]">
+                          <Check className="size-3.5 stroke-[2.4]" />
+                        </BaseSelect.ItemIndicator>
+                      </span>
                     </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>,
-          document.body,
-        )}
-    </>
+                  </BaseSelect.Item>
+                );
+              })}
+            </BaseSelect.List>
+          </BaseSelect.Popup>
+        </BaseSelect.Positioner>
+      </BaseSelect.Portal>
+    </BaseSelect.Root>
   );
 }

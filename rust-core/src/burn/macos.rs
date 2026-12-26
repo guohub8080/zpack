@@ -273,12 +273,11 @@ pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
     if job.flags.no_eject {
         command.arg("-noeject");
     }
-    // --device 0 是系统的默认刻录机，hdiutil 自己挑；点名别的刻录机要它的 IORegistry 路径
-    if job.device.index > 0 {
-        if job.device.selector.is_empty() {
-            return Err(NO_DEVICE_PATH.to_string());
-        }
+    // 多刻录机共存时，哪怕选的是第 0 台也要显式传 IORegistry 路径，防止 hdiutil 擅自跳到另一台有空白盘的光驱
+    if !job.device.selector.is_empty() {
         command.arg("-device").arg(&job.device.selector);
+    } else if job.device.index > 0 {
+        return Err(NO_DEVICE_PATH.to_string());
     }
     let output = run_logged(&mut command, log)?;
     if output.exit_code != 0 {
@@ -288,12 +287,10 @@ pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
 }
 
 /// 擦除可擦写介质（快速擦除：一两分钟，让盘看起来是空的）。drutil 的 -drive 是 1 起的序号，
-/// 排在框架的刻录机清单里的第几个——和这里枚举的顺序同源
+/// 排在框架的刻录机清单里的第几个——和这里枚举的顺序同源；多台刻录机共存时第 1 台也显式点名
 fn erase(device: &BurnDevice, log: &Log) -> Result<(), String> {
     let mut command = Command::new("drutil");
-    if device.index > 0 {
-        command.arg("-drive").arg((device.index + 1).to_string());
-    }
+    command.arg("-drive").arg((device.index + 1).to_string());
     command.args(["erase", "quick"]);
     let output = run_logged(&mut command, log)?;
     if output.exit_code != 0 {

@@ -7,9 +7,11 @@ import {
   GripVertical,
   Loader2,
   RefreshCw,
+  ShieldCheck,
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/Button";
+import { SurfaceCard } from "@/components/ui/Card";
 import { FilePickActions } from "@/components/ui/FilePickActions";
 import { PageContainer } from "@/components/ui/PageContainer";
 import {
@@ -23,10 +25,11 @@ import { useApp, type OfficeWorkMode } from "@/context/AppContext";
 import { computeNamedOutput, pickFiles, resolveParentDir } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 import { displayLeafName, displayStem } from "@/lib/format";
+import { extractFileExtension } from "@/lib/mediaSpec";
 import { OFFICE_DIALOG_FILTERS, OFFICE_TO_PDF_DIALOG_FILTERS } from "@/lib/pdfSpec";
 import type { OfficeEngine } from "@/types/app";
 
-type OfficeFamily = "doc" | "xls" | "ppt";
+type OfficeFamily = "doc" | "xls" | "ppt" | "ofd";
 
 function resolveOfficeFamily(
   path: string,
@@ -35,33 +38,44 @@ function resolveOfficeFamily(
   family: OfficeFamily;
   sourceExt: string;
   targetExt: ".docx" | ".xlsx" | ".pptx" | ".pdf";
+  builtinDirect: boolean;
 } | null {
-  const leaf = displayLeafName(path);
-  const dotIdx = leaf.lastIndexOf(".");
-  if (dotIdx < 0) {
+  const ext = extractFileExtension(path).replace(/^\./, "").toLowerCase();
+  if (!ext) {
     return null;
   }
-  const ext = leaf.slice(dotIdx + 1).toLowerCase();
   if (mode === "to-pdf") {
+    if (ext === "ofd") {
+      return { family: "ofd", sourceExt: "OFD", targetExt: ".pdf", builtinDirect: true };
+    }
     if (["doc", "docx", "wps", "rtf", "odt"].includes(ext)) {
-      return { family: "doc", sourceExt: ext.toUpperCase(), targetExt: ".pdf" };
+      return { family: "doc", sourceExt: ext.toUpperCase(), targetExt: ".pdf", builtinDirect: false };
     }
     if (["xls", "xlsx", "et", "ods"].includes(ext)) {
-      return { family: "xls", sourceExt: ext.toUpperCase(), targetExt: ".pdf" };
+      return { family: "xls", sourceExt: ext.toUpperCase(), targetExt: ".pdf", builtinDirect: false };
     }
     if (["ppt", "pptx", "dps", "odp"].includes(ext)) {
-      return { family: "ppt", sourceExt: ext.toUpperCase(), targetExt: ".pdf" };
+      return { family: "ppt", sourceExt: ext.toUpperCase(), targetExt: ".pdf", builtinDirect: false };
     }
     return null;
   }
   if (ext === "doc" || ext === "wps") {
-    return { family: "doc", sourceExt: ext.toUpperCase(), targetExt: ".docx" };
+    return { family: "doc", sourceExt: ext.toUpperCase(), targetExt: ".docx", builtinDirect: false };
+  }
+  if (["docm", "dotx", "dotm"].includes(ext)) {
+    return { family: "doc", sourceExt: ext.toUpperCase(), targetExt: ".docx", builtinDirect: true };
   }
   if (ext === "xls" || ext === "et") {
-    return { family: "xls", sourceExt: ext.toUpperCase(), targetExt: ".xlsx" };
+    return { family: "xls", sourceExt: ext.toUpperCase(), targetExt: ".xlsx", builtinDirect: false };
+  }
+  if (["xlsm", "xltx", "xltm"].includes(ext)) {
+    return { family: "xls", sourceExt: ext.toUpperCase(), targetExt: ".xlsx", builtinDirect: true };
   }
   if (ext === "ppt" || ext === "dps") {
-    return { family: "ppt", sourceExt: ext.toUpperCase(), targetExt: ".pptx" };
+    return { family: "ppt", sourceExt: ext.toUpperCase(), targetExt: ".pptx", builtinDirect: false };
+  }
+  if (["pptm", "ppsx", "potx", "potm", "ppsm"].includes(ext)) {
+    return { family: "ppt", sourceExt: ext.toUpperCase(), targetExt: ".pptx", builtinDirect: true };
   }
   return null;
 }
@@ -71,6 +85,9 @@ function engineServesFamily(
   family: OfficeFamily | null,
   mode: OfficeWorkMode,
 ): boolean {
+  if (family === "ofd") {
+    return false;
+  }
   if (mode === "to-pdf" && engine.engine === "builtin") {
     return false;
   }
@@ -277,10 +294,12 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
     updateSlot({ sourcePath: "", sourceSize: null, outDirOverride: "" });
   };
 
+  const isBuiltinDirect = formatInfo?.builtinDirect === true;
+
   const canConvert =
     Boolean(slot.sourcePath) &&
     formatInfo !== null &&
-    effectivePriority.length > 0 &&
+    (isBuiltinDirect || effectivePriority.length > 0) &&
     !submitting;
 
   const handleStartConvert = async () => {
@@ -303,9 +322,10 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
           ? ["office", "to-pdf", slot.sourcePath, outputPath]
           : ["office", "convert", slot.sourcePath, outputPath];
       const onlyBuiltin =
-        mode === "upgrade" &&
-        effectivePriority.length === 1 &&
-        effectivePriority[0] === "builtin";
+        isBuiltinDirect ||
+        (mode === "upgrade" &&
+          effectivePriority.length === 1 &&
+          effectivePriority[0] === "builtin");
       if (!onlyBuiltin && effectivePriority.length > 0) {
         args.push("--engine-priority", effectivePriority.join(","));
       }
@@ -328,13 +348,13 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
       <EmptyDropHero
         title={
           mode === "to-pdf"
-            ? "拖入 Office / WPS 文档导出为 PDF"
-            : "拖入旧版文档转为新版格式"
+            ? "拖入 Office / WPS / OFD 文档导出为 PDF"
+            : "拖入旧版或带宏/模板文档转为标准新版"
         }
         description={
           mode === "to-pdf"
-            ? "支持 Word (.doc/.docx/.wps/.rtf/.odt) · Excel (.xls/.xlsx/.et/.ods) · PPT (.ppt/.pptx/.dps/.odp) 一键导出 PDF"
-            : "DOC / WPS → DOCX · XLS / ET → XLSX · PPT / DPS → PPTX，支持内置引擎与本机 Office / WPS / LibreOffice 级联回退"
+            ? "内置零套件 OFD 电子发票转矢量 PDF（含印章与可选中文本），并支持 Word / Excel / PPT / ODF 调用本机套件导出 PDF"
+            : "DOC/WPS/DOCM/DOTX → DOCX · XLS/ET/XLSM/XLTX → XLSX · PPT/DPS/PPTM/PPSX → PPTX（内置去宏引擎 + 本机套件级联回退）"
         }
         fileLabel="选择文档…"
         onPickFiles={handlePickDocument}
@@ -358,8 +378,8 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
             <span className="inline-flex items-center gap-1 rounded-full bg-[var(--danger-hover)] px-2 py-0.5 text-[11px] font-medium text-[var(--danger)]">
               <AlertCircle className="h-3 w-3" />
               {mode === "to-pdf"
-                ? "不支持该格式（需 Office / WPS / ODF 文档）"
-                : "仅支持旧版格式（DOC / WPS / XLS / ET / PPT / DPS）"}
+                ? "不支持该格式（需 OFD / Office / WPS / ODF 文档）"
+                : "不支持该格式（需旧版或带宏/模板 Office 文档）"}
             </span>
           )}
         </div>
@@ -378,7 +398,24 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
         />
       </div>
 
-      {/* 转换引擎优先级（上下全宽结构，支持 Pointer 实时拖拽与上下箭头调序） */}
+      {/* 转换引擎：OFD 与 OOXML 宏/模板走纯 Rust 内置直通，其余格式支持拖拽排序本机套件优先级 */}
+      {isBuiltinDirect ? (
+        <SurfaceCard className="mt-5 flex items-start gap-2.5 px-3.5 py-3 text-[12.5px]">
+          <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[var(--primary)]" />
+          <div className="space-y-0.5">
+            <div className="font-medium text-[var(--foreground)]">
+              {formatInfo?.family === "ofd"
+                ? "内置 OFD 矢量与印章引擎（零外部套件依赖）"
+                : "内置 OOXML 宏剥离与规范化引擎（零外部套件依赖）"}
+            </div>
+            <div className="text-[11.5px] text-[var(--muted-foreground)]">
+              {formatInfo?.family === "ofd"
+                ? "纯本地解析 GB/T 33190 页面路径、电子签章与文字层，直接输出可复制中文文本的矢量 PDF。"
+                : "纯本地剥离 vbaProject.bin 宏工程并重写标准 Content-Type，无需安装任何办公软件即可秒转。"}
+            </div>
+          </div>
+        </SurfaceCard>
+      ) : (
       <section className="mt-5">
         <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
           <div className="flex flex-wrap items-baseline gap-2">
@@ -603,10 +640,11 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
           )}
         </div>
       </section>
+      )}
 
       {/* 输出位置 */}
       <div className="mt-4">
-        <OpenSettingRow label="输出位置" hint="留空保存在原文档同目录" alignTop>
+        <OpenSettingRow label="输出位置" hint="默认同目录" alignTop>
           <OutputDirField
             value={slot.outDirOverride}
             onChange={(outDirOverride) => updateSlot({ outDirOverride })}
@@ -629,7 +667,7 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
         >
           {!formatInfo
             ? "不支持的文件格式"
-            : effectivePriority.length === 0
+            : !isBuiltinDirect && effectivePriority.length === 0
               ? "请至少勾选 1 个可用引擎"
               : mode === "to-pdf"
                 ? "导出为 PDF"

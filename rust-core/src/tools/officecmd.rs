@@ -17,7 +17,7 @@ use crate::contract::json::Json;
 use crate::office::{self, ConvertResult, Engine, Pick};
 
 /// `zpack office` 后面跟的不是已知子命令时的用法
-const USAGE: &str = "用法: office convert <输入> <输出> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]\n       office to-pdf <输入> <输出.pdf> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]\n       office detect（探测本机装了哪些转换引擎）\n全格式矩阵：doc/wps→docx、xls/et→xlsx、ppt/dps→pptx（族匹配强制，跨族拒绝）；to-pdf 支持 Word/Excel/PPT/WPS/ODF 全家族导出 PDF\n.wps/.et/.dps = 现代 WPS 文件（MS 格式同构，魔数识别）；--try-* / --engine-priority = 本机套件后台转换";
+const USAGE: &str = "用法: office convert <输入> <输出> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]\n       office to-pdf <输入> <输出.pdf> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]\n       office extract-image <输入> [输出目录] [--min-size 5KB] [--keep-duplicates] [--password PDF密码]\n       office detect（探测本机装了哪些转换引擎）\n全格式矩阵：doc/wps→docx、xls/et→xlsx、ppt/dps→pptx（族匹配强制，跨族拒绝）；to-pdf 支持 Word/Excel/PPT/WPS/ODF 全家族导出 PDF\n.wps/.et/.dps = 现代 WPS 文件（MS 格式同构，魔数识别）；--try-* / --engine-priority = 本机套件后台转换";
 
 /// `office to-pdf` 的位置参数不是两个时的用法
 const TO_PDF_USAGE: &str = "用法: office to-pdf <输入> <输出.pdf> [--try-msoffice|--try-wps|--try-libreoffice] [--engine-priority <列表>] [--libreoffice-path <路径>]";
@@ -40,7 +40,7 @@ const ENGINE_PRIORITY_MISSING: &str =
 /// 既给了优先级列表、又点了 `--try-*`
 const ENGINE_PRIORITY_EXCLUSIVE: &str = "--engine-priority 与 --try-msoffice / --try-wps / --try-libreoffice 不能同时给（--try-msoffice 即 --engine-priority msoffice）";
 
-/// `zpack office <convert | to-pdf | detect> [参数]`
+/// `zpack office <convert | to-pdf | detect | sheet | extract | extract-image | clean | ofd | font> [参数]`
 pub fn run_office(command_args: &[String], hooks: &Hooks) -> Outcome {
     let subcommand = args::first_positional(command_args).unwrap_or_default();
     let rest_args = args::rest_after_positional(command_args, &subcommand);
@@ -48,7 +48,589 @@ pub fn run_office(command_args: &[String], hooks: &Hooks) -> Outcome {
         "convert" => run_convert(&rest_args, hooks, false),
         "to-pdf" => run_convert(&rest_args, hooks, true),
         "detect" => Outcome::success_json(&detect_json()),
+        "sheet" => run_sheet(&rest_args),
+        "extract" => run_extract(&rest_args),
+        "extract-image" | "extract-images" | "images" => {
+            run_office_images_for("office", &rest_args, hooks)
+        }
+        "clean" => run_clean(&rest_args, hooks),
+        "ofd" => run_ofd(&rest_args),
+        "font" => run_font(&rest_args),
         _ => Outcome::error(USAGE),
+    }
+}
+
+/// `zpack office extract-image` / `zpack pdf extract-image`：提取 Office / PDF 内嵌原图到目录（支持最小体积过滤与去重）
+pub(crate) fn run_office_images_for(
+    family_cmd: &str,
+    command_args: &[String],
+    hooks: &Hooks,
+) -> Outcome {
+    let images_usage = if family_cmd == "pdf" {
+        "用法: pdf extract-image <输入.pdf> [输出目录] [--output-dir 目录] [--min-size 5KB] [--min-kb 5] [--keep-duplicates] [--password 密码]"
+    } else {
+        "用法: office extract-image <输入.pdf|docx|xlsx|pptx|doc|wps|xls|et|ppt|dps|odt|ods|odp|ofd> [输出目录] [--output-dir 目录] [--min-size 5KB] [--min-kb 5] [--keep-duplicates] [--password PDF密码]"
+    };
+    let mut positional: Vec<String> = Vec::new();
+    let mut output_dir_flag = String::new();
+    let mut options = office::images::ExtractImagesOptions::default();
+    let mut idx = 0usize;
+    while idx < command_args.len() {
+        let arg = command_args[idx].as_str();
+        match arg {
+            "--output-dir" | "--output" | "-o" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--output-dir 缺少输出目录路径");
+                };
+                output_dir_flag = val.clone();
+                idx += 2;
+            }
+            "--min-size" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--min-size 缺少体积值（如 5KB / 10K / 1MB / 4096）");
+                };
+                match office::images::parse_size_bytes(val) {
+                    Ok(bytes) => options.min_size_bytes = bytes,
+                    Err(err) => return Outcome::error(err),
+                }
+                idx += 2;
+            }
+            "--min-kb" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--min-kb 缺少数值（单位 KiB，如 5 或 10）");
+                };
+                match val.trim().parse::<f64>() {
+                    Ok(kb) if kb.is_finite() && kb >= 0.0 => {
+                        options.min_size_bytes = (kb * 1024.0).round() as u64;
+                    }
+                    _ => {
+                        return Outcome::error(format!(
+                            "--min-kb 需 ≥ 0 的数值（单位 KB），收到: {val}"
+                        ));
+                    }
+                }
+                idx += 2;
+            }
+            "--password" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--password 缺少值（加密 PDF 的密码）");
+                };
+                options.password = val.clone();
+                idx += 2;
+            }
+            "--keep-duplicates" => {
+                options.keep_duplicates = true;
+                idx += 1;
+            }
+            _ if !arg.starts_with('-') => {
+                positional.push(arg.to_string());
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+
+    let (input_path, positional_out) = match positional.as_slice() {
+        [single] => (single.as_str(), ""),
+        [first, second] if output_dir_flag.is_empty() => (first.as_str(), second.as_str()),
+        _ => return Outcome::error(images_usage),
+    };
+    let abs_in = absolute(input_path);
+    let abs_out_dir = if !output_dir_flag.is_empty() {
+        absolute(&output_dir_flag)
+    } else if !positional_out.is_empty() {
+        absolute(positional_out)
+    } else {
+        let in_path = std::path::Path::new(&abs_in);
+        let parent = in_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let stem = in_path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("document");
+        parent
+            .join(format!("{stem}-images"))
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let log = |message: String| hooks.logf(message);
+    match office::images::extract_document_images(&abs_in, &abs_out_dir, &options, &log) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
+    }
+}
+
+/// `office sheet <输入> <输出> [--sheet <名或序号>] [--no-bom] [--array]`
+fn run_sheet(command_args: &[String]) -> Outcome {
+    const SHEET_USAGE: &str = "用法: office sheet <输入.xlsx|xls|ods|csv|tsv|json|md|docx|html> <输出.xlsx|ods|csv|tsv|json|md|html> [--sheet <表名或序号>] [--no-bom] [--array]";
+    let mut positional = Vec::new();
+    let mut options = office::sheet::SheetOptions::default();
+    let mut idx = 0usize;
+    while idx < command_args.len() {
+        let arg = command_args[idx].as_str();
+        match arg {
+            "--sheet" => match command_args.get(idx + 1) {
+                Some(val) if !val.starts_with('-') => {
+                    options.sheet_selector = val.clone();
+                    idx += 1;
+                }
+                _ => return Outcome::error("--sheet 需要工作表名称或序号（从 1 开始）"),
+            },
+            "--no-bom" => options.no_bom = true,
+            "--array" => options.json_array = true,
+            _ if !arg.starts_with('-') => positional.push(arg.to_string()),
+            _ => {}
+        }
+        idx += 1;
+    }
+    if positional.len() != 2 {
+        return Outcome::error(SHEET_USAGE);
+    }
+    let abs_in = absolute(&positional[0]);
+    let abs_out = absolute(&positional[1]);
+    match office::sheet::convert_sheet(&abs_in, &abs_out, &options) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
+    }
+}
+
+/// `office extract <输入> <输出.md|txt|html>`
+fn run_extract(command_args: &[String]) -> Outcome {
+    const EXTRACT_USAGE: &str =
+        "用法: office extract <输入.docx|doc|wps|pptx|ppt|dps|odt|odp|xlsx|xls|ods> <输出.md|txt|html>";
+    let positional: Vec<&String> = command_args
+        .iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    if positional.len() != 2 {
+        return Outcome::error(EXTRACT_USAGE);
+    }
+    let abs_in = absolute(positional[0]);
+    let abs_out = absolute(positional[1]);
+    match office::extract::extract_document(&abs_in, &abs_out) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
+    }
+}
+
+/// `office clean <输入.docm|dotx|xlsm|xltx|pptm|ppsx|potx> <输出.docx|xlsx|pptx>`
+fn run_clean(command_args: &[String], hooks: &Hooks) -> Outcome {
+    const CLEAN_USAGE: &str = "用法: office clean <输入.docm|dotx|dotm|xlsm|xltx|xltm|pptm|ppsx|potx> <输出.docx|xlsx|pptx>";
+    let positional: Vec<&String> = command_args
+        .iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    if positional.len() != 2 {
+        return Outcome::error(CLEAN_USAGE);
+    }
+    let abs_in = absolute(positional[0]);
+    let abs_out = absolute(positional[1]);
+    let log = |message: String| hooks.logf(message);
+    match office::ooxml::normalize_ooxml(&abs_in, &abs_out, &log) {
+        Ok((result, macros_removed)) => {
+            let mut fields = vec![
+                ("input", Json::str(result.input)),
+                ("output", Json::str(result.output)),
+                ("source_format", Json::str(result.source_format)),
+                ("target_format", Json::str(result.target_format)),
+                ("macros_removed", Json::Bool(macros_removed)),
+                (
+                    "size_bytes",
+                    Json::Int(i64::try_from(result.size_bytes).unwrap_or(i64::MAX)),
+                ),
+            ];
+            if let Some(engine_name) = result.engine {
+                fields.insert(2, ("engine", Json::str(engine_name)));
+            }
+            Outcome::success_json(&Json::object(fields))
+        }
+        Err(err) => Outcome::error(err),
+    }
+}
+
+/// `office ofd <输入.ofd> <输出.pdf|txt>`
+fn run_ofd(command_args: &[String]) -> Outcome {
+    const OFD_USAGE: &str = "用法: office ofd <输入.ofd> <输出.pdf|txt>";
+    let positional: Vec<&String> = command_args
+        .iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    if positional.len() != 2 {
+        return Outcome::error(OFD_USAGE);
+    }
+    let abs_in = absolute(positional[0]);
+    let abs_out = absolute(positional[1]);
+    match office::ofd::convert_ofd(&abs_in, &abs_out) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
+    }
+}
+
+/// `zpack font` / `zpack office font`：字体格式全向互转（TTF/OTF ↔ WOFF/WOFF2）、TTC/OTC 拆包、子集化+自动 CSS、网页按需分包与信息体检
+pub(crate) fn run_font(command_args: &[String]) -> Outcome {
+    const FONT_USAGE: &str = "用法: font <输入.ttf|otf|woff|woff2|ttc|otc> <输出.woff2|woff|ttf|otf 或拆包目录> [--quality 0-11]\n  或: font convert <输入> <输出.woff2|woff|ttf|otf> [--quality 0-11]\n  或: font subset <输入> <输出.woff2|woff|ttf|otf> [--text \"文字\"] [--text-file 文件] [--preset digits|ascii|latin|cjk-punct|cjk-common|zh-sc|zh-tc] [--unicode U+0020-007E] [--css [输出.css]] [--family 字体名] [--display swap] [--no-local] [--minify-css] [--no-layout] [--quality 0-11]\n  或: font split <输入> <输出目录> [--chunk-size-kb 70] [--chunk-size 字符数] [--format woff2|woff|ttf|otf] [--naming hash|index] [--css result.css] [--family 字体名] [--display swap] [--no-local] [--no-language-areas] [--no-reduce-min] [--minify-css] [--no-layout] [--quality 0-11]\n  或: font info <输入字体>";
+
+    let first_pos = args::first_positional(command_args).unwrap_or_default();
+    let rest_args = args::rest_after_positional(command_args, &first_pos);
+    match first_pos.as_str() {
+        "convert" | "unpack" => run_font_convert(&rest_args, FONT_USAGE),
+        "subset" => run_font_subset(&rest_args),
+        "split" => run_font_split(&rest_args),
+        "info" => run_font_info(&rest_args),
+        _ => run_font_convert(command_args, FONT_USAGE),
+    }
+}
+
+fn parse_woff2_quality(raw: &str) -> Result<u32, Outcome> {
+    match args::parse_int_strict(raw) {
+        Some(val) if (0..=11).contains(&val) => Ok(val as u32),
+        _ => Err(Outcome::error(format!(
+            "--quality 需 0-11 的整数（WOFF2 Brotli 压缩级别），收到: {raw}"
+        ))),
+    }
+}
+
+fn parse_face_index(raw: &str) -> Result<usize, Outcome> {
+    match args::parse_int_strict(raw) {
+        Some(val) if val >= 0 => Ok(val as usize),
+        _ => Err(Outcome::error(format!(
+            "--face 需 ≥ 0 的整数（TTC/OTC 子字体序号，0 起），收到: {raw}"
+        ))),
+    }
+}
+
+fn run_font_convert(command_args: &[String], usage: &str) -> Outcome {
+    let mut positional: Vec<String> = Vec::new();
+    let mut quality = office::font::DEFAULT_WOFF2_QUALITY;
+    let mut face_index: Option<usize> = None;
+    let mut idx = 0usize;
+    while idx < command_args.len() {
+        let arg = command_args[idx].as_str();
+        if arg == "--quality" {
+            let Some(val) = command_args.get(idx + 1) else {
+                return Outcome::error("--quality 缺少值（0-11）");
+            };
+            quality = match parse_woff2_quality(val) {
+                Ok(parsed) => parsed,
+                Err(outcome) => return outcome,
+            };
+            idx += 2;
+            continue;
+        }
+        if arg == "--face" {
+            let Some(val) = command_args.get(idx + 1) else {
+                return Outcome::error("--face 缺少子字体序号（0 起）");
+            };
+            face_index = Some(match parse_face_index(val) {
+                Ok(parsed) => parsed,
+                Err(outcome) => return outcome,
+            });
+            idx += 2;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            positional.push(arg.to_string());
+        }
+        idx += 1;
+    }
+    if positional.len() != 2 {
+        return Outcome::error(usage);
+    }
+    let abs_in = absolute(&positional[0]);
+    let abs_out = absolute(&positional[1]);
+    match office::font::convert_font_with_options(&abs_in, &abs_out, quality, face_index) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
+    }
+}
+
+fn run_font_info(command_args: &[String]) -> Outcome {
+    const INFO_USAGE: &str = "用法: font info <输入.ttf|otf|woff|woff2|ttc|otc>";
+    let positional: Vec<&String> = command_args
+        .iter()
+        .filter(|arg| !arg.starts_with('-'))
+        .collect();
+    if positional.len() != 1 {
+        return Outcome::error(INFO_USAGE);
+    }
+    let abs_in = absolute(positional[0]);
+    match office::font::inspect_font(&abs_in) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
+    }
+}
+
+fn run_font_subset(command_args: &[String]) -> Outcome {
+    const SUBSET_USAGE: &str = "用法: font subset <输入.ttf|otf|woff|woff2> <输出.woff2|woff|ttf|otf> [--text \"文字\"] [--text-file 文件] [--preset digits|ascii|latin|cjk-punct|cjk-common|zh-sc|zh-tc] [--unicode U+0020-007E] [--css [输出.css]] [--family 字体名] [--display swap] [--no-local] [--minify-css] [--no-layout] [--quality 0-11]";
+    let mut positional: Vec<String> = Vec::new();
+    let mut options = office::font::FontSubsetOptions::default();
+    let mut want_default_css = false;
+    let mut idx = 0usize;
+    while idx < command_args.len() {
+        let arg = command_args[idx].as_str();
+        match arg {
+            "--text" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--text 缺少值");
+                };
+                options.texts.push(val.clone());
+                idx += 2;
+            }
+            "--text-file" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--text-file 缺少文件路径");
+                };
+                options.text_files.push(absolute(val));
+                idx += 2;
+            }
+            "--preset" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error(
+                        "--preset 缺少值（digits / ascii / latin / cjk-punct / cjk-common / zh-sc / zh-tc）",
+                    );
+                };
+                options.presets.push(val.clone());
+                idx += 2;
+            }
+            "--unicode" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--unicode 缺少区间（如 U+0020-007E,U+4E00-4E50）");
+                };
+                options.unicode_ranges.push(val.clone());
+                idx += 2;
+            }
+            "--css" => {
+                if let Some(next_val) = command_args.get(idx + 1)
+                    && !next_val.starts_with('-')
+                    && next_val.to_ascii_lowercase().ends_with(".css")
+                {
+                    options.css_output = Some(absolute(next_val));
+                    idx += 2;
+                } else {
+                    want_default_css = true;
+                    idx += 1;
+                }
+            }
+            "--family" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--family 缺少字体名称");
+                };
+                options.family = Some(val.clone());
+                idx += 2;
+            }
+            "--display" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error(
+                        "--display 缺少值（swap / block / fallback / optional / auto）",
+                    );
+                };
+                options.font_display = val.clone();
+                idx += 2;
+            }
+            "--no-local" => {
+                options.include_local = false;
+                idx += 1;
+            }
+            "--minify-css" => {
+                options.minify_css = true;
+                idx += 1;
+            }
+            "--no-layout" => {
+                options.keep_layout_features = false;
+                idx += 1;
+            }
+            "--face" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--face 缺少子字体序号（0 起）");
+                };
+                options.face_index = match parse_face_index(val) {
+                    Ok(parsed) => parsed,
+                    Err(outcome) => return outcome,
+                };
+                idx += 2;
+            }
+            "--quality" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--quality 缺少值（0-11）");
+                };
+                options.woff2_quality = match parse_woff2_quality(val) {
+                    Ok(parsed) => parsed,
+                    Err(outcome) => return outcome,
+                };
+                idx += 2;
+            }
+            _ if !arg.starts_with('-') => {
+                positional.push(arg.to_string());
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    if positional.len() != 2 {
+        return Outcome::error(SUBSET_USAGE);
+    }
+    let abs_in = absolute(&positional[0]);
+    let abs_out = absolute(&positional[1]);
+    if want_default_css && options.css_output.is_none() {
+        let derived_css = std::path::Path::new(&abs_out).with_extension("css");
+        options.css_output = Some(derived_css.to_string_lossy().into_owned());
+    }
+    match office::font::subset_font(&abs_in, &abs_out, &options) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
+    }
+}
+
+fn run_font_split(command_args: &[String]) -> Outcome {
+    const SPLIT_USAGE: &str = "用法: font split <输入.ttf|otf|woff|woff2> <输出目录> [--chunk-size-kb 70] [--chunk-size 字符数] [--format woff2|woff|ttf|otf] [--naming hash|index] [--css result.css] [--family 字体名] [--display swap] [--no-local] [--no-language-areas] [--no-reduce-min] [--minify-css] [--no-layout] [--quality 0-11]";
+    let mut positional: Vec<String> = Vec::new();
+    let mut options = office::font::FontSplitOptions::default();
+    let mut idx = 0usize;
+    while idx < command_args.len() {
+        let arg = command_args[idx].as_str();
+        match arg {
+            "--chunk-size-kb" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--chunk-size-kb 缺少整数值（8-2048 KiB，默认 70）");
+                };
+                match args::parse_int_strict(val) {
+                    Some(parsed) if (8..=2048).contains(&parsed) => {
+                        options.target_chunk_kb = parsed as usize;
+                    }
+                    _ => {
+                        return Outcome::error(format!(
+                            "--chunk-size-kb 需 8-2048 的整数（KiB），收到: {val}"
+                        ));
+                    }
+                }
+                idx += 2;
+            }
+            "--chunk-size" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--chunk-size 缺少整数值（每片字符数，16-100000）");
+                };
+                match args::parse_int_strict(val) {
+                    Some(parsed) if (16..=100_000).contains(&parsed) => {
+                        options.fixed_chunk_chars = Some(parsed as usize);
+                    }
+                    _ => {
+                        return Outcome::error(format!(
+                            "--chunk-size 需 16-100000 的整数，收到: {val}"
+                        ));
+                    }
+                }
+                idx += 2;
+            }
+            "--format" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--format 缺少值（woff2 / woff / ttf / otf）");
+                };
+                options.format = val.clone();
+                idx += 2;
+            }
+            "--naming" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--naming 缺少值（hash / index）");
+                };
+                options.naming = match val.trim().to_ascii_lowercase().as_str() {
+                    "hash" => office::font::SplitNaming::Hash,
+                    "index" => office::font::SplitNaming::Index,
+                    other => {
+                        return Outcome::error(format!(
+                            "--naming 仅支持 hash 或 index，收到: {other}"
+                        ));
+                    }
+                };
+                idx += 2;
+            }
+            "--css" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--css 缺少输出 CSS 文件名");
+                };
+                options.css_file_name = val.clone();
+                idx += 2;
+            }
+            "--family" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--family 缺少字体名称");
+                };
+                options.family = Some(val.clone());
+                idx += 2;
+            }
+            "--display" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error(
+                        "--display 缺少值（swap / block / fallback / optional / auto）",
+                    );
+                };
+                options.font_display = val.clone();
+                idx += 2;
+            }
+            "--no-local" => {
+                options.include_local = false;
+                idx += 1;
+            }
+            "--no-language-areas" => {
+                options.language_areas = false;
+                idx += 1;
+            }
+            "--no-reduce-min" => {
+                options.reduce_min = false;
+                idx += 1;
+            }
+            "--minify-css" => {
+                options.minify_css = true;
+                idx += 1;
+            }
+            "--no-layout" => {
+                options.keep_layout_features = false;
+                idx += 1;
+            }
+            "--face" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--face 缺少子字体序号（0 起）");
+                };
+                options.face_index = match parse_face_index(val) {
+                    Ok(parsed) => parsed,
+                    Err(outcome) => return outcome,
+                };
+                idx += 2;
+            }
+            "--quality" => {
+                let Some(val) = command_args.get(idx + 1) else {
+                    return Outcome::error("--quality 缺少值（0-11）");
+                };
+                options.woff2_quality = match parse_woff2_quality(val) {
+                    Ok(parsed) => parsed,
+                    Err(outcome) => return outcome,
+                };
+                idx += 2;
+            }
+            _ if !arg.starts_with('-') => {
+                positional.push(arg.to_string());
+                idx += 1;
+            }
+            _ => {
+                idx += 1;
+            }
+        }
+    }
+    if positional.len() != 2 {
+        return Outcome::error(SPLIT_USAGE);
+    }
+    let abs_in = absolute(&positional[0]);
+    let abs_out = absolute(&positional[1]);
+    match office::font::split_font_web(&abs_in, &abs_out, &options) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
     }
 }
 

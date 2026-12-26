@@ -11,7 +11,7 @@
 //!   GUI 进度解析契约写入过程日志，并在收到取消信号时调 `IDiscFormat2Data::CancelWrite` 安全中止
 
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -404,18 +404,38 @@ fn probe_media(data_writer: &IDiscFormat2Data, recorder: &IDiscRecorder2) -> (St
     (media_label, status)
 }
 
-/// 取光驱挂载的第一个盘符（如 `E:\`）；未分配盘符时返回空串
+/// 取光驱挂载的首选盘符（如 `E:\`、`F:\`）；若光驱未分配盘符则回退至首个卷路径（如 `\\?\Volume{...}\`），均无时返回空串
 fn first_volume_path(recorder: &IDiscRecorder2) -> String {
     // SAFETY: `VolumePathNames` 返回调用方拥有的 SAFEARRAY
     let Ok(raw_array) = (unsafe { recorder.VolumePathNames() }) else {
         return String::new();
     };
     let guard = SafeArrayGuard::new(raw_array);
-    safearray_strings(guard.as_ptr())
-        .into_iter()
-        .map(|item| item.trim().to_string())
-        .find(|item| !item.is_empty())
-        .unwrap_or_default()
+    let candidates = safearray_strings(guard.as_ptr());
+    pick_preferred_volume_path(&candidates)
+}
+
+/// 从 IMAPI2 `VolumePathNames` 返回的挂载路径集合中优先挑选带盘符的路径（如 `E:\`、`F:\`），
+/// 以便多台同型号刻录机同时接入时按盘符清晰区分；未分配盘符时回退至首个非空卷路径。
+fn pick_preferred_volume_path(candidates: &[String]) -> String {
+    let mut fallback: Option<&str> = None;
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(trimmed);
+        }
+        if matches!(
+            Path::new(trimmed).components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        ) {
+            return trimmed.to_string();
+        }
+    }
+    fallback.unwrap_or("").to_string()
 }
 
 // ── 刻录现成镜像 / 空白盘数据镜像 ──
@@ -1864,5 +1884,25 @@ mod tests {
                 .is_some_and(|text| text.contains("--blank"))
         );
         assert_eq!(translate_imapi_hresult(HRESULT(0x8000_FFFF_u32 as i32)), None);
+    }
+
+    #[test]
+    fn preferred_volume_path_favors_drive_letter_over_volume_guid() {
+        let with_guid_first = vec![
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\".to_string(),
+            r"F:\".to_string(),
+        ];
+        assert_eq!(pick_preferred_volume_path(&with_guid_first), r"F:\");
+
+        let guid_only = vec![
+            "   ".to_string(),
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\".to_string(),
+        ];
+        assert_eq!(
+            pick_preferred_volume_path(&guid_only),
+            r"\\?\Volume{12345678-1234-1234-1234-1234567890ab}\"
+        );
+
+        assert_eq!(pick_preferred_volume_path(&[]), "");
     }
 }

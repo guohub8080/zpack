@@ -41,6 +41,21 @@ weezl = "0.1"
 # CCITT Group 3 传真（Compression=3 的 TIFF）：tiff 库只认 Group 4，一维编码的 Group 3 交给它
 # （tiff 自己的传递依赖，不新增版本）。它的 Group 3 解码器只认一维（MH）行
 fax = "0.2"
+# 内置离线 OCR 推理（纯 Rust SIMD，MIT，零 C++ / 零 ONNX Runtime / 零第三方 DLL）：
+# 配合 build.rs 静态内嵌的 PP-OCRv5-mobile 权重纯内存加载（Model::from_bytes），单文件免释盘运行
+rusto-core = "0.4"
+rusto-nn = "0.4"
+# 二维码离线编解码（纯 Rust，MIT/Apache-2.0，零 C++ / 零外部依赖）：
+# qrcode 支持 V1-V40 手动锁版本与 L/M/Q/H 容错；rqrr 支持单图多码四顶点定位与批量解码
+qrcode = { version = "0.15", default-features = false }
+rqrr = { version = "0.11", default-features = false }
+# 字体 WOFF2 全向编解码与 OpenType/TrueType 子集化（纯 Rust，MIT/Apache-2.0，零 C++ / 零外置依赖）：
+# woff2-rs 支持 TrueType (glyf/loca/hmtx 变换) 与 OpenType CFF/CFF2 及可变字体无损互转；
+# skera（Google Fontations 官方纯 Rust HarfBuzz 子集化引擎）支持 TTF / OTF(CFF/CFF2) / 可变字体 / 彩色字体与 GSUB/GPOS 排版特性保留
+woff2-rs = "0.1"
+skera = "0.10"
+read-fonts = "0.47"
+skrifa = "0.50"
 # ── 归档家族 ──
 # 容器与压缩算法一律由成熟 crate 接管（SPEC §3.5：Rust 侧只求功能全覆盖，不求与 Go 逐字节一致）；
 # rust-core 自己只写编排、安全校验与对外文案

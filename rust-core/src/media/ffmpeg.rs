@@ -36,14 +36,20 @@ use super::preset::container_ext_of;
 use super::probe::{ProbeResult, StreamKind, StreamProbe};
 use super::toolprocess::{ToolRunner, tool_error};
 
-/// 过了这么久还没编完才开始报进度（秒级操作不用进度）
-const PROGRESS_DELAY: Duration = Duration::from_secs(5);
+/// 过了这么久还没处理完才开始报进度（秒级瞬间操作不刷日志）
+const PROGRESS_DELAY: Duration = Duration::from_secs(2);
 
-/// 两条进度之间的最小间隔
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(2000);
+/// 百分比推进触发日志时的最小间隔（防止高速任务刷屏）
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_secs(2);
 
-/// 每涨这么多个百分点报一次
-const PROGRESS_STEP: i64 = 10;
+/// 慢速大文件保底强制刷新间隔（即使进度涨幅不足 1% 或未知总时长，每 10 秒也必刷一次）
+const PROGRESS_FORCE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 触发常规进度刷新的最小百分比增量（百分点）
+const PROGRESS_PERCENT_STEP: f64 = 1.0;
+
+/// 进度条字符宽度（与归档 / 刻录模块保持一致）
+const PROGRESS_BAR_WIDTH: usize = 30;
 
 /// 视频编码名 → ffmpeg 的编码器（与 Go 用的 libav 缺省编码器是同一批，并补充老容器兼容编码器）
 const VIDEO_ENCODERS: &[(&str, &str)] = &[
@@ -734,15 +740,18 @@ fn cleanup_pass_logs(prefix: &std::path::Path) {
     }
 }
 
-/// 转码进度：从 ffmpeg 的进度报告里看已输出的时长。头 5 秒不吭声，之后每涨 10% 报一次
-/// （两条之间至少隔 2 秒）
+/// 音视频统一进度跟踪器：
+/// - 按媒体已输出时长占目标总时长的比例计算真实百分比（与归档/刻录同款 `处理中 ███░░ 42.5% | ...` 契约）；
+/// - 超过 2 秒起报：每推进 ≥1% 且距上次 ≥2 秒平滑刷新；
+/// - 遇到慢编码或超大文件时，每满 **10 秒强制刷新**一次（含未知总时长流），杜绝界面假死。
 struct ProgressTracker<'a> {
     duration_us: i64,
-    next_step: i64,
     started: Instant,
-    /// 上一条进度是在开跑后多久发的
+    /// 上一次发出进度日志的相对耗时
     last_log: Option<Duration>,
-    /// 已经报过进度（结束时才补一条 100%）
+    /// 上一次报出的百分比（用于判断涨幅是否达到常规步进）
+    last_percent: f64,
+    /// 是否已经报过至少一条进度（结束时补发 100.0%）
     announced: bool,
     log: LogFn<'a>,
 }
@@ -750,20 +759,30 @@ struct ProgressTracker<'a> {
 impl<'a> ProgressTracker<'a> {
     fn new(duration_seconds: f64, log: LogFn<'a>) -> Self {
         Self {
-            duration_us: (duration_seconds * 1_000_000.0) as i64,
-            next_step: 0,
+            duration_us: if duration_seconds.is_finite() && duration_seconds > 0.0 {
+                (duration_seconds * 1_000_000.0) as i64
+            } else {
+                0
+            },
             started: Instant::now(),
             last_log: None,
+            last_percent: -1.0,
             announced: false,
             log,
         }
     }
 
     fn on_line(&mut self, line: &str) {
+        self.on_line_at(line, self.started.elapsed());
+    }
+
+    fn on_line_at(&mut self, line: &str, elapsed: Duration) {
         let line = line.trim_end();
         if line == "progress=end" {
-            if self.announced {
-                (self.log)("转码进度: 100%".to_string());
+            if self.announced && self.duration_us > 0 {
+                let full_bar =
+                    crate::archive::common::render_progress_bar(1.0, PROGRESS_BAR_WIDTH);
+                (self.log)(format!("处理中 {full_bar} 100.0%"));
             }
             return;
         }
@@ -773,24 +792,82 @@ impl<'a> ProgressTracker<'a> {
         else {
             return;
         };
+        if out_time_us < 0 || elapsed < PROGRESS_DELAY {
+            return;
+        }
+
+        let since_last = self.last_log.map(|last| elapsed.saturating_sub(last));
+        let force_due = match since_last {
+            None => elapsed >= PROGRESS_FORCE_INTERVAL,
+            Some(gap) => gap >= PROGRESS_FORCE_INTERVAL,
+        };
+
         if self.duration_us <= 0 {
+            // 未知总时长：仅按 10 秒心跳强制上报已输出媒体时长
+            if self.last_log.is_none() || force_due {
+                let out_secs = out_time_us as f64 / 1_000_000.0;
+                (self.log)(format!("处理中 已输出 {}", format_media_clock(out_secs, out_secs)));
+                self.last_log = Some(elapsed);
+                self.announced = true;
+            }
             return;
         }
-        let percent = (out_time_us * 100 / self.duration_us).clamp(0, 100);
-        let elapsed = self.started.elapsed();
-        if elapsed < PROGRESS_DELAY || percent < self.next_step {
+
+        let percent = ((out_time_us as f64) * 100.0 / (self.duration_us as f64)).clamp(0.0, 99.9);
+        let step_due = match since_last {
+            None => true,
+            Some(gap) => {
+                gap >= PROGRESS_MIN_INTERVAL && (percent - self.last_percent) >= PROGRESS_PERCENT_STEP
+            }
+        };
+        if !step_due && !force_due {
             return;
         }
-        if self
-            .last_log
-            .is_some_and(|last| elapsed - last < PROGRESS_INTERVAL)
-        {
-            return;
+
+        let bar = crate::archive::common::render_progress_bar(percent / 100.0, PROGRESS_BAR_WIDTH);
+        let out_secs = out_time_us as f64 / 1_000_000.0;
+        let total_secs = self.duration_us as f64 / 1_000_000.0;
+        let elapsed_secs = elapsed.as_secs_f64();
+        let mut parts = vec![format!(
+            "{}/{}",
+            format_media_clock(out_secs, total_secs),
+            format_media_clock(total_secs, total_secs)
+        )];
+        if elapsed_secs >= 0.5 && out_secs > 0.0 {
+            let speed_ratio = out_secs / elapsed_secs;
+            if speed_ratio >= 0.05 {
+                parts.push(format!("速度 {speed_ratio:.1}x"));
+                if out_secs < total_secs {
+                    let remaining_secs = (total_secs - out_secs) / speed_ratio;
+                    if remaining_secs >= 1.0 {
+                        parts.push(format!(
+                            "剩余 {}",
+                            crate::archive::common::format_duration_secs(remaining_secs)
+                        ));
+                    }
+                }
+            }
         }
-        (self.log)(format!("转码进度: {percent}%"));
-        self.next_step = percent + PROGRESS_STEP;
+        (self.log)(format!(
+            "处理中 {bar} {percent:.1}% | {}",
+            parts.join(" | ")
+        ));
         self.last_log = Some(elapsed);
+        self.last_percent = percent;
         self.announced = true;
+    }
+}
+
+/// 将媒体秒数格式化为 `MM:SS`（总时长达 1 小时及以上时统一为 `HH:MM:SS`）
+fn format_media_clock(seconds: f64, reference_total: f64) -> String {
+    let clamped = seconds.max(0.0).floor() as u64;
+    let hours = clamped / 3600;
+    let minutes = (clamped % 3600) / 60;
+    let secs = clamped % 60;
+    if reference_total >= 3600.0 || hours > 0 {
+        format!("{hours:02}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes:02}:{secs:02}")
     }
 }
 
@@ -899,11 +976,28 @@ pub fn execute(
         log("两遍编码：第 2 遍正式编码中…".to_string());
     }
     let mut progress = ProgressTracker::new(progress_duration, log);
-    let run = runner
+    let mut run = runner
         .run_streaming(Tool::Ffmpeg, &args, &mut |line| progress.on_line(line))
         .map_err(tool_error)?;
     if let Some(prefix) = &pass_log_prefix {
         cleanup_pass_logs(prefix);
+    }
+    // 硬件编码无感降级回退：若 GPU 硬件编码因驱动限制、色深、分辨率越界或会话上限报错（且非用户主动取消），
+    // 自动清理临时半成品并回退至 CPU 软件编码完成任务
+    if run.exit_code != 0
+        && let Some(hw_name) = hw_encoder
+        && !crate::archive::cancel::is_cancel_requested()
+        && let Some(sw_args) = build_args(input, &staged.temp_path, &plans, probe, params, None)
+    {
+        let _ = std::fs::remove_file(&staged.temp_path);
+        let brief = last_nonempty_stderr(&run.stderr_text());
+        log(format!(
+            "硬件编码器 {hw_name} 运行失败（{brief}），已自动清理半成品并回退 CPU 软件编码继续处理"
+        ));
+        let mut sw_progress = ProgressTracker::new(progress_duration, log);
+        run = runner
+            .run_streaming(Tool::Ffmpeg, &sw_args, &mut |line| sw_progress.on_line(line))
+            .map_err(tool_error)?;
     }
     if run.exit_code != 0 {
         return Err(ffmpeg_failure(&run.stderr_text(), &staged));
@@ -972,9 +1066,26 @@ pub(crate) fn run_to_output(
     let mut full_args = args.to_vec();
     full_args.push(staged.temp_path.clone());
     let mut progress = ProgressTracker::new(progress_duration, log);
-    let run = runner
+    let mut run = runner
         .run_streaming(Tool::Ffmpeg, &full_args, &mut |line| progress.on_line(line))
         .map_err(tool_error)?;
+    if run.exit_code != 0
+        && !crate::archive::cancel::is_cancel_requested()
+        && let Some((hw_name, mut sw_full_args)) = rewrite_args_hw_to_software(args)
+    {
+        let _ = std::fs::remove_file(&staged.temp_path);
+        let brief = last_nonempty_stderr(&run.stderr_text());
+        log(format!(
+            "硬件编码器 {hw_name} 运行失败（{brief}），已自动清理半成品并回退 CPU 软件编码继续处理"
+        ));
+        sw_full_args.push(staged.temp_path.clone());
+        let mut sw_progress = ProgressTracker::new(progress_duration, log);
+        run = runner
+            .run_streaming(Tool::Ffmpeg, &sw_full_args, &mut |line| {
+                sw_progress.on_line(line)
+            })
+            .map_err(tool_error)?;
+    }
     if run.exit_code != 0 {
         return Err(ffmpeg_failure(&run.stderr_text(), &staged));
     }
@@ -982,6 +1093,57 @@ pub(crate) fn run_to_output(
     Ok(std::fs::metadata(output)
         .map(|metadata| metadata.len() as i64)
         .unwrap_or(0))
+}
+
+fn last_nonempty_stderr(stderr_text: &str) -> String {
+    stderr_text
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .unwrap_or("硬件编码异常")
+        .to_string()
+}
+
+/// 将含 GPU 硬编参数列表无损改写为等价的 CPU 软编参数列表；若原本就是软编则返回 `None`
+pub(crate) fn rewrite_args_hw_to_software(args: &[String]) -> Option<(String, Vec<String>)> {
+    let mut replaced_hw: Option<String> = None;
+    let mut rewritten = Vec::with_capacity(args.len());
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let token = &args[idx];
+        if (token == "-c:v" || token.starts_with("-c:v:") || token == "-vcodec")
+            && let Some(enc) = args.get(idx + 1)
+            && let Some(sw_enc) = software_fallback_for_hw_encoder(enc)
+        {
+            replaced_hw = Some(enc.clone());
+            rewritten.push(token.clone());
+            rewritten.push(sw_enc.to_string());
+            idx += 2;
+            continue;
+        }
+        if matches!(token.as_str(), "-cq" | "-global_quality") {
+            rewritten.push("-crf".to_string());
+            idx += 1;
+            continue;
+        }
+        rewritten.push(token.clone());
+        idx += 1;
+    }
+    replaced_hw.map(|hw_name| (hw_name, rewritten))
+}
+
+fn software_fallback_for_hw_encoder(encoder: &str) -> Option<&'static str> {
+    if encoder.starts_with("h264_") {
+        Some("libx264")
+    } else if encoder.starts_with("hevc_") {
+        Some("libx265")
+    } else if encoder.starts_with("av1_") {
+        Some("libaom-av1")
+    } else if encoder.starts_with("vp9_") {
+        Some("libvpx-vp9")
+    } else {
+        None
+    }
 }
 
 /// 中间文件：与 `output` 同目录、指定的扩展名，析构即删
@@ -1566,7 +1728,14 @@ mod tests {
 
         let staged = StagedOutput::new(&output_text);
         let temp_text = staged.temp_path.clone();
-        assert!(temp_text.starts_with(&format!("{}/.zpack-", base.display())));
+        let temp_path_obj = std::path::Path::new(&temp_text);
+        assert_eq!(temp_path_obj.parent(), Some(base.as_path()));
+        assert!(
+            temp_path_obj
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(".zpack-"))
+        );
         assert!(temp_text.ends_with(".mp4"));
         std::fs::write(&staged.temp_path, b"half").expect("写半成品");
         drop(staged);
@@ -1645,5 +1814,47 @@ mod tests {
         assert!(!audio_fits_container("aac", "webm"));
         // mkv 什么都放
         assert!(audio_fits_container("opus", "mkv"));
+
+        // 硬编回退软编参数改写验证
+        let hw_argv: Vec<String> = ["-i", "in.mp4", "-c:v", "h264_nvenc", "-cq", "23"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let (hw, sw) = rewrite_args_hw_to_software(&hw_argv).expect("recognizes nvenc");
+        assert_eq!(hw, "h264_nvenc");
+        assert_eq!(sw, vec!["-i", "in.mp4", "-c:v", "libx264", "-crf", "23"]);
+    }
+
+    /// 进度条统一契约：2 秒后起报百分比，常规按 ≥1%/≥2 秒平滑刷，慢任务满 10 秒强制心跳刷新
+    #[test]
+    fn progress_tracker_emits_unified_bar_and_10s_forced_heartbeat() {
+        let lines = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |message: String| lines.borrow_mut().push(message);
+        let mut tracker = ProgressTracker::new(1000.0, &log);
+
+        // 头 2 秒静默
+        tracker.on_line_at("out_time_us=10000000", Duration::from_millis(1500));
+        assert!(lines.borrow().is_empty());
+
+        // 满 2 秒首次出带进度条的标准行
+        tracker.on_line_at("out_time_us=100000000", Duration::from_secs(2));
+        assert_eq!(lines.borrow().len(), 1);
+        assert!(lines.borrow()[0].starts_with("处理中 "));
+        assert!(lines.borrow()[0].contains("10.0%"));
+        assert!(lines.borrow()[0].contains("01:40/16:40"));
+
+        // 涨幅不足 1% 且未满 10 秒：节流不刷
+        tracker.on_line_at("out_time_us=104000000", Duration::from_secs(6));
+        assert_eq!(lines.borrow().len(), 1);
+
+        // 涨幅仍不足 1%，但距上次满 10 秒：触发 10 秒强制刷新心跳
+        tracker.on_line_at("out_time_us=105000000", Duration::from_secs(12));
+        assert_eq!(lines.borrow().len(), 2);
+        assert!(lines.borrow()[1].contains("10.5%"));
+
+        // 结束补发 100.0%
+        tracker.on_line_at("progress=end", Duration::from_secs(15));
+        assert_eq!(lines.borrow().len(), 3);
+        assert!(lines.borrow()[2].contains("100.0%"));
     }
 }

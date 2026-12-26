@@ -1,6 +1,7 @@
 import { Check, ChevronDown, Pipette } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/Popover";
+import { isTauriRuntime, pickScreenColor } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 
 /** 透明底棋盘格样式 */
@@ -271,7 +272,7 @@ export interface ColorPickerProps {
 }
 
 /**
- * shadcn/ui 风格的弹层取色器（基于 `@radix-ui/react-popover`）：
+ * coss ui 风格的弹层取色器（基于 `@base-ui/react/popover`）：
  * - 2D HSV 饱和度/明度画板 + 彩虹色相滑条 + 透明通道滑条（随格式自动启用/灰置）；
  * - 支持 HEX / RGB / HSL 三种数值编辑模式、Chromium 原生屏幕吸管（EyeDropper）与精选色板；
  * - 完全替代生硬的系统原生 `<input type="color">` 弹窗。
@@ -399,17 +400,15 @@ export function ColorPicker({
   };
 
   const hasEyeDropper =
-    typeof window !== "undefined" && typeof (window as WindowWithEyeDropper).EyeDropper === "function";
+    isTauriRuntime() ||
+    (typeof window !== "undefined" &&
+      typeof (window as WindowWithEyeDropper).EyeDropper === "function");
 
   const handleEyeDropper = async () => {
-    const EyeDropperCtor = (window as WindowWithEyeDropper).EyeDropper;
-    if (!EyeDropperCtor) {
-      return;
-    }
     try {
-      const picked = await new EyeDropperCtor().open();
-      if (picked?.sRGBHex) {
-        const parsed = parseColorValue(picked.sRGBHex);
+      const hex = await pickScreenColor();
+      if (hex) {
+        const parsed = parseColorValue(hex);
         if (parsed) {
           commitRgba({ ...parsed, alpha: 1 });
         }
@@ -448,10 +447,10 @@ export function ColorPicker({
           type="button"
           aria-label={ariaLabel}
           className={cn(
-            "inline-flex h-8.5 min-w-[152px] cursor-pointer items-center justify-between gap-2.5 rounded-lg border bg-[var(--surface)] px-2.5 text-[12.5px] text-[var(--foreground)] transition-all duration-120 focus:outline-none",
+            "relative inline-flex h-8.5 min-w-[152px] cursor-pointer items-center justify-between gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] not-dark:bg-clip-padding px-2.5 text-[12.5px] text-[var(--foreground)] shadow-xs/5 transition-shadow outline-none before:pointer-events-none before:absolute before:inset-0 before:rounded-[7px] focus-visible:border-[var(--primary)] focus-visible:shadow-none focus-visible:ring-[3px] focus-visible:ring-[var(--ring)] dark:bg-[var(--surface-hover)]/40",
             open
-              ? "border-[var(--primary)] ring-2 ring-[color-mix(in_srgb,var(--primary)_16%,transparent)]"
-              : "border-[var(--border)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-hover)]/45",
+              ? "border-[var(--primary)] shadow-none ring-[3px] ring-[var(--ring)]"
+              : "not-dark:before:shadow-[0_1px_rgba(0,0,0,0.04)] dark:before:shadow-[0_-1px_rgba(255,255,255,0.06)]",
             className,
           )}
         >

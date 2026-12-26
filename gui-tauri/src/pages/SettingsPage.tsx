@@ -15,6 +15,7 @@ import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useApp } from "@/context/AppContext";
 import { runBriefCommand } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
+import { formatHwAccelFamilyLabel } from "@/lib/mediaSpec";
 import {
   UI_SCALES,
   type ContentAlign,
@@ -68,7 +69,12 @@ export function SettingsPage() {
           encoders?: { family: string }[];
         };
         const hwFamilies = Array.from(
-          new Set((parsed.encoders ?? []).map((item) => item.family.toUpperCase())),
+          new Set(
+            (parsed.encoders ?? [])
+              .map((item) => item.family)
+              .filter((family): family is string => Boolean(family))
+              .map((family) => formatHwAccelFamilyLabel(family)),
+          ),
         );
         setFfmpegStatus({
           loading: false,
@@ -114,7 +120,7 @@ export function SettingsPage() {
   return (
     <PageContainer size="lg" className="flex flex-col gap-5">
       <SurfaceCard className="overflow-hidden divide-y divide-[var(--border)]">
-        <FieldRow label="外观主题" hint="切换界面浅色或深色主题，默认跟随系统设置">
+        <FieldRow label="外观主题" hint="默认跟随系统">
           <SegmentedControl<ThemeMode>
             value={settings.theme}
             onChange={setTheme}
@@ -126,10 +132,7 @@ export function SettingsPage() {
           />
         </FieldRow>
 
-        <FieldRow
-          label="内容对齐"
-          hint="统一所有工具页内容区的水平对齐方式（自动记忆到本地）"
-        >
+        <FieldRow label="内容对齐" hint="各工具页水平对齐">
           <SegmentedControl<ContentAlign>
             ariaLabel="内容对齐方式"
             value={settings.contentAlign}
@@ -157,10 +160,7 @@ export function SettingsPage() {
           />
         </FieldRow>
 
-        <FieldRow
-          label="界面缩放"
-          hint="全局等比缩放文字与控件；快捷键 Ctrl / Cmd + + / - / 0（Windows 默认 115%）"
-        >
+        <FieldRow label="界面缩放" hint="支持 Ctrl / ⌘ + - 0">
           <SegmentedControl<UiScaleKey>
             value={effectiveScaleKey}
             onChange={setScale}
@@ -171,10 +171,7 @@ export function SettingsPage() {
           />
         </FieldRow>
 
-        <FieldRow
-          label="任务完成后"
-          hint="压缩或解压成功后的默认动作（刻录无输出目录，不受此项影响）"
-        >
+        <FieldRow label="任务完成后" hint="成功后的默认动作">
           <SegmentedControl<DonePolicy>
             value={settings.donePolicy}
             onChange={setDonePolicy}
@@ -185,10 +182,7 @@ export function SettingsPage() {
           />
         </FieldRow>
 
-        <FieldRow
-          label="并发任务数"
-          hint="处理台同时执行的引擎子进程上限；超出时自动排队按序执行"
-        >
+        <FieldRow label="并发任务数" hint="超出上限自动排队">
           <SegmentedControl<"1" | "2" | "4">
             ariaLabel="最大并发任务数"
             value={String(settings.maxConcurrentTasks) as "1" | "2" | "4"}
@@ -227,7 +221,7 @@ export function SettingsPage() {
                 )}
               </div>
               <p className="text-[12px] text-[var(--muted-foreground)]">
-                GUI 壳严格经 CLI stdout JSON 契约驱动引擎子进程
+                本地引擎与音视频后端状态
               </p>
             </div>
           </div>
@@ -289,11 +283,11 @@ export function SettingsPage() {
                       {ffmpegStatus.source === "builtin" ? "已静态内置 FFmpeg" : "已通过本机 FFmpeg 回退就绪"}
                     </span>
                     {!ffmpegStatus.ffprobeAvailable && (
-                      <span className="ml-2 text-[var(--danger)]">（缺少 ffprobe，媒体体检与部分操作需要同目录配备 ffprobe）</span>
+                      <span className="ml-2 text-[var(--danger)]">（缺少 ffprobe）</span>
                     )}
                     {ffmpegStatus.hwFamilies.length > 0 && (
-                      <span className="ml-2 font-mono text-[11px] text-[var(--muted-foreground)]">
-                        GPU: {ffmpegStatus.hwFamilies.join(" / ")}
+                      <span className="ml-2 text-[11px] text-[var(--muted-foreground)]">
+                        硬件加速：{ffmpegStatus.hwFamilies.join(" / ")}
                       </span>
                     )}
                   </div>
@@ -305,7 +299,7 @@ export function SettingsPage() {
                 </div>
               ) : (
                 <span className="text-[var(--muted-foreground)]">
-                  未就绪——安装 ffmpeg/ffprobe 到 PATH，或设置环境变量 <code className="font-mono">ZPACK_FFMPEG_DIR</code> 即可启用音视频功能
+                  未就绪（需内置或配置 <code className="font-mono">ZPACK_FFMPEG_DIR</code>）
                 </span>
               )}
             </dd>

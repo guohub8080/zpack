@@ -1,3 +1,4 @@
+import { Slider as BaseSlider } from "@base-ui/react/slider";
 import { cn } from "@/lib/cn";
 
 interface SliderProps {
@@ -14,8 +15,7 @@ interface SliderProps {
 }
 
 /**
- * 全圆角胶囊式滑杆（`rounded-full` 轨道 + 主色填充进度 + 精致圆钮）：
- * 底层叠加透明原生 `<input type="range">`，完整保留拖拽、点轨直达与键盘方向键支持。
+ * `@base-ui/react/slider` + `coss ui` 官方默认初始样式滑杆。
  */
 export function Slider({
   value,
@@ -28,69 +28,40 @@ export function Slider({
   ariaLabel,
   className,
 }: SliderProps) {
-  const span = Math.max(1e-6, max - min);
-  const clamped = Math.max(min, Math.min(max, value));
-  const pct = ((clamped - min) / span) * 100;
-
-  const thumbPx = size === "sm" ? 12 : 16;
-  const halfThumb = thumbPx / 2;
-  const thumbCenterExpr = `calc(${pct}% + ${(halfThumb - (pct / 100) * thumbPx).toFixed(2)}px)`;
+  const safeMax = max > min ? max : min + 1;
+  const clamped = Math.max(min, Math.min(safeMax, value));
 
   return (
-    <div
+    <BaseSlider.Root
+      min={min}
+      max={safeMax}
+      step={step}
+      value={clamped}
+      disabled={disabled || max <= min}
+      thumbAlignment="edge"
+      onValueChange={(nextValue) => {
+        if (typeof nextValue === "number") {
+          onChange(nextValue);
+        }
+      }}
       className={cn(
-        "group relative flex select-none items-center",
+        "relative flex w-full items-center select-none",
         size === "sm" ? "h-5" : "h-6",
-        disabled && "opacity-45",
         className,
       )}
     >
-      {/* 全圆角底轨 */}
-      <div
-        aria-hidden="true"
-        className={cn(
-          "relative w-full overflow-hidden rounded-full bg-[color-mix(in_srgb,var(--foreground)_13%,var(--surface-hover))] shadow-[inset_0_1px_1.5px_rgba(15,23,42,0.08)] dark:bg-[color-mix(in_srgb,var(--foreground)_15%,var(--surface))]",
-          size === "sm" ? "h-[4.5px]" : "h-[6px]",
-        )}
-      >
-        {/* 主色已选进度（全圆角胶囊） */}
-        <div
-          style={{ width: thumbCenterExpr }}
-          className="h-full rounded-full bg-[var(--primary)] transition-[background-color] duration-120 group-hover:bg-[var(--primary-hover)]"
-        />
-      </div>
-
-      {/* 精致圆钮：居中对齐原生输入滑块位置 */}
-      <div
-        aria-hidden="true"
-        style={{
-          left: thumbCenterExpr,
-          width: `${thumbPx}px`,
-          height: `${thumbPx}px`,
-        }}
-        className={cn(
-          "pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border-[2px] border-[var(--primary)] bg-white shadow-[0_1px_4px_rgba(15,23,42,0.24)] transition-[transform,box-shadow,border-color] duration-120",
-          "group-hover:scale-110 group-hover:border-[var(--primary-hover)] group-hover:shadow-[0_0_0_4px_color-mix(in_srgb,var(--primary)_18%,transparent),0_1px_4px_rgba(15,23,42,0.26)]",
-          "group-active:scale-105 group-active:shadow-[0_0_0_5px_color-mix(in_srgb,var(--primary)_24%,transparent)]",
-          "group-has-[:focus-visible]:shadow-[0_0_0_4px_color-mix(in_srgb,var(--primary)_26%,transparent)]",
-        )}
-      />
-
-      {/* 透明原生 range 交互层：提供无障碍与精准跟手拖拽 */}
-      <input
-        type="range"
-        min={min}
-        max={max}
-        step={step}
-        value={clamped}
-        disabled={disabled}
-        aria-label={ariaLabel}
-        onChange={(event) => onChange(Number(event.target.value))}
-        className={cn(
-          "zpack-range-overlay absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed",
-          size === "sm" ? "zpack-range-sm" : "zpack-range-md",
-        )}
-      />
-    </div>
+      <BaseSlider.Control className="flex h-full w-full cursor-pointer touch-none items-center select-none data-[disabled]:pointer-events-none data-[disabled]:opacity-64">
+        <BaseSlider.Track className="relative h-1 w-full grow rounded-full bg-[var(--border-strong)]/70 select-none">
+          <BaseSlider.Indicator className="rounded-full bg-[var(--primary)] select-none" />
+          <BaseSlider.Thumb
+            aria-label={ariaLabel}
+            className={cn(
+              "block shrink-0 rounded-full border border-[var(--border-strong)] bg-white not-dark:bg-clip-padding shadow-xs/5 outline-none transition-[box-shadow,scale] select-none before:absolute before:inset-0 before:rounded-full before:shadow-[0_1px_rgba(0,0,0,0.04)] has-[:focus-visible]:shadow-none has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-[var(--ring)] data-[dragging]:scale-115 data-[dragging]:shadow-none dark:border-[var(--bg)]",
+              size === "sm" ? "size-3.5" : "size-4",
+            )}
+          />
+        </BaseSlider.Track>
+      </BaseSlider.Control>
+    </BaseSlider.Root>
   );
 }

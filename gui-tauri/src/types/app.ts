@@ -16,6 +16,7 @@ export type PageId =
   | "video-delogo"
   | "video-watermark"
   | "video-subtitle"
+  | "subtitle-convert"
   | "video-filter"
   | "video-metadata"
   | "video-gif"
@@ -38,6 +39,8 @@ export type PageId =
   | "image-filter"
   | "image-merge"
   | "image-livephoto"
+  | "image-ocr"
+  | "image-redact"
   | "image-new"
   | "pdf-edit"
   | "pdf-merge"
@@ -50,8 +53,15 @@ export type PageId =
   | "pdf-to-text"
   | "office"
   | "office-upgrade"
+  | "office-data"
+  | "doc-images"
   | "ebook"
   | "rename"
+  | "file-meta"
+  | "font-tool"
+  | "font-subset"
+  | "font-split"
+  | "qr-code"
   | "keys"
   | "encrypt"
   | "decrypt"
@@ -88,7 +98,7 @@ export const NAV_GROUPS: NavGroupSpec[] = [
   {
     title: "视频",
     items: [
-      { id: "media", label: "视频转换压缩", implemented: true, cliHint: "zpack media info / preset / convert / compress", keywords: "mp4 mkv mov webm zhuanhuan yasuo 转码" },
+      { id: "media", label: "视频转换压缩", implemented: true, cliHint: "zpack media info / preset / convert / compress / hls", keywords: "mp4 mkv mov webm m3u8 ts hls zhuanhuan yasuo 转码 合并" },
       { id: "video-clip", label: "视频剪辑", implemented: true, cliHint: "zpack media clip", keywords: "trim cut jianji 裁剪 区间" },
       { id: "video-split", label: "视频分割", implemented: true, cliHint: "zpack media split", keywords: "fenge 分段 切分" },
       { id: "video-speed", label: "视频变速", implemented: true, cliHint: "zpack media speed", keywords: "biansu 倍速 快进 慢放" },
@@ -100,6 +110,7 @@ export const NAV_GROUPS: NavGroupSpec[] = [
       { id: "video-delogo", label: "视频去水印", implemented: true, cliHint: "zpack media delogo / blur", keywords: "qushuiyin 马赛克 模糊 台标" },
       { id: "video-watermark", label: "视频加水印", implemented: true, cliHint: "zpack media watermark", keywords: "shuiyin 文字水印 图片水印" },
       { id: "video-subtitle", label: "视频字幕", implemented: true, cliHint: "zpack media subtitle", keywords: "srt ass vtt zimu 软封 硬烧 提取" },
+      { id: "subtitle-convert", label: "字幕歌词互转", implemented: true, cliHint: "zpack subtitle", keywords: "srt ass ssa vtt lrc txt 字幕 歌词 时间轴 乱码" },
       { id: "video-filter", label: "视频滤镜调色", implemented: true, cliHint: "zpack media filter", keywords: "lvjing tiaose 防抖 降噪 亮度 对比度 饱和度 画幅" },
       { id: "video-metadata", label: "视频元数据", implemented: true, cliHint: "zpack media metadata", keywords: "yuanshuju tag 标签 标题 作者 清除" },
       { id: "video-gif", label: "视频转 GIF", implemented: true, cliHint: "zpack media gif", keywords: "dongtu 动图 表情包" },
@@ -124,14 +135,16 @@ export const NAV_GROUPS: NavGroupSpec[] = [
   {
     title: "图片",
     items: [
-      { id: "image", label: "图片转换压缩", implemented: true, cliHint: "zpack image convert / compress / info", keywords: "png jpg jpeg webp heic avif bmp ico 转格式 压缩" },
+      { id: "image", label: "图片转换压缩", implemented: true, cliHint: "zpack image convert / compress / info", keywords: "png jpg jpeg webp heic avif svg icns qoi psd exe apng bmp ico 转格式 压缩 图标" },
       { id: "image-resize", label: "图片缩放", implemented: true, cliHint: "zpack image resize", keywords: "suofang 尺寸 分辨率 ppi 印刷 毫米 厘米" },
       { id: "image-rotate", label: "图片旋转翻转", implemented: true, cliHint: "zpack image rotate / mirror / flip", keywords: "xuanzhuan jingxiang 镜像 翻转" },
       { id: "image-crop", label: "图片裁切", implemented: true, cliHint: "zpack image crop", keywords: "caiqie 裁剪" },
       { id: "image-watermark", label: "图片水印", implemented: true, cliHint: "zpack image watermark", keywords: "shuiyin 文字水印 平铺" },
       { id: "image-filter", label: "图片调色", implemented: true, cliHint: "zpack image filter", keywords: "tiaose lvjing 滤镜 灰度 怀旧 模糊 锐化 亮度 对比度" },
       { id: "image-merge", label: "长图拼接", implemented: true, cliHint: "zpack image merge", keywords: "changtu pinjie 纵向 横向 拼图" },
-      { id: "image-livephoto", label: "实况照片", implemented: true, cliHint: "zpack image livephoto", keywords: "heic mov live photo shikuang 动态视频 提取" },
+      { id: "image-livephoto", label: "实况照片", implemented: true, cliHint: "zpack image livephoto / livephoto-make", keywords: "heic mov jpg live photo motion photo shikuang 动态视频 实况合成 提取" },
+      { id: "image-ocr", label: "图片识别", implemented: true, cliHint: "zpack image ocr / qr decode", keywords: "ocr qrcode qr erweima 二维码 扫码 解码 图片识别 文字识别 提取文字 粘贴截图" },
+      { id: "image-redact", label: "图片打码", implemented: true, cliHint: "zpack image redact", keywords: "dama 隐私打码 马赛克 高斯模糊 手机号 邮箱 证件 遮盖" },
       { id: "image-new", label: "新建图片", implemented: true, cliHint: "zpack image new", keywords: "xinjian 空白图 纯色 A4 A3 画布" },
     ],
   },
@@ -146,21 +159,33 @@ export const NAV_GROUPS: NavGroupSpec[] = [
       { id: "pdf-compress", label: "PDF 压缩", implemented: true, cliHint: "zpack pdf compress", keywords: "yasuo 瘦身" },
       { id: "pdf-encrypt", label: "PDF 加密", implemented: true, cliHint: "zpack pdf encrypt", keywords: "jiami 密码 保护" },
       { id: "pdf-decrypt", label: "PDF 解密", implemented: true, cliHint: "zpack pdf decrypt", keywords: "jiemi 移除密码" },
-      { id: "pdf-to-text", label: "PDF 提文字", implemented: true, cliHint: "zpack pdf to-text", keywords: "wenzi txt 纯文本 提取" },
+      { id: "pdf-to-text", label: "PDF 提文字", implemented: true, cliHint: "zpack pdf to-text [--ocr --ocr-engine builtin]", keywords: "wenzi txt ocr ppocr paddle 扫描件 纯文本 提取" },
     ],
   },
   {
     title: "文档",
     items: [
-      { id: "office", label: "Office 转 PDF", implemented: true, cliHint: "zpack office to-pdf", keywords: "word excel ppt wps doc xls pdf 导出" },
-      { id: "office-upgrade", label: "旧文档转新版", implemented: true, cliHint: "zpack office convert", keywords: "doc docx xls xlsx ppt pptx wps et dps 旧版 新版" },
-      { id: "ebook", label: "电子书", implemented: true, cliHint: "zpack ebook convert / detect", keywords: "epub mobi azw3 txt md html dianzishu" },
+      { id: "office", label: "Office 转 PDF", implemented: true, cliHint: "zpack office to-pdf / ofd", keywords: "word excel ppt wps doc xls ofd 发票 pdf 导出" },
+      { id: "office-upgrade", label: "旧文档转新版", implemented: true, cliHint: "zpack office convert", keywords: "doc docx docm dotx xls xlsx xlsm ppt pptx pptm wps et dps 旧版 新版 去宏" },
+      { id: "office-data", label: "表格与文档提取", implemented: true, cliHint: "zpack office sheet / extract / clean", keywords: "xlsx xls csv tsv json markdown ods html 表格互转 提取文字 宏清理" },
+      { id: "doc-images", label: "提取文档原图", implemented: true, cliHint: "zpack office extract-image / pdf extract-image", keywords: "pdf word docx doc wps ppt pptx excel xlsx xls ofd odt extract-image images tiqu tupian 提取图片 原图 插图" },
+      { id: "ebook", label: "电子书与漫画", implemented: true, cliHint: "zpack ebook convert / detect", keywords: "epub mobi azw3 fb2 cbz cbr pdf txt md html dianzishu 漫画" },
+    ],
+  },
+  {
+    title: "字体",
+    items: [
+      { id: "font-tool", label: "字体转换解包", implemented: true, cliHint: "zpack font convert / unpack", keywords: "ttf otf woff woff2 ttc otc 字体 转换 解包 网页字体" },
+      { id: "font-subset", label: "字体子集化", implemented: true, cliHint: "zpack font subset", keywords: "subset css font-face woff2 ttc 字体 子集化 精简 常用字 unicode" },
+      { id: "font-split", label: "网页字体分包", implemented: true, cliHint: "zpack font split", keywords: "split chunk woff2 css ttc cn-font-split 网页字体 分包 切片 按需加载" },
     ],
   },
   {
     title: "效率工具",
     items: [
+      { id: "qr-code", label: "二维码", implemented: true, cliHint: "zpack qr encode / sheet", keywords: "qrcode qr erweima 二维码 生码 美化 拼版 wifi 名片 草料" },
       { id: "rename", label: "批量重命名", implemented: true, cliHint: "zpack rename", keywords: "chongmingming 序号 前缀 后缀 替换 日期" },
+      { id: "file-meta", label: "文件时间属性", implemented: true, keywords: "meta timestamp mtime ctime 创建时间 修改时间 访问时间 只读 隐藏 属性" },
     ],
   },
   {
@@ -195,6 +220,7 @@ export const PAGE_LABELS: Record<PageId, string> = {
   "video-delogo": "视频去水印",
   "video-watermark": "视频加水印",
   "video-subtitle": "视频字幕",
+  "subtitle-convert": "字幕歌词互转",
   "video-filter": "视频滤镜调色",
   "video-metadata": "视频元数据",
   "video-gif": "视频转 GIF",
@@ -217,6 +243,8 @@ export const PAGE_LABELS: Record<PageId, string> = {
   "image-filter": "图片调色",
   "image-merge": "长图拼接",
   "image-livephoto": "实况照片",
+  "image-ocr": "图片识别",
+  "image-redact": "图片打码",
   "image-new": "新建图片",
   "pdf-edit": "PDF 编辑",
   "pdf-merge": "PDF 合并",
@@ -229,8 +257,15 @@ export const PAGE_LABELS: Record<PageId, string> = {
   "pdf-to-text": "PDF 提文字",
   office: "Office 转 PDF",
   "office-upgrade": "旧文档转新版",
-  ebook: "电子书",
+  "office-data": "表格与文档提取",
+  "doc-images": "提取文档原图",
+  ebook: "电子书与漫画",
   rename: "批量重命名",
+  "file-meta": "文件时间属性",
+  "font-tool": "字体转换解包",
+  "font-subset": "字体子集化",
+  "font-split": "网页字体分包",
+  "qr-code": "二维码",
   keys: "生成密钥",
   encrypt: "加密",
   decrypt: "解密",
@@ -397,6 +432,22 @@ export interface BurnDevice {
   product: string;
   media: string;
   status: string;
+}
+
+export interface DiscExistingEntry {
+  name: string;
+  isDir: boolean;
+  size: number | null;
+}
+
+export interface DiscExistingSummary {
+  hasContent: boolean;
+  volumeLabel: string;
+  filesystem: string;
+  usedBytes: number | null;
+  freeBytes: number | null;
+  entries: DiscExistingEntry[];
+  totalCount: number;
 }
 
 export type BurnWriteMode = "multi" | "mastered";

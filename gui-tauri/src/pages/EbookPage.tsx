@@ -1,11 +1,16 @@
 import { BookOpen, CheckCircle2, FolderOpen, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { SurfaceCard } from "@/components/ui/Card";
 import { PageContainer } from "@/components/ui/PageContainer";
-import { SegmentedControl } from "@/components/ui/SegmentedControl";
-import { EmptyDropHero, OpenSettingRow, OutputDirField, SingleFileCard } from "@/components/ui/SettingRow";
-import { useApp } from "@/context/AppContext";
+import { Select, type SelectOption } from "@/components/ui/Select";
+import {
+  EmptyDropHero,
+  OpenSettingRow,
+  OutputDirField,
+  SingleFileCard,
+} from "@/components/ui/SettingRow";
+import { useApp, type EbookTargetExt } from "@/context/AppContext";
 import {
   computeSuffixedOutput,
   pickFiles,
@@ -13,6 +18,7 @@ import {
   runBriefCommand,
 } from "@/lib/bridge";
 import { displayLeafName } from "@/lib/format";
+import { extractFileExtension } from "@/lib/mediaSpec";
 import { EBOOK_DIALOG_FILTERS } from "@/lib/pdfSpec";
 
 interface EbookDetectInfo {
@@ -23,10 +29,14 @@ interface EbookDetectInfo {
 const INPUT_CLASS =
   "h-8.5 w-full max-w-[280px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none";
 
+const COMIC_SOURCE_EXTS = new Set([".cbz", ".cbr", ".cb7", ".cbt"]);
+
 /**
- * 电子书格式转换：
- * - 零依赖内置纯 Rust 引擎：`TXT / Markdown / HTML ↔ EPUB 3`（自动识别章节标题生成目录）；
- * - 探测到本机 Calibre (`ebook-convert`) 时自动解锁 `MOBI / AZW3 / FB2 / RTF` 双向互转。
+ * 电子书与漫画格式转换（`zpack ebook convert`）：
+ * - 零依赖内置纯 Rust 引擎：
+ *   - 读：`EPUB / MOBI / AZW / AZW3 (KF8) / FB2 / FBZ / CBZ / CBR / CB7 / CBT / TXT / Markdown / HTML`；
+ *   - 写：`EPUB 3 / FB2 / CBZ / PDF（漫画直出）/ TXT / Markdown / HTML`；
+ * - 装有本机 Calibre (`ebook-convert`) 时额外解锁导出 `MOBI / AZW3` 及非漫画转 `PDF`。
  */
 export function EbookPage() {
   const { ebookState, setEbookState, selectEbookFile, launchTask, pushToast } = useApp();
@@ -77,9 +87,63 @@ export function EbookPage() {
     };
   }, [ebookState.sourcePath]);
 
+  const sourceExt = useMemo(
+    () => (ebookState.sourcePath ? extractFileExtension(ebookState.sourcePath).toLowerCase() : ""),
+    [ebookState.sourcePath],
+  );
+  const isComicSource = COMIC_SOURCE_EXTS.has(sourceExt);
+  const canExportPdf = isComicSource || detectInfo.calibreAvailable;
+  const canExportCbz = isComicSource || sourceExt === ".epub";
+
+  const targetOptions = useMemo<SelectOption<EbookTargetExt>[]>(
+    () => [
+      { value: ".epub", label: "EPUB 3 电子书 (.epub)" },
+      {
+        value: ".pdf",
+        label: canExportPdf ? "PDF 文档 (.pdf)" : "PDF 文档（非漫画需本机 Calibre）",
+        disabled: !canExportPdf,
+      },
+      { value: ".fb2", label: "FictionBook 2 (.fb2)" },
+      {
+        value: ".cbz",
+        label: canExportCbz ? "CBZ 漫画归档 (.cbz)" : "CBZ 漫画归档（限漫画与插图 EPUB）",
+        disabled: !canExportCbz,
+      },
+      { value: ".txt", label: "纯文本 (.txt)" },
+      { value: ".md", label: "Markdown (.md)" },
+      { value: ".html", label: "单页网页 (.html)" },
+      {
+        value: ".mobi",
+        label: detectInfo.calibreAvailable
+          ? "Kindle MOBI (.mobi)"
+          : "Kindle MOBI（导出需本机 Calibre）",
+        disabled: !detectInfo.calibreAvailable,
+      },
+      {
+        value: ".azw3",
+        label: detectInfo.calibreAvailable
+          ? "Kindle AZW3 (.azw3)"
+          : "Kindle AZW3（导出需本机 Calibre）",
+        disabled: !detectInfo.calibreAvailable,
+      },
+    ],
+    [canExportPdf, canExportCbz, detectInfo.calibreAvailable],
+  );
+
+  // 当前所选目标在切换源文件后若不可用，自动回落至可用默认格式
+  useEffect(() => {
+    const activeOpt = targetOptions.find((opt) => opt.value === ebookState.targetExt);
+    if (activeOpt?.disabled) {
+      setEbookState((prev) => ({
+        ...prev,
+        targetExt: isComicSource ? ".pdf" : ".epub",
+      }));
+    }
+  }, [targetOptions, ebookState.targetExt, isComicSource, setEbookState]);
+
   const handleBrowse = async () => {
     const picked = await pickFiles({
-      title: "选择电子书或文本文档",
+      title: "选择电子书、漫画或文本文档",
       multiple: false,
       directory: false,
       filters: EBOOK_DIALOG_FILTERS,
@@ -100,9 +164,13 @@ export function EbookPage() {
     if (!ebookState.sourcePath) return;
     setSubmitting(true);
     try {
+      const suffix =
+        sourceExt === ebookState.targetExt
+          ? `-converted${ebookState.targetExt}`
+          : ebookState.targetExt;
       const outPath = await computeSuffixedOutput(
         ebookState.sourcePath,
-        ebookState.targetExt,
+        suffix,
         ebookState.outDirOverride,
       );
       if (!outPath) {
@@ -134,18 +202,20 @@ export function EbookPage() {
   if (!ebookState.sourcePath) {
     return (
       <EmptyDropHero
-        title="拖入电子书或文本文档互转"
-        description="内置零依赖 TXT / Markdown / HTML ↔ EPUB 3（自动分章与目录），装有本机 Calibre 时自动扩展 MOBI / AZW3 / FB2"
-        fileLabel="选择电子书…"
+        title="拖入电子书、漫画或文本文档互转"
+        description="内置零依赖支持 EPUB 3 / MOBI / AZW3 / FB2 / CBZ / CBR / TXT / Markdown / HTML（漫画可直接合成为 PDF 或 EPUB 3）"
+        fileLabel="选择电子书或漫画…"
         onPickFiles={handleBrowse}
       />
     );
   }
 
   return (
-    <PageContainer size="lg" className="flex flex-col gap-4">
+    <PageContainer size="lg" className="flex flex-col gap-4 pb-10">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[13px] font-medium text-[var(--foreground)]">当前电子书</span>
+        <span className="text-[13px] font-medium text-[var(--foreground)]">
+          {isComicSource ? "当前漫画归档" : "当前电子书"}
+        </span>
         <Button variant="outline" size="sm" onClick={() => void handleBrowse()}>
           <FolderOpen className="h-3.5 w-3.5" />
           更换文件…
@@ -159,17 +229,19 @@ export function EbookPage() {
       />
 
       <SurfaceCard className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-[12px]">
-        <div className="flex items-center gap-2 text-[var(--foreground)]">
-          <BookOpen className="h-4 w-4 text-[var(--primary)]" />
-          <span>内置引擎：EPUB 3 ↔ TXT / MD / HTML</span>
+        <div className="flex flex-wrap items-center gap-2 text-[var(--foreground)]">
+          <BookOpen className="h-4 w-4 shrink-0 text-[var(--primary)]" />
+          <span>内置免 Calibre：MOBI / AZW3 / EPUB / FB2 / CBZ / CBR / TXT / MD / HTML</span>
           <span className="text-[var(--muted-foreground)]">·</span>
           {detectInfo.calibreAvailable ? (
             <span className="inline-flex items-center gap-1 font-medium text-[var(--success)]">
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Calibre 已就绪（支持 MOBI / AZW3）
+              Calibre 已就绪（可写出 MOBI / AZW3）
             </span>
           ) : (
-            <span className="text-[var(--muted-foreground)]">未检测到 Calibre（仅内置格式）</span>
+            <span className="text-[var(--muted-foreground)]">
+              未安装 Calibre（内置格式全部可用）
+            </span>
           )}
         </div>
         <Button variant="ghost" size="sm" disabled={detecting} onClick={() => void runDetect()}>
@@ -179,24 +251,20 @@ export function EbookPage() {
       </SurfaceCard>
 
       <div className="space-y-1">
-        <OpenSettingRow label="目标格式" hint="MOBI / AZW3 需本机已装 Calibre">
-          <SegmentedControl<typeof ebookState.targetExt>
+        <OpenSettingRow label="目标格式">
+          <Select<EbookTargetExt>
             ariaLabel="电子书目标格式"
             value={ebookState.targetExt}
-            options={[
-              { value: ".epub", label: "EPUB 3" },
-              { value: ".txt", label: "TXT" },
-              { value: ".html", label: "HTML" },
-              { value: ".mobi", label: "MOBI", disabled: !detectInfo.calibreAvailable },
-              { value: ".azw3", label: "AZW3", disabled: !detectInfo.calibreAvailable },
-            ]}
+            options={targetOptions}
+            minMenuWidth={248}
+            className="w-[248px]"
             onChange={(targetExt) => setEbookState((prev) => ({ ...prev, targetExt }))}
           />
         </OpenSettingRow>
 
-        {ebookState.targetExt === ".epub" && (
+        {(ebookState.targetExt === ".epub" || ebookState.targetExt === ".fb2") && (
           <>
-            <OpenSettingRow label="书名" hint="留空沿用文件名">
+            <OpenSettingRow label="书名" hint="留空沿用原元数据或文件名">
               <input
                 type="text"
                 value={ebookState.title}
@@ -205,7 +273,7 @@ export function EbookPage() {
                 className={INPUT_CLASS}
               />
             </OpenSettingRow>
-            <OpenSettingRow label="作者" hint="写入 EPUB 元数据">
+            <OpenSettingRow label="作者" hint="写入电子书元数据">
               <input
                 type="text"
                 value={ebookState.author}
@@ -235,7 +303,12 @@ export function EbookPage() {
         >
           取消
         </Button>
-        <Button variant="primary" size="lg" disabled={submitting} onClick={() => void handleConvert()}>
+        <Button
+          variant="primary"
+          size="lg"
+          disabled={submitting}
+          onClick={() => void handleConvert()}
+        >
           转换为 {ebookState.targetExt.slice(1).toUpperCase()}
         </Button>
       </div>

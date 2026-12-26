@@ -11,15 +11,23 @@ import {
   isVideoToolKey,
   useApp,
 } from "@/context/AppContext";
-import { subscribeNativeDrop, toggleMaximizeWindow } from "@/lib/bridge";
+import {
+  dispatchScopedNativeDrop,
+  subscribeNativeDrop,
+  toggleMaximizeWindow,
+} from "@/lib/bridge";
 import { ArchiveBrowsePage } from "@/pages/ArchiveBrowsePage";
 import { BurnPage } from "@/pages/BurnPage";
 import { CompressPage } from "@/pages/CompressPage";
 import { DecryptPage, EncryptPage, KeysPage } from "@/pages/CryptoPages";
+import { DocImagesPage } from "@/pages/DocImagesPage";
 import { EbookPage } from "@/pages/EbookPage";
 import { Base64Page, HashPage, RandomPasswordPage, RandomUuidPage } from "@/pages/EncodingPages";
 import { ExtractPage } from "@/pages/ExtractPage";
+import { FileMetaPage } from "@/pages/FileMetaPage";
 import { HomePage } from "@/pages/HomePage";
+import { ImageOcrPage } from "@/pages/ImageOcrPage";
+import { ImageRedactPage } from "@/pages/ImageRedactPage";
 import {
   ImageCropPage,
   ImageFilterPage,
@@ -59,7 +67,9 @@ import {
   VideoSubtitlePage,
   VideoWatermarkPage,
 } from "@/pages/MediaPages";
+import { FontConvertPage, FontSplitPage, FontSubsetPage } from "@/pages/FontPages";
 import { OfficeToPdfPage, OfficeUpgradePage } from "@/pages/OfficeConvertPage";
+import { OfficeDataPage } from "@/pages/OfficeDataPage";
 import { PdfEditPage } from "@/pages/PdfEditPage";
 import { PdfMergePage } from "@/pages/PdfMergePage";
 import {
@@ -71,8 +81,10 @@ import {
   PdfToImagesPage,
   PdfToTextPage,
 } from "@/pages/PdfToolsPage";
+import { QrCodePage } from "@/pages/QrCodePage";
 import { RenamePage } from "@/pages/RenamePage";
 import { SettingsPage } from "@/pages/SettingsPage";
+import { SubtitleConvertPage } from "@/pages/SubtitleConvertPage";
 import { TasksPage } from "@/pages/TasksPage";
 import { PAGE_LABELS, type PageId } from "@/types/app";
 
@@ -89,7 +101,7 @@ function dropTargetPrompt(page: PageId): string | null {
     case "archive":
       return "松开查看归档内容与校验完整性";
     case "media":
-      return "松开载入视频（转换格式 / 压缩体积 / 场景预设）";
+      return "松开载入视频或本地 .m3u8 分片清单";
     case "video-clip":
       return "松开载入视频截取片段";
     case "video-split":
@@ -97,7 +109,7 @@ function dropTargetPrompt(page: PageId): string | null {
     case "video-speed":
       return "松开载入视频调整播放倍速";
     case "video-merge":
-      return "松开载入主视频开始多段拼接";
+      return "松开添加到视频拼接清单（支持一次拖入多段或重复添加）";
     case "video-mux":
       return "松开载入视频消音或配乐";
     case "video-demux":
@@ -112,6 +124,8 @@ function dropTargetPrompt(page: PageId): string | null {
       return "松开载入视频添加水印";
     case "video-subtitle":
       return "松开载入视频封装、烧录或提取字幕";
+    case "subtitle-convert":
+      return "松开添加字幕或 LRC 歌词文件批量互转";
     case "video-filter":
       return "松开载入视频防抖、调色或补边";
     case "video-metadata":
@@ -121,13 +135,13 @@ function dropTargetPrompt(page: PageId): string | null {
     case "video-screenshot":
       return "松开载入视频截取高清静帧";
     case "video-cover":
-      return "松开载入视频嵌入封面缩略图";
+      return "松开载入视频，或将图片直接设为视频封面";
     case "video-insert-frame":
       return "松开载入视频插入静帧画面";
     case "audio":
       return "松开载入音频或视频（转换 / 提取音轨 / 压缩）";
     case "audio-merge":
-      return "松开载入主音频首尾拼接";
+      return "松开添加到音频拼接清单（支持一次拖入多段或重复添加）";
     case "audio-mix":
       return "松开载入主音频多轨混音";
     case "audio-clip":
@@ -137,7 +151,7 @@ function dropTargetPrompt(page: PageId): string | null {
     case "audio-filter":
       return "松开载入音频调整音效滤镜";
     case "audio-cover":
-      return "松开载入音频嵌入专辑封面";
+      return "松开载入音频，或将图片直接设为专辑封面";
     case "audio-metadata":
       return "松开载入音频编辑或清除 ID3 标签";
     case "image":
@@ -155,7 +169,11 @@ function dropTargetPrompt(page: PageId): string | null {
     case "image-merge":
       return "松开添加到长图拼接清单";
     case "image-livephoto":
-      return "松开添加实况照片（提取配对动态视频）";
+      return "松开载入实况照片提取视频，或拖入短视频合成实况照片";
+    case "image-ocr":
+      return "松开载入图片进行离线识字与二维码识别（多图自动批量扫码）";
+    case "image-redact":
+      return "松开载入图片进行交互式打码";
     case "pdf-edit":
       return "松开载入 PDF 进入可视化编辑";
     case "pdf-merge":
@@ -175,13 +193,25 @@ function dropTargetPrompt(page: PageId): string | null {
     case "pdf-to-text":
       return "松开载入 PDF 提取纯文本";
     case "office":
-      return "松开载入 Office / WPS 文档导出为 PDF";
+      return "松开载入 OFD 发票或 Office / WPS 文档导出为 PDF";
     case "office-upgrade":
-      return "松开载入旧版文档（DOC/WPS/XLS/ET/PPT/DPS）转为新版";
+      return "松开载入旧版或带宏/模板文档转为标准新版";
+    case "office-data":
+      return "松开载入表格或文档（表格互转 / 文本提取 / 宏清理）";
+    case "doc-images":
+      return "松开添加 PDF 或 Office 文档提取内嵌原图";
     case "ebook":
-      return "松开载入电子书或文本文档（EPUB / TXT / MD / HTML）";
+      return "松开载入电子书、漫画归档或文本文档";
     case "rename":
       return "松开添加到批量重命名清单";
+    case "file-meta":
+      return "松开添加文件或文件夹修改创建时间、修改时间与属性";
+    case "font-tool":
+      return "松开添加字体或 TTC 合集（WOFF2 / WOFF / TTF / OTF 互转或解包）";
+    case "font-subset":
+      return "松开载入字体（含 TTC/OTC）按需裁切子集并生成 CSS";
+    case "font-split":
+      return "松开载入字体（含 TTC/OTC）按 70KB 切分为网页按需分包";
     case "encrypt":
       return "松开载入待加密文件或 .pem 公钥";
     case "decrypt":
@@ -203,15 +233,26 @@ function AppShell() {
     addCompressPaths,
     addBurnPaths,
     selectArchiveBrowsePaths,
+    addVideoMergePaths,
+    addAudioMergePaths,
     selectSingleFileForPage,
     addImagePathsForTool,
+    selectLivePhotoInput,
+    selectImageOcrFile,
+    selectImageRedactFile,
     setExtractState,
     addPdfMergePaths,
     loadPdfEditSource,
     setPdfToolsState,
     selectOfficeFile,
+    selectOfficeDataFile,
+    addDocImagesPaths,
     selectEbookFile,
     addRenamePaths,
+    addFileMetaPaths,
+    addFontToolPaths,
+    selectFontSingleFile,
+    addSubtitleConvertPaths,
     dropPathsForCipher,
     selectBase64File,
     hashState,
@@ -225,6 +266,46 @@ function AppShell() {
   const hashModeRef = useRef(hashState.mode);
   hashModeRef.current = hashState.mode;
 
+  // 桌面原生体验保护：拦截非文本输入框的浏览器默认右键菜单与 F5 / Ctrl+R 网页刷新
+  useEffect(() => {
+    const isEditableTextTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) {
+        return false;
+      }
+      const editable = target.closest(
+        'textarea, [contenteditable="true"], input:not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]):not([type="color"])',
+      );
+      return Boolean(editable);
+    };
+
+    const handleContextMenu = (event: MouseEvent) => {
+      if (isEditableTextTarget(event.target)) {
+        return;
+      }
+      event.preventDefault();
+    };
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (import.meta.env.DEV) {
+        return;
+      }
+      const lowerKey = event.key.toLowerCase();
+      if (
+        event.key === "F5" ||
+        ((event.ctrlKey || event.metaKey) && lowerKey === "r")
+      ) {
+        event.preventDefault();
+      }
+    };
+
+    window.addEventListener("contextmenu", handleContextMenu);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("contextmenu", handleContextMenu);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
+
   // 订阅 Tauri 2 原生窗口文件拖放事件（直接拿到跨平台 OS 路径，无手写 file:// 解析）
   useEffect(() => {
     let active = true;
@@ -232,6 +313,10 @@ function AppShell() {
 
     void subscribeNativeDrop((event) => {
       if (!active) {
+        return;
+      }
+      if (dispatchScopedNativeDrop(event)) {
+        setDropHovering(false);
         return;
       }
       const page = activePageRef.current;
@@ -252,6 +337,10 @@ function AppShell() {
         void addBurnPaths(event.paths);
       } else if (page === "archive") {
         void selectArchiveBrowsePaths(event.paths);
+      } else if (page === "video-merge") {
+        void addVideoMergePaths(event.paths);
+      } else if (page === "audio-merge") {
+        void addAudioMergePaths(event.paths);
       } else if (
         page === "media" ||
         page === "audio" ||
@@ -259,6 +348,14 @@ function AppShell() {
         isAudioToolKey(page)
       ) {
         void selectSingleFileForPage(page, event.paths);
+      } else if (page === "subtitle-convert") {
+        void addSubtitleConvertPaths(event.paths);
+      } else if (page === "image-livephoto") {
+        void selectLivePhotoInput(event.paths);
+      } else if (page === "image-ocr") {
+        void selectImageOcrFile(event.paths);
+      } else if (page === "image-redact") {
+        void selectImageRedactFile(event.paths);
       } else if (page === "image" || isImageToolKey(page)) {
         void addImagePathsForTool(page, event.paths);
       } else if (page === "pdf-merge") {
@@ -307,10 +404,22 @@ function AppShell() {
         }));
       } else if (page === "office" || page === "office-upgrade") {
         void selectOfficeFile(page === "office" ? "to-pdf" : "upgrade", event.paths);
+      } else if (page === "office-data") {
+        void selectOfficeDataFile(event.paths);
+      } else if (page === "doc-images") {
+        void addDocImagesPaths(event.paths);
       } else if (page === "ebook") {
         void selectEbookFile(event.paths);
       } else if (page === "rename") {
         void addRenamePaths(event.paths);
+      } else if (page === "file-meta") {
+        void addFileMetaPaths(event.paths);
+      } else if (page === "font-tool") {
+        void addFontToolPaths(event.paths);
+      } else if (page === "font-subset") {
+        void selectFontSingleFile("subset", event.paths);
+      } else if (page === "font-split") {
+        void selectFontSingleFile("split", event.paths);
       } else if (page === "encrypt" || page === "decrypt") {
         void dropPathsForCipher(page, event.paths);
       } else if (page === "base64") {
@@ -339,15 +448,26 @@ function AppShell() {
     addCompressPaths,
     addBurnPaths,
     selectArchiveBrowsePaths,
+    addVideoMergePaths,
+    addAudioMergePaths,
     selectSingleFileForPage,
     addImagePathsForTool,
+    selectLivePhotoInput,
+    selectImageOcrFile,
+    selectImageRedactFile,
     setExtractState,
     addPdfMergePaths,
     loadPdfEditSource,
     setPdfToolsState,
     selectOfficeFile,
+    selectOfficeDataFile,
+    addDocImagesPaths,
     selectEbookFile,
     addRenamePaths,
+    addFileMetaPaths,
+    addFontToolPaths,
+    selectFontSingleFile,
+    addSubtitleConvertPaths,
     dropPathsForCipher,
     selectBase64File,
     addHashPaths,
@@ -394,6 +514,8 @@ function AppShell() {
         return <VideoWatermarkPage />;
       case "video-subtitle":
         return <VideoSubtitlePage />;
+      case "subtitle-convert":
+        return <SubtitleConvertPage />;
       case "video-filter":
         return <VideoFilterPage />;
       case "video-metadata":
@@ -438,6 +560,10 @@ function AppShell() {
         return <ImageMergePage />;
       case "image-livephoto":
         return <ImageLivePhotoPage />;
+      case "image-ocr":
+        return <ImageOcrPage />;
+      case "image-redact":
+        return <ImageRedactPage />;
       case "image-new":
         return <ImageNewPage />;
       case "pdf-edit":
@@ -462,10 +588,24 @@ function AppShell() {
         return <OfficeToPdfPage />;
       case "office-upgrade":
         return <OfficeUpgradePage />;
+      case "office-data":
+        return <OfficeDataPage />;
+      case "doc-images":
+        return <DocImagesPage />;
       case "ebook":
         return <EbookPage />;
       case "rename":
         return <RenamePage />;
+      case "file-meta":
+        return <FileMetaPage />;
+      case "font-tool":
+        return <FontConvertPage />;
+      case "font-subset":
+        return <FontSubsetPage />;
+      case "font-split":
+        return <FontSplitPage />;
+      case "qr-code":
+        return <QrCodePage />;
       case "keys":
         return <KeysPage />;
       case "encrypt":
@@ -517,8 +657,14 @@ function AppShell() {
           {showRightWindowControls && <WindowControls os={engineInfo?.os} />}
         </header>
 
-        {/* 主滚动内容区 */}
-        <div className="relative z-10 flex-1 overflow-y-auto px-4 pt-4 sm:px-7">
+        {/* 主内容区：视频转 GIF 采用剪映风格全屏无外层滚动 NLE 工作台，其余工具页保持标准滚动容器 */}
+        <div
+          className={
+            activePage === "video-gif"
+              ? "relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden"
+              : "relative z-10 flex-1 overflow-y-auto px-4 pt-4 sm:px-7"
+          }
+        >
           {renderPage()}
         </div>
 

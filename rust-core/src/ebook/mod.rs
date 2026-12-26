@@ -5,6 +5,10 @@
 //! `OEBPS/content.opf` + `OEBPS/nav.xhtml` + 章节 XHTML），直接复用依赖树里已有的 `zip` crate，
 //! 不引入任何新依赖。
 
+pub(crate) mod comic;
+pub(crate) mod fb2;
+pub(crate) mod mobi;
+
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -122,27 +126,102 @@ pub fn detect(explicit_calibre: Option<&str>) -> DetectReport {
         None => (false, String::new(), String::new()),
     };
     DetectReport {
-        builtin_formats: vec!["epub", "txt", "md", "html"],
+        builtin_formats: vec![
+            "epub", "txt", "md", "html", "mobi", "azw3", "azw", "fb2", "cbz", "cbr", "pdf",
+        ],
         calibre_available,
         calibre_path,
         calibre_version,
     }
 }
 
-/// 电子书转换入口：能走内置纯 Rust（TXT/MD/HTML ↔ EPUB）优先内置；其余（MOBI/AZW3 等）走本机 Calibre
+/// 电子书转换入口：内置纯 Rust 优先（TXT/MD/HTML/FB2 ↔ EPUB、MOBI/AZW3 → EPUB/TXT/MD/HTML/FB2、CBZ/CBR ↔ PDF/EPUB）；其余走本机 Calibre
 pub fn convert(
     input: &str,
     output: &str,
     options: &ConvertOptions,
     log: Log<'_>,
 ) -> Result<ConvertReport, String> {
-    if std::fs::metadata(input).is_err() {
-        return Err(format!("路径不存在: {input}"));
-    }
-    let src_ext = gopath::ext(input).to_lowercase();
+    let input_meta = std::fs::metadata(input).map_err(|_| format!("路径不存在: {input}"))?;
+    let src_ext = if input.to_ascii_lowercase().ends_with(".fb2.zip") {
+        ".fbz".to_string()
+    } else {
+        gopath::ext(input).to_lowercase()
+    };
     let dst_ext = gopath::ext(output).to_lowercase();
-    if src_ext.is_empty() || dst_ext.is_empty() {
-        return Err("输入与输出均须带明确扩展名（如 .epub / .txt / .md / .html / .mobi / .azw3）".to_string());
+    if dst_ext.is_empty() || (src_ext.is_empty() && !input_meta.is_dir()) {
+        return Err(
+            "输入与输出均须带明确扩展名（如 .epub / .txt / .md / .html / .mobi / .azw3 / .fb2 / .cbz / .pdf）"
+                .to_string(),
+        );
+    }
+
+    // 1. 漫画包家族（CBZ / CBR / CB7 / CBT → PDF / EPUB / CBZ；或 目录 / 插画 EPUB → CBZ）
+    if comic::is_comic_ext(&src_ext) {
+        let pages = comic::convert_comic_archive(
+            input,
+            output,
+            &dst_ext,
+            &options.title,
+            &options.author,
+            log,
+        )?;
+        return Ok(build_report(input, output, &src_ext, &dst_ext, "builtin", pages));
+    }
+    if dst_ext == ".cbz" {
+        let src_label = if input_meta.is_dir() { "dir" } else { &src_ext };
+        let pages = comic::convert_to_cbz(input, output, &src_ext)?;
+        return Ok(build_report(input, output, src_label, &dst_ext, "builtin", pages));
+    }
+
+    // 2. 纯内置 MOBI / AZW / AZW3 读取 → EPUB / TXT / MD / HTML / FB2
+    if matches!(src_ext.as_str(), ".mobi" | ".azw" | ".azw3")
+        && (dst_ext == ".epub" || dst_ext == ".fb2" || BUILTIN_TEXT_EXTS.contains(&dst_ext.as_str()))
+    {
+        match mobi::read_mobi_file(input) {
+            Ok(parsed) => {
+                let chapters = convert_parsed_chapters_to_target(
+                    &parsed.title,
+                    &parsed.author,
+                    parsed.chapters,
+                    output,
+                    &dst_ext,
+                    options,
+                    log,
+                )?;
+                return Ok(build_report(input, output, &src_ext, &dst_ext, "builtin", chapters));
+            }
+            Err(mobi_err) => {
+                // 若遇罕见旧版 HUFF/CDIC 压缩且本机恰有 Calibre，则平滑交由 Calibre 兜底
+                if find_calibre(options.calibre_path.as_deref()).is_none() {
+                    return Err(mobi_err);
+                }
+                log(format!("内置 MOBI 读取受限（{mobi_err}），自动切换本机 Calibre"));
+            }
+        }
+    }
+
+    // 3. 纯内置 FB2 / FBZ 读取 → EPUB / TXT / MD / HTML / FB2
+    if matches!(src_ext.as_str(), ".fb2" | ".fbz")
+        && (dst_ext == ".epub" || dst_ext == ".fb2" || BUILTIN_TEXT_EXTS.contains(&dst_ext.as_str()))
+    {
+        let parsed = fb2::read_fb2_file(input)?;
+        let chapters = convert_parsed_chapters_to_target(
+            &parsed.title,
+            &parsed.author,
+            parsed.chapters,
+            output,
+            &dst_ext,
+            options,
+            log,
+        )?;
+        return Ok(build_report(input, output, &src_ext, &dst_ext, "builtin", chapters));
+    }
+
+    // 4. 任意内置源（EPUB / TXT / MD / HTML）写出为 .fb2
+    if dst_ext == ".fb2" && (src_ext == ".epub" || BUILTIN_TEXT_EXTS.contains(&src_ext.as_str())) {
+        let chapters = convert_builtin_source_to_fb2(input, output, &src_ext, options, log)?;
+        return Ok(build_report(input, output, &src_ext, &dst_ext, "builtin", chapters));
     }
 
     let builtin_to_epub = dst_ext == ".epub" && BUILTIN_TEXT_EXTS.contains(&src_ext.as_str());
@@ -200,9 +279,144 @@ fn build_report(
 }
 
 /// 一章的结构：标题与正文 XHTML 片段
-struct Chapter {
-    title: String,
-    body_html: String,
+pub(crate) struct Chapter {
+    pub(crate) title: String,
+    pub(crate) body_html: String,
+}
+
+fn convert_parsed_chapters_to_target(
+    parsed_title: &str,
+    parsed_author: &str,
+    raw_chapters: Vec<(String, String)>,
+    output: &str,
+    dst_ext: &str,
+    options: &ConvertOptions,
+    log: Log<'_>,
+) -> Result<usize, String> {
+    let effective_title = if !options.title.trim().is_empty() {
+        options.title.trim()
+    } else if !parsed_title.trim().is_empty() {
+        parsed_title.trim()
+    } else {
+        "电子书"
+    };
+    let effective_author = if !options.author.trim().is_empty() {
+        options.author.trim()
+    } else if !parsed_author.trim().is_empty() {
+        parsed_author.trim()
+    } else {
+        "zpack"
+    };
+    let count = raw_chapters.len().max(1);
+    log(format!("内置引擎解析出 {count} 章内容"));
+
+    match dst_ext {
+        ".epub" => {
+            let chapters: Vec<Chapter> = raw_chapters
+                .into_iter()
+                .map(|(title, body_html)| Chapter { title, body_html })
+                .collect();
+            write_epub_atomic(output, effective_title, effective_author, &chapters)?;
+        }
+        ".fb2" => {
+            let xml = fb2::encode_fb2_xml(effective_title, effective_author, &raw_chapters);
+            write_string_atomic(output, &xml)?;
+        }
+        ".html" | ".htm" => {
+            let sections: Vec<String> = raw_chapters.into_iter().map(|(_, html)| html).collect();
+            let doc = format!(
+                "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"utf-8\"><title>{}</title><style>body{{max-width:780px;margin:2rem auto;padding:0 1.2rem;line-height:1.8;font-family:system-ui,sans-serif;}}</style></head>\n<body>\n{}\n</body>\n</html>\n",
+                escape_xml(effective_title),
+                sections.join("\n<hr/>\n")
+            );
+            write_string_atomic(output, &doc)?;
+        }
+        ".md" | ".markdown" => {
+            let sections: Vec<String> = raw_chapters
+                .into_iter()
+                .map(|(_, html)| html_to_markdown(&html))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            write_string_atomic(output, &sections.join("\n\n"))?;
+        }
+        _ => {
+            let sections: Vec<String> = raw_chapters
+                .into_iter()
+                .map(|(_, html)| html_to_plain_text(&html))
+                .filter(|s| !s.trim().is_empty())
+                .collect();
+            write_string_atomic(output, &sections.join("\n\n"))?;
+        }
+    }
+    Ok(count)
+}
+
+fn convert_builtin_source_to_fb2(
+    input: &str,
+    output: &str,
+    src_ext: &str,
+    options: &ConvertOptions,
+    log: Log<'_>,
+) -> Result<usize, String> {
+    let fallback_title = Path::new(input)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("电子书")
+        .to_string();
+    let title = if options.title.trim().is_empty() {
+        fallback_title.clone()
+    } else {
+        options.title.trim().to_string()
+    };
+    let author = if options.author.trim().is_empty() {
+        "zpack".to_string()
+    } else {
+        options.author.trim().to_string()
+    };
+
+    let pairs: Vec<(String, String)> = if src_ext == ".epub" {
+        let file =
+            std::fs::File::open(input).map_err(|io_err| format!("打开 EPUB 失败: {io_err}"))?;
+        let mut archive =
+            ZipArchive::new(file).map_err(|zip_err| format!("无效的 EPUB: {zip_err}"))?;
+        let opf_path = read_zip_string(&mut archive, "META-INF/container.xml")
+            .and_then(|xml| extract_attr(&xml, "full-path"))
+            .unwrap_or_else(|| "OEBPS/content.opf".to_string());
+        let opf_dir = opf_path
+            .rsplit_once('/')
+            .map(|(prefix, _)| prefix.to_string())
+            .unwrap_or_default();
+        let paths = match read_zip_string(&mut archive, &opf_path) {
+            Some(opf_xml) => parse_opf_spine_paths(&opf_xml, &opf_dir),
+            None => collect_fallback_xhtml_paths(&archive),
+        };
+        let mut list = Vec::new();
+        for (idx, p) in paths.iter().enumerate() {
+            if let Some(xhtml) = read_zip_string(&mut archive, p) {
+                list.push((format!("第 {} 章", idx + 1), extract_html_body(&xhtml)));
+            }
+        }
+        list
+    } else {
+        let raw_bytes =
+            std::fs::read(input).map_err(|io_err| format!("读取源文件失败: {io_err}"))?;
+        let (raw, _) = crate::media::studio::decode_text_smart(&raw_bytes);
+        let chs = match src_ext {
+            ".md" | ".markdown" => markdown_to_chapters(&raw, &title),
+            ".html" | ".htm" => vec![Chapter {
+                title: title.clone(),
+                body_html: extract_html_body(&raw),
+            }],
+            _ => plain_text_to_chapters(&raw, &title),
+        };
+        chs.into_iter().map(|c| (c.title, c.body_html)).collect()
+    };
+
+    let count = pairs.len().max(1);
+    log(format!("按 {count} 章导出 FictionBook 2.0 (.fb2)"));
+    let xml = fb2::encode_fb2_xml(&title, &author, &pairs);
+    write_string_atomic(output, &xml)?;
+    Ok(count)
 }
 
 /// TXT / Markdown / HTML → 标准 EPUB 3（自动识别 UTF-8 / UTF-16 / GBK 中文文本）
@@ -301,7 +515,7 @@ fn looks_like_chapter_heading(line: &str) -> bool {
 }
 
 /// 轻量 Markdown → 章节 XHTML（按一级 `#` 标题切章，支持标题/无序列表/引用/代码块/段落）
-fn markdown_to_chapters(markdown: &str, fallback_title: &str) -> Vec<Chapter> {
+pub(crate) fn markdown_to_chapters(markdown: &str, fallback_title: &str) -> Vec<Chapter> {
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut current_title = fallback_title.to_string();
     let mut html_lines: Vec<String> = Vec::new();
@@ -369,7 +583,7 @@ fn markdown_to_chapters(markdown: &str, fallback_title: &str) -> Vec<Chapter> {
 }
 
 /// 抽取 HTML 文档 `<body>...</body>` 内部内容（若无 body 标签则取全文）
-fn extract_html_body(html: &str) -> String {
+pub(crate) fn extract_html_body(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     if let Some(body_start) = lower.find("<body")
         && let Some(tag_end_rel) = lower[body_start..].find('>')
@@ -545,7 +759,7 @@ fn write_epub_atomic(
     Ok(())
 }
 
-fn write_zip_entry(
+pub(crate) fn write_zip_entry(
     archive: &mut ZipWriter<std::fs::File>,
     entry_name: &str,
     options: SimpleFileOptions,
@@ -741,7 +955,7 @@ fn collect_fallback_xhtml_paths(archive: &ZipArchive<std::fs::File>) -> Vec<Stri
     paths
 }
 
-fn html_to_plain_text(html: &str) -> String {
+pub(crate) fn html_to_plain_text(html: &str) -> String {
     let body = extract_html_body(html);
     let mut output = String::with_capacity(body.len());
     let mut in_tag = false;
@@ -777,7 +991,7 @@ fn html_to_plain_text(html: &str) -> String {
         .join("\n\n")
 }
 
-fn html_to_markdown(html: &str) -> String {
+pub(crate) fn html_to_markdown(html: &str) -> String {
     let body = extract_html_body(html);
     let mut output = String::with_capacity(body.len());
     let mut in_tag = false;

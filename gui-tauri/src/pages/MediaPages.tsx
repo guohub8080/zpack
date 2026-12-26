@@ -1,14 +1,18 @@
-import { Check, ChevronDown, Copy, Cpu, Film, Flame, Loader2, Music, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
+import { Copy, Flame, Loader2, Sparkles, TriangleAlert, Wand2 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { FieldRow, SurfaceCard } from "@/components/ui/Card";
+import { Switch } from "@/components/ui/Switch";
+import { AudioMergeStudio } from "@/components/media/AudioMergeStudio";
 import {
   AudioClipPanel,
   AudioCoverPanel,
   AudioFilterPanel,
-  AudioMergePanel,
   AudioMetadataPanel,
   AudioMixPanel,
   AudioSplitPanel,
 } from "@/components/media/AudioToolPanels";
+import { VideoGifStudio } from "@/components/media/VideoGifStudio";
+import { VideoMergeStudio } from "@/components/media/VideoMergeStudio";
 import {
   VideoClipPanel,
   VideoCoverPanel,
@@ -16,9 +20,7 @@ import {
   VideoDelogoPanel,
   VideoDemuxPanel,
   VideoFilterPanel,
-  VideoGifPanel,
   VideoInsertFramePanel,
-  VideoMergePanel,
   VideoMetadataPanel,
   VideoMuxPanel,
   VideoRotatePanel,
@@ -34,10 +36,9 @@ import { FilePickActions } from "@/components/ui/FilePickActions";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { Select, type SelectOption } from "@/components/ui/Select";
-import { EmptyDropHero, OpenSettingRow, OutputDirField } from "@/components/ui/SettingRow";
+import { EmptyDropHero, OutputDirField } from "@/components/ui/SettingRow";
 import { useApp, type AudioToolKey, type VideoToolKey } from "@/context/AppContext";
 import {
-  computeMultiProfileOutputs,
   computeSuffixedOutput,
   pickFiles,
   resolveParentDir,
@@ -47,21 +48,22 @@ import {
 import { cn } from "@/lib/cn";
 import { displayLeafName, humanSize } from "@/lib/format";
 import {
-  AUDIO_BITRATE_CHIPS,
-  AUDIO_COMPRESS_MODE_OPTIONS,
   AUDIO_FORMAT_OPTIONS,
   AUDIO_OR_VIDEO_DIALOG_FILTERS,
-  AUDIO_SAMPLE_RATE_CHIPS,
+  VIDEO_BAKE_MODE_OPTIONS,
   VIDEO_CODEC_OPTIONS,
   VIDEO_DIALOG_FILTERS,
   VIDEO_FORMAT_OPTIONS,
-  VIDEO_HWACCEL_OPTIONS,
+  VIDEO_RATE_CONTROL_OPTIONS,
   VIDEO_SCENE_PRESETS,
   VIDEO_SCREEN_OPTIONS,
   VIDEO_TARGET_MODE_OPTIONS,
   describeBakeableKind,
+  describeHwAccelModeHint,
   extractFileExtension,
+  fitVideoScreenBox,
   formatAudioChannels,
+  formatHwAccelFamilyLabel,
   formatMediaBitrate,
   formatMediaDuration,
   formatMediaInfoText,
@@ -70,23 +72,18 @@ import {
   isVideoFileExtension,
   resolveNativeAudioTarget,
   type AudioChannelMode,
-  type AudioCompressMode,
   type AudioFormatExt,
   type AudioOutputChoice,
   type MediaAdviceItem,
   type MediaInfoReport,
+  type VideoBakeOptionMode,
   type VideoCodecOption,
   type VideoFormatExt,
   type VideoHwAccelMode,
+  type VideoRateControlMode,
   type VideoScreenPreset,
   type VideoTargetMode,
 } from "@/lib/mediaSpec";
-
-/** 100MB 字节数（用于估算提示） */
-const BYTES_100MB = 100 * 1024 * 1024;
-
-/** 25MB 字节数（用于估算提示） */
-const BYTES_25MB = 25 * 1024 * 1024;
 
 /** 复用父目录解析 hook */
 function useDefaultParentDir(sourcePath: string): string {
@@ -109,63 +106,171 @@ function useDefaultParentDir(sourcePath: string): string {
   return defaultDir;
 }
 
-/** 通用快捷值芯片行 */
-function QuickValueChips({
-  values,
-  current,
-  disabled = false,
-  onSelect,
-}: {
-  values: string[];
-  current: string;
-  disabled?: boolean;
-  onSelect: (value: string) => void;
-}) {
-  const normalized = current.trim().toLowerCase();
-  return (
-    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-      {values.map((item) => {
-        const active = !disabled && normalized === item.toLowerCase();
-        return (
-          <button
-            key={item}
-            type="button"
-            disabled={disabled}
-            onClick={() => onSelect(active ? "" : item)}
-            className={cn(
-              "h-6 cursor-pointer rounded-md border px-2 font-mono text-[11.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-45",
-              active
-                ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_11%,var(--surface))] font-medium text-[var(--primary)]"
-                : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]",
-            )}
-          >
-            {item}
-          </button>
-        );
-      })}
-    </div>
-  );
+/** 规范化编解码器显示名（避免原始 `H264` / `PCM_S16LE` 粗糙拼接） */
+function formatCodecDisplayName(rawCodec: string): string {
+  const lower = rawCodec.trim().toLowerCase();
+  switch (lower) {
+    case "h264":
+    case "avc1":
+      return "H.264";
+    case "hevc":
+    case "h265":
+      return "HEVC";
+    case "av1":
+      return "AV1";
+    case "vp9":
+      return "VP9";
+    case "vp8":
+      return "VP8";
+    case "mpeg4":
+      return "MPEG-4";
+    case "mpeg2video":
+      return "MPEG-2";
+    case "prores":
+      return "ProRes";
+    case "mjpeg":
+      return "MJPEG";
+    case "aac":
+      return "AAC";
+    case "mp3":
+      return "MP3";
+    case "opus":
+      return "Opus";
+    case "vorbis":
+      return "Vorbis";
+    case "flac":
+      return "FLAC";
+    case "alac":
+      return "ALAC";
+    case "ac3":
+      return "AC-3";
+    case "eac3":
+      return "E-AC-3";
+    case "dts":
+      return "DTS";
+    case "pcm_s16le":
+    case "pcm_s16be":
+      return "PCM 16-bit";
+    case "pcm_s24le":
+    case "pcm_s24be":
+      return "PCM 24-bit";
+    case "pcm_f32le":
+      return "PCM 32-bit";
+    default:
+      return rawCodec.trim().toUpperCase();
+  }
 }
 
-/** 体检信息徽章小胶囊 */
-function SpecPill({
-  children,
-  accent = false,
+/** 规范化容器封装显示名（优先取真实文件后缀，避免 ffprobe 返回 `MOV,MP4,M4A,3GP` 长串） */
+function formatContainerDisplayName(rawFormat: string, sourcePath: string): string {
+  const ext = extractFileExtension(sourcePath).replace(/^\./, "").trim().toLowerCase();
+  const token = ext || rawFormat.split(",")[0]?.trim().toLowerCase() || "";
+  switch (token) {
+    case "webm":
+      return "WebM";
+    case "mkv":
+    case "matroska":
+      return "MKV";
+    case "mp4":
+      return "MP4";
+    case "mov":
+      return "MOV";
+    default:
+      return token.toUpperCase();
+  }
+}
+
+/** 规范化色彩矩阵显示名 */
+function formatColorSpaceDisplay(rawColorSpace: string): string {
+  const lower = rawColorSpace.trim().toLowerCase();
+  if (!lower || lower === "unknown") {
+    return "";
+  }
+  switch (lower) {
+    case "bt709":
+      return "BT.709";
+    case "bt2020nc":
+    case "bt2020c":
+    case "bt2020":
+      return "BT.2020";
+    case "smpte170m":
+    case "bt601":
+      return "BT.601";
+    case "bt470bg":
+      return "BT.601 PAL";
+    case "smpte240m":
+      return "SMPTE 240M";
+    default:
+      return rawColorSpace.trim().toUpperCase();
+  }
+}
+
+/** 规范化量化色域范围显示名 */
+function formatColorRangeDisplay(rawRange: string): string {
+  const lower = rawRange.trim().toLowerCase();
+  if (!lower || lower === "unknown") {
+    return "";
+  }
+  if (lower === "tv" || lower === "limited") {
+    return "Limited";
+  }
+  if (lower === "pc" || lower === "full") {
+    return "Full";
+  }
+  return rawRange.trim();
+}
+
+/** 规范化采样率显示（44100 -> `44.1 kHz`，48000 -> `48 kHz`） */
+function formatSampleRateDisplay(sampleRateHz: number): string {
+  if (!Number.isFinite(sampleRateHz) || sampleRateHz <= 0) {
+    return "";
+  }
+  return `${Number((sampleRateHz / 1000).toFixed(1))} kHz`;
+}
+
+/** 规范化帧率显示（29.97 -> `29.97 fps`，30 -> `30 fps`） */
+function formatFpsDisplay(fps: number): string {
+  if (!Number.isFinite(fps) || fps <= 0) {
+    return "";
+  }
+  const rounded = Math.round(fps * 100) / 100;
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(2)} fps`;
+}
+
+/** 结构化四栏媒体规格单元格 */
+function MediaSpecCell({
+  index,
+  label,
+  headerAction,
+  primary,
+  secondary,
 }: {
-  children: React.ReactNode;
-  accent?: boolean;
+  index: 0 | 1 | 2 | 3;
+  label: string;
+  headerAction?: React.ReactNode;
+  primary: React.ReactNode;
+  secondary: React.ReactNode;
 }) {
   return (
-    <span
+    <div
       className={cn(
-        "inline-flex items-center rounded-md px-2 py-0.5 font-mono text-[11px] tabular-nums",
-        accent
-          ? "bg-[color-mix(in_srgb,var(--primary)_11%,transparent)] font-medium text-[var(--primary)]"
-          : "bg-[var(--surface-hover)] text-[var(--foreground)]/85",
+        "min-w-0 px-3.5 py-2.5",
+        index === 1 && "border-l border-[var(--border)]/80",
+        index === 2 && "border-t border-[var(--border)]/80 sm:border-t-0 sm:border-l",
+        index === 3 && "border-t border-l border-[var(--border)]/80 sm:border-t-0",
       )}
     >
-      {children}
-    </span>
+      <div className="flex items-center justify-between gap-1.5">
+        <span className="text-[11px] font-medium text-[var(--muted-foreground)]">{label}</span>
+        {headerAction}
+      </div>
+      <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-[13px] font-semibold text-[var(--foreground)] tabular-nums">
+        {primary}
+      </div>
+      <div className="mt-0.5 truncate font-mono text-[11.5px] text-[var(--muted-foreground)] tabular-nums">
+        {secondary}
+      </div>
+    </div>
   );
 }
 
@@ -195,54 +300,27 @@ function parseAdviceAction(
   return null;
 }
 
-/** 拖入视频后直接展示的完整体检信息栏 + 可烘焙显示元数据直控条（全 5 个视频工具页复用） */
+/** 拖入视频后直接展示的完整体检信息栏 + 统一「烘焙选项」下拉（全站视频工具共用，仅配置当前导出任务，绝不静默派发独立烘焙任务） */
 function VideoInfoInspectSection({
   sourcePath,
   inspecting,
   info,
   inspectError,
-  outDirOverride,
   bakeChecked,
-  onToggleBake,
+  onChangeBake,
+  hideBakeBar = false,
 }: {
   sourcePath: string;
   inspecting: boolean;
   info: MediaInfoReport | null;
   inspectError: string;
-  outDirOverride: string;
-  /** 仅「视频转换压缩」页传入：控制导出时是否携带 `--bake` 单遍同步烘焙 */
+  /** 控制当前工具导出时是否同步烘焙显示元数据进像素 */
   bakeChecked?: boolean;
-  onToggleBake?: () => void;
+  onChangeBake?: (next: boolean) => void;
+  /** 旋转翻转页自带专属烘焙控制、纯容器标签/封面页无重编码，隐藏顶栏烘焙条避免重复或误导 */
+  hideBakeBar?: boolean;
 }) {
-  const { launchTask, pushToast } = useApp();
-  const [bakingNow, setBakingNow] = useState(false);
-
-  const handleQuickBake = async () => {
-    if (!sourcePath || bakingNow) return;
-    setBakingNow(true);
-    try {
-      const ext = extractFileExtension(sourcePath) || ".mp4";
-      const safeExt = [".mp4", ".mkv", ".mov", ".webm"].includes(ext.toLowerCase()) ? ext : ".mp4";
-      const outputPath = await computeSuffixedOutput(sourcePath, `-baked${safeExt}`, outDirOverride);
-      if (!outputPath) {
-        pushToast("error", "无法推导烘焙输出路径");
-        return;
-      }
-      const folder = await resolveParentDir(outputPath);
-      await launchTask({
-        title: displayLeafName(sourcePath),
-        verb: "烘焙显示元数据",
-        summarizeKind: "media-studio",
-        summaryHint: info?.bakeable.map((kind) => describeBakeableKind(kind, info)).join(" / "),
-        args: ["media", "bake", sourcePath, outputPath],
-        workingDir: folder,
-        folder,
-        product: outputPath,
-      });
-    } finally {
-      setBakingNow(false);
-    }
-  };
+  const { pushToast } = useApp();
 
   const videoStream = info?.video ?? null;
   const audioStream = info?.audio ?? null;
@@ -261,128 +339,257 @@ function VideoInfoInspectSection({
     videoStream.sarDen > 0 &&
     videoStream.sarNum !== videoStream.sarDen;
   const durationLabel = info ? formatMediaDuration(info.durationSeconds) : "";
-  const fpsLabel = videoStream && videoStream.fps > 0 ? `${Math.round(videoStream.fps)}fps` : "";
+  const fpsLabel = videoStream ? formatFpsDisplay(videoStream.fps) : "";
   const videoBitrateLabel = videoStream ? formatMediaBitrate(videoStream.bitrate) : "";
   const audioBitrateLabel = audioStream ? formatMediaBitrate(audioStream.bitrate) : "";
-  const hasBakeable = Boolean(info && info.bakeable.length > 0);
+  const containerLabel = info ? formatContainerDisplayName(info.format, sourcePath) : "";
+  const videoCodecLabel = videoStream?.codec ? formatCodecDisplayName(videoStream.codec) : "";
+  const audioCodecLabel = audioStream?.codec ? formatCodecDisplayName(audioStream.codec) : "";
+  const colorSpaceLabel = videoStream ? formatColorSpaceDisplay(videoStream.colorSpace) : "";
+  const colorRangeLabel = videoStream ? formatColorRangeDisplay(videoStream.colorRange) : "";
+  const isHdr = Boolean(videoStream && isHdrTransfer(videoStream.transfer));
+  const hdrStandard =
+    videoStream?.transfer.toLowerCase() === "smpte2084" ? "HDR10 (PQ)" : "HDR (HLG)";
+  const sampleRateLabel = audioStream ? formatSampleRateDisplay(audioStream.sampleRate) : "";
+  const channelLabel =
+    audioStream && audioStream.channels > 0 ? formatAudioChannels(audioStream.channels) : "";
+  const effectiveInspectError =
+    inspectError ||
+    (!inspecting && info && !info.video ? "该文件不包含视频画面流，无法进行视频处理" : "");
+  const hasBakeable = Boolean(!effectiveInspectError && info && info.bakeable.length > 0);
 
   return (
     <>
-      <div className="border-t border-[var(--border)]/80 bg-[var(--bg)]/45 px-3.5 py-2">
+      <div className="border-t border-[var(--border)]/80 bg-[color-mix(in_srgb,var(--bg)_55%,var(--surface))]">
         {inspecting ? (
-          <div className="flex items-center gap-2 text-[12px] text-[var(--muted-foreground)]">
+          <div className="flex items-center gap-2 px-3.5 py-2.5 text-[12px] text-[var(--muted-foreground)]">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--primary)]" />
             正在读取视频分辨率、帧率、旋转角与色彩元数据…
           </div>
-        ) : info ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {info.format && <SpecPill>{info.format.toUpperCase()}</SpecPill>}
-            {displayWidth > 0 && displayHeight > 0 && (
-              <SpecPill accent>
-                <Film className="mr-1 h-3 w-3" />
-                {storageDiffers && videoStream
-                  ? `${displayWidth}×${displayHeight}（存储 ${videoStream.width}×${videoStream.height}）`
-                  : `${displayWidth}×${displayHeight}`}
-                {fpsLabel ? ` · ${fpsLabel}` : ""}
-              </SpecPill>
-            )}
-            {videoStream?.isVfr && <SpecPill accent>VFR 变帧率</SpecPill>}
-            {durationLabel && <SpecPill>{durationLabel}</SpecPill>}
-            {videoStream?.codec && (
-              <SpecPill>
-                {videoStream.codec.toUpperCase()}
-                {videoBitrateLabel ? ` · ${videoBitrateLabel}` : ""}
-              </SpecPill>
-            )}
-            {videoStream && isHdrTransfer(videoStream.transfer) && (
-              <SpecPill accent>HDR ({videoStream.transfer === "smpte2084" ? "PQ" : "HLG"})</SpecPill>
-            )}
-            {videoStream?.colorSpace && videoStream.colorSpace !== "unknown" && (
-              <SpecPill>
-                {videoStream.colorSpace}
-                {videoStream.colorRange ? ` · ${videoStream.colorRange}` : ""}
-              </SpecPill>
-            )}
-            {hasNonSquareSar && videoStream && (
-              <SpecPill accent>
-                SAR {videoStream.sarNum}:{videoStream.sarDen}
-              </SpecPill>
-            )}
-            {info.rotation !== 0 && <SpecPill accent>旋转 {info.rotation}°</SpecPill>}
-            {audioStream?.codec && (
-              <SpecPill>
-                {audioStream.codec.toUpperCase()}
-                {audioStream.sampleRate > 0 ? ` · ${(audioStream.sampleRate / 1000).toFixed(1)}kHz` : ""}
-                {audioStream.channels > 0 ? ` · ${formatAudioChannels(audioStream.channels)}` : ""}
-                {audioBitrateLabel ? ` · ${audioBitrateLabel}` : ""}
-              </SpecPill>
-            )}
-            <button
-              type="button"
-              onClick={async () => {
-                await navigator.clipboard.writeText(formatMediaInfoText(sourcePath, info));
-                pushToast("success", "已复制视频体检详情到剪贴板");
-              }}
-              title="复制详细媒体信息"
-              className="ml-auto inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] text-[var(--muted-foreground)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--foreground)]"
-            >
-              <Copy className="h-3 w-3" />
-              复制体检
-            </button>
+        ) : effectiveInspectError ? (
+          <div className="flex items-center gap-1.5 px-3.5 py-2.5 text-[12px] text-[var(--danger)]">
+            <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+            <span>{effectiveInspectError}</span>
           </div>
-        ) : inspectError ? (
-          <div className="text-[12px] text-[var(--muted-foreground)]">
-            {inspectError}（仍可直接处理）
+        ) : info ? (
+          <div className="grid grid-cols-2 sm:grid-cols-4">
+            <MediaSpecCell
+              index={0}
+              label="画面与帧率"
+              primary={
+                <>
+                  <span>
+                    {displayWidth > 0 && displayHeight > 0
+                      ? `${displayWidth} × ${displayHeight}`
+                      : "未知尺寸"}
+                  </span>
+                  {info.rotation !== 0 && (
+                    <span className="rounded bg-[color-mix(in_srgb,var(--primary)_11%,transparent)] px-1.5 py-0.25 text-[10.5px] font-medium text-[var(--primary)]">
+                      {info.rotation}°
+                    </span>
+                  )}
+                  {hasNonSquareSar && videoStream && (
+                    <span className="rounded bg-[color-mix(in_srgb,var(--primary)_11%,transparent)] px-1.5 py-0.25 text-[10.5px] font-medium text-[var(--primary)]">
+                      SAR {videoStream.sarNum}:{videoStream.sarDen}
+                    </span>
+                  )}
+                </>
+              }
+              secondary={
+                [
+                  fpsLabel || "未知帧率",
+                  videoStream?.isVfr ? "VFR 变帧率" : "",
+                  storageDiffers && videoStream
+                    ? `存储 ${videoStream.width}×${videoStream.height}`
+                    : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+              }
+            />
+
+            <MediaSpecCell
+              index={1}
+              label="编码与时长"
+              primary={
+                <>
+                  <span>{videoCodecLabel || "视频流"}</span>
+                  {containerLabel && (
+                    <>
+                      <span className="font-normal text-[var(--muted-foreground)]">·</span>
+                      <span className="text-[var(--primary)]">{containerLabel}</span>
+                    </>
+                  )}
+                </>
+              }
+              secondary={
+                [videoBitrateLabel, durationLabel].filter(Boolean).join(" · ") || "标准码率"
+              }
+            />
+
+            <MediaSpecCell
+              index={2}
+              label="色彩空间"
+              primary={
+                isHdr ? (
+                  <span className="text-amber-600 dark:text-amber-400">{hdrStandard}</span>
+                ) : (
+                  <span>{colorSpaceLabel || "SDR"}</span>
+                )
+              }
+              secondary={
+                isHdr
+                  ? [colorSpaceLabel || "BT.2020", colorRangeLabel].filter(Boolean).join(" · ")
+                  : colorSpaceLabel
+                    ? ["SDR", colorRangeLabel].filter(Boolean).join(" · ")
+                    : colorRangeLabel || "标准动态范围"
+              }
+            />
+
+            <MediaSpecCell
+              index={3}
+              label="音轨规格"
+              headerAction={
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await navigator.clipboard.writeText(formatMediaInfoText(sourcePath, info));
+                    pushToast("success", "已复制视频体检详情到剪贴板");
+                  }}
+                  title="复制完整媒体体检信息"
+                  className="-my-0.5 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                >
+                  <Copy className="h-3 w-3" />
+                  <span>复制</span>
+                </button>
+              }
+              primary={
+                audioCodecLabel ? (
+                  <span>
+                    {[audioCodecLabel, channelLabel].filter(Boolean).join(" · ")}
+                  </span>
+                ) : (
+                  <span className="font-normal text-[var(--muted-foreground)]">无音轨</span>
+                )
+              }
+              secondary={
+                audioCodecLabel
+                  ? [sampleRateLabel, audioBitrateLabel].filter(Boolean).join(" · ") || "默认采样"
+                  : "静音视频流"
+              }
+            />
           </div>
         ) : null}
       </div>
 
-      {/* 检测到可烘焙显示元数据（旋转 / 非方像素 SAR / VFR / HDR）：直接就地选定是否烘焙 */}
-      {hasBakeable && info && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)]/80 bg-[color-mix(in_srgb,#f59e0b_7%,var(--surface))] px-3.5 py-2">
-          <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12px] text-[var(--foreground)]">
+      {/* 检测到可烘焙显示元数据（旋转 / 非方像素 SAR / VFR / HDR）：统一以「烘焙选项」下拉配置当前导出是否同步烘焙，绝不直接静默派发独立任务 */}
+      {!hideBakeBar && hasBakeable && info && onChangeBake && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-[var(--border)]/80 bg-[color-mix(in_srgb,#f59e0b_6%,var(--surface))] py-2 pr-2 pl-3.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[12.5px] text-[var(--foreground)]">
             <Flame className="h-3.5 w-3.5 shrink-0 text-amber-500" />
-            <span className="font-medium">检测到可烘焙元数据：</span>
-            <span className="text-[var(--muted-foreground)]">
-              {info.bakeable.map((kind) => describeBakeableKind(kind, info)).join(" · ")}
+            <span className="font-medium">烘焙选项</span>
+            <span className="text-[12px] text-[var(--muted-foreground)]">
+              （检测到 {info.bakeable.map((kind) => describeBakeableKind(kind, info)).join(" · ")}）
             </span>
           </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-            {onToggleBake && (
-              <button
-                type="button"
-                onClick={onToggleBake}
-                className={cn(
-                  "inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors",
-                  bakeChecked
-                    ? "border-[var(--primary)] bg-[var(--primary)] text-white"
-                    : "border-[var(--border-strong)] bg-[var(--surface)] text-[var(--foreground)] hover:border-[var(--primary)] hover:text-[var(--primary)]",
-                )}
-              >
-                {bakeChecked && <Check className="h-3 w-3" />}
-                {bakeChecked ? "已开启：导出时烘焙进像素" : "导出时烘焙进像素"}
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={bakingNow}
-              onClick={() => void handleQuickBake()}
-              className="inline-flex h-6.5 cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11.5px] text-[var(--muted-foreground)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--foreground)] disabled:opacity-50"
-            >
-              <Flame className="h-3 w-3" />
-              {onToggleBake ? "仅立即烘焙" : "先烘焙进像素"}
-            </button>
-          </div>
+          <Select<VideoBakeOptionMode>
+            ariaLabel="烘焙选项"
+            align="end"
+            value={bakeChecked ? "pixels" : "metadata"}
+            options={VIDEO_BAKE_MODE_OPTIONS}
+            onChange={(mode) => onChangeBake(mode === "pixels")}
+            minMenuWidth={284}
+            className="w-[284px] max-w-full"
+          />
         </div>
       )}
     </>
   );
 }
 
+type HwAccelFamily = Exclude<VideoHwAccelMode, "off" | "auto">;
+
+/** 识别引擎返回的硬件加速家族标识 */
+const KNOWN_HWACCEL_FAMILIES = new Set<HwAccelFamily>([
+  "nvenc",
+  "qsv",
+  "amf",
+  "videotoolbox",
+  "mf",
+  "vaapi",
+]);
+
+/** 支持恒定画质（`-cq` / `-global_quality`）的硬件编码器家族；其余硬编仅支持码率控制 */
+const CRF_CAPABLE_HW_FAMILIES = new Set<HwAccelFamily>(["nvenc", "qsv"]);
+
+/** 判断源视频流在未改尺寸/编码时能否直接无损拷入目标容器 */
+function canRemuxVideoStreamIntoContainer(sourceCodecRaw: string, sourceExt: string, targetExt: VideoFormatExt): boolean {
+  if (!sourceCodecRaw) {
+    return sourceExt === targetExt;
+  }
+  if (targetExt === ".mkv" || sourceExt === targetExt) {
+    return true;
+  }
+  const codec = sourceCodecRaw.trim().toLowerCase();
+  if (codec === "h264" || codec === "hevc" || codec === "vp9" || codec === "av1") {
+    return isVideoCodecCompatible(targetExt, codec);
+  }
+  if (targetExt === ".wmv") return codec === "wmv2" || codec === "wmv3";
+  if (targetExt === ".mpg" || targetExt === ".vob") return codec === "mpeg2video";
+  if (targetExt === ".ogv") return codec === "theora";
+  if (targetExt === ".swf") return codec === "flv1";
+  return false;
+}
+
+/** 推导需要重编码时的实际目标视频编码名，用于联动判断当前硬件编码器是否支持该编码 */
+function resolvePlannedEncodeVideoCodec(
+  activePresetId: string,
+  targetExt: VideoFormatExt,
+  explicitCodec: VideoCodecOption,
+  sourceCodecRaw: string,
+): string {
+  if (activePresetId) return "h264";
+  if (explicitCodec) return explicitCodec;
+  const sourceCodec = sourceCodecRaw.trim().toLowerCase();
+  if (targetExt === ".webm") return sourceCodec === "av1" ? "av1" : "vp9";
+  if (targetExt === ".wmv") return "wmv2";
+  if (targetExt === ".mpg" || targetExt === ".vob") return "mpeg2video";
+  if (targetExt === ".ogv") return "theora";
+  if (targetExt === ".swf") return "flv1";
+  if (
+    (sourceCodec === "h264" || sourceCodec === "hevc" || sourceCodec === "av1") &&
+    isVideoCodecCompatible(targetExt, sourceCodec)
+  ) {
+    return sourceCodec;
+  }
+  return "h264";
+}
+
+/** 解析目标体积文本（支持 `50%` 或 `100MB` / `25MB`）对应的预估字节数，仅用于前端冲突提示 */
+function estimateTargetBytes(spec: string, sourceBytes: number): number | null {
+  const trimmed = spec.trim();
+  if (!trimmed) return null;
+  if (trimmed.endsWith("%")) {
+    const pct = Number.parseFloat(trimmed.slice(0, -1));
+    if (Number.isFinite(pct) && pct > 0 && sourceBytes > 0) {
+      return Math.round((sourceBytes * pct) / 100);
+    }
+    return null;
+  }
+  const match = /^(\d+(?:\.\d+)?)\s*(kb|mb|gb|b)?$/i.exec(trimmed);
+  if (!match) return null;
+  const num = Number.parseFloat(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const unit = (match[2] || "b").toLowerCase();
+  const factor =
+    unit === "gb" ? 1024 ** 3 : unit === "mb" ? 1024 ** 2 : unit === "kb" ? 1024 : 1;
+  return Math.round(num * factor);
+}
+
 /**
  * 1. 视频转换压缩页：
- * 合并原「视频转换」与「视频压缩」，集 `media info` 实时体检、智能压缩建议一键采纳、
- * 8 个内置场景预设、无损直拷转封装、目标体积瘦身、分辨率与编码器控制于一体。
+ * 合并原「视频转换」与「视频压缩」，集 `media info` 实时体检、智能建议一键采纳、
+ * 8 个内置场景预设，以及不折叠的「封装 → 画面尺寸 → 视频编码 → 编码与体积控制 → 硬件加速」清晰流水线。
  */
 export function VideoStudioPage() {
   const {
@@ -393,43 +600,60 @@ export function VideoStudioPage() {
     pushToast,
   } = useApp();
   const [customTargetError, setCustomTargetError] = useState("");
+  const [crfError, setCrfError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [extraProfiles, setExtraProfiles] = useState<string[]>([]);
-  const [hwProbing, setHwProbing] = useState(false);
-  const [hwSummary, setHwSummary] = useState<string>("");
+  const [hlsContainer, setHlsContainer] = useState<".mp4" | ".mkv">(".mp4");
+  const [hlsReencode, setHlsReencode] = useState(false);
+  const [detectedHwFamilies, setDetectedHwFamilies] = useState<HwAccelFamily[]>([]);
+  const [detectedHwCodecs, setDetectedHwCodecs] = useState<Record<string, string[]>>({});
+  const [hwProbed, setHwProbed] = useState(false);
   const defaultParentDir = useDefaultParentDir(videoStudioState.sourcePath);
 
-  const handleProbeHwAccel = async () => {
-    setHwProbing(true);
-    try {
-      const reply = await runBriefCommand(["media", "hwaccel"]);
-      if (reply.exit_code === 0 && reply.data) {
-        const parsed = JSON.parse(reply.data) as {
-          ffmpeg_available?: boolean;
-          source?: string;
-          encoders?: { family: string; codec: string; encoder: string }[];
-        };
-        const sourceTag = parsed.source === "external" ? "（外置 FFmpeg）" : "（内置静态）";
-        if (!parsed.ffmpeg_available) {
-          setHwSummary("未找到 FFmpeg——请安装到 PATH 或配置环境变量 ZPACK_FFMPEG_DIR");
-        } else if (!parsed.encoders || parsed.encoders.length === 0) {
-          setHwSummary(`仅检测到 CPU 软件编码器${sourceTag}`);
-        } else {
-          const names = Array.from(new Set(parsed.encoders.map((item) => item.family.toUpperCase())));
-          setHwSummary(`检测到可用硬件加速${sourceTag}：${names.join(" / ")}（共 ${parsed.encoders.length} 个编码器）`);
+  // 静默探测一次本机真实可用的硬件编码器（macOS VideoToolbox / Windows & Linux NVENC·QSV·AMF·MF）
+  useEffect(() => {
+    let cancelled = false;
+    void runBriefCommand(["media", "hwaccel"])
+      .then((reply) => {
+        if (cancelled) return;
+        if (reply.exit_code === 0 && reply.data) {
+          const parsed = JSON.parse(reply.data) as {
+            encoders?: { family?: string; codec?: string }[];
+          };
+          const unique: HwAccelFamily[] = [];
+          const codecsMap: Record<string, string[]> = {};
+          for (const item of parsed.encoders ?? []) {
+            const normalized = (item.family ?? "").trim().toLowerCase() as HwAccelFamily;
+            const codec = (item.codec ?? "").trim().toLowerCase();
+            if (KNOWN_HWACCEL_FAMILIES.has(normalized)) {
+              if (!unique.includes(normalized)) {
+                unique.push(normalized);
+              }
+              if (codec) {
+                const list = codecsMap[normalized] ?? [];
+                if (!list.includes(codec)) {
+                  list.push(codec);
+                }
+                codecsMap[normalized] = list;
+              }
+            }
+          }
+          setDetectedHwFamilies(unique);
+          setDetectedHwCodecs(codecsMap);
         }
-      } else {
-        setHwSummary(reply.error_info || "探测硬件编码器失败");
-      }
-    } catch (error) {
-      setHwSummary(String(error));
-    } finally {
-      setHwProbing(false);
-    }
-  };
+        setHwProbed(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setHwProbed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
-    if (videoStudioState.targetMode !== "custom") {
+    if (videoStudioState.rateControl !== "target" || videoStudioState.targetMode !== "custom") {
       setCustomTargetError("");
       return;
     }
@@ -447,7 +671,25 @@ export function VideoStudioPage() {
     return () => {
       cancelled = true;
     };
-  }, [videoStudioState.targetMode, videoStudioState.customTarget]);
+  }, [videoStudioState.rateControl, videoStudioState.targetMode, videoStudioState.customTarget]);
+
+  useEffect(() => {
+    if (videoStudioState.rateControl !== "crf") {
+      setCrfError("");
+      return;
+    }
+    const raw = videoStudioState.crf.trim();
+    if (!raw) {
+      setCrfError("请输入 0–51 的整数画质值（推荐 18–28）");
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 51) {
+      setCrfError("CRF 需为 0–51 的整数（数值越小画质越高，越大体积越小）");
+      return;
+    }
+    setCrfError("");
+  }, [videoStudioState.rateControl, videoStudioState.crf]);
 
   const handleBrowse = async () => {
     const picked = await pickFiles({
@@ -483,27 +725,185 @@ export function VideoStudioPage() {
   if (!videoStudioState.sourcePath) {
     return (
       <EmptyDropHero
-        title="拖入视频转换或压缩"
-        description="自动体检分辨率、帧率与编码，内置微信 / B站 / 抖音 / YouTube / iPhone 等场景预设，兼容轨道优先无损直拷"
-        fileLabel="选择视频…"
+        title="拖入视频或本地 .m3u8 转换压缩"
+        description="自动体检分辨率、帧率与编码，支持本地离线 .m3u8 分片合并，内置社交与设备场景预设（显卡硬编失败自动回退软编）"
+        fileLabel="选择视频或 .m3u8…"
         onPickFiles={handleBrowse}
       />
     );
   }
 
+  const info = videoStudioState.info;
+  const sourceExtLower = extractFileExtension(videoStudioState.sourcePath).toLowerCase();
+  const isHlsPlaylist = sourceExtLower === ".m3u8";
+
+  const handleStartHlsMerge = async () => {
+    if (!videoStudioState.sourcePath || submitting) return;
+    setSubmitting(true);
+    try {
+      const outputPath = await computeSuffixedOutput(
+        videoStudioState.sourcePath,
+        hlsContainer,
+        videoStudioState.outDirOverride,
+      );
+      if (!outputPath) {
+        pushToast("error", "无法推导合并输出路径");
+        return;
+      }
+      const args = ["media", "hls", videoStudioState.sourcePath, outputPath];
+      if (hlsReencode) {
+        args.push("--reencode");
+      }
+      const folder = await resolveParentDir(outputPath);
+      await launchTask({
+        title: displayLeafName(videoStudioState.sourcePath),
+        verb: "合并 .m3u8 分片",
+        summarizeKind: "video-convert",
+        args,
+        workingDir: folder,
+        folder,
+        product: outputPath,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (isHlsPlaylist) {
+    const hlsBytes = videoStudioState.sourceSize || 0;
+    return (
+      <PageContainer size="lg">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-1">
+          <div className="flex min-w-0 items-baseline gap-2">
+            <span className="text-[13px] font-medium text-[var(--foreground)]">
+              当前 HLS 离线分片清单
+            </span>
+            <span className="text-[12px] text-[var(--muted-foreground)]">拖入文件可替换</span>
+          </div>
+          <FilePickActions size="sm" fileLabel="更换文件…" onPickFiles={handleBrowse} />
+        </div>
+
+        <div className="mt-3 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+          <div className="group relative flex items-center gap-2.5 px-3.5 py-2.5 transition-colors duration-100 hover:bg-[var(--surface-hover)]/60">
+            <ArtIcon kind="file" className="h-[18px] w-[18px]" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[13.5px] font-semibold text-[var(--foreground)]">
+                {displayLeafName(videoStudioState.sourcePath)}
+              </div>
+              <div className="mt-0.5 select-text break-all font-mono text-[11.5px] text-[var(--muted-foreground)]">
+                {videoStudioState.sourcePath}
+              </div>
+            </div>
+            <div className="relative flex h-6 min-w-[68px] shrink-0 items-center justify-end">
+              <span className="font-mono text-[12px] tabular-nums text-[var(--muted-foreground)] transition-opacity duration-120 group-hover:opacity-0">
+                {hlsBytes > 0 ? humanSize(hlsBytes) : "—"}
+              </span>
+              <button
+                type="button"
+                onClick={handleClear}
+                aria-label="清除文件"
+                title="清除"
+                className="absolute right-0 flex h-6 w-6 translate-x-1 cursor-pointer items-center justify-center rounded-md opacity-0 transition-all duration-120 group-hover:translate-x-0 group-hover:opacity-100 hover:scale-125 active:translate-y-[1px]"
+              >
+                <ArtIcon kind="remove-badge" className="h-[15px] w-[15px]" />
+              </button>
+            </div>
+          </div>
+          <div className="border-t border-[var(--border)]/80 bg-[color-mix(in_srgb,var(--bg)_55%,var(--surface))] px-3.5 py-2.5 text-[12px] text-[var(--muted-foreground)]">
+            智能修复手机离线缓存旧绝对路径，自动定位同目录及兄弟子文件夹内的{" "}
+            <span className="font-mono text-[var(--foreground)]">.ts / .m4s</span> 分片与本地{" "}
+            <span className="font-mono text-[var(--foreground)]">AES-128</span> 密钥文件。
+          </div>
+        </div>
+
+        <SurfaceCard className="mt-4 overflow-hidden divide-y divide-[var(--border)]">
+          <FieldRow label="输出封装">
+            <SegmentedControl<".mp4" | ".mkv">
+              ariaLabel="HLS 合并输出格式"
+              value={hlsContainer}
+              options={[
+                { value: ".mp4", label: "MP4" },
+                { value: ".mkv", label: "MKV" },
+              ]}
+              onChange={setHlsContainer}
+            />
+          </FieldRow>
+
+          <FieldRow label="合并模式">
+            <Select<"copy" | "reencode">
+              ariaLabel="HLS 合并模式"
+              value={hlsReencode ? "reencode" : "copy"}
+              options={[
+                {
+                  value: "copy",
+                  label: "无损直拷合并，秒出不降画质，分片不兼容时自动回退重编",
+                },
+                {
+                  value: "reencode",
+                  label: "强制重编码合并，修复分段时间戳跳变与编码混杂",
+                },
+              ]}
+              minMenuWidth={332}
+              className="w-[332px] max-w-full"
+              onChange={(mode) => setHlsReencode(mode === "reencode")}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="输出位置"
+            hint={videoStudioState.outDirOverride ? "保存到指定目录" : "保存到清单文件旁"}
+          >
+            <OutputDirField
+              value={videoStudioState.outDirOverride}
+              onChange={(outDirOverride) =>
+                setVideoStudioState((prev) => ({ ...prev, outDirOverride }))
+              }
+              onPickDir={handlePickOutDir}
+              defaultDir={defaultParentDir}
+            />
+          </FieldRow>
+        </SurfaceCard>
+
+        <div className="mt-6 flex items-center gap-2.5">
+          <Button variant="danger-outline" size="lg" onClick={handleClear}>
+            取消
+          </Button>
+          <Button
+            variant="primary"
+            size="lg"
+            disabled={submitting}
+            onClick={() => void handleStartHlsMerge()}
+          >
+            合并为 {hlsContainer.slice(1).toUpperCase()}
+          </Button>
+        </div>
+      </PageContainer>
+    );
+  }
   const activePreset =
     VIDEO_SCENE_PRESETS.find((item) => item.id === videoStudioState.presetId) ?? null;
   const presetHasCap = Boolean(activePreset && activePreset.maxSizeBytes > 0);
+  const effectiveRateControl: VideoRateControlMode = activePreset
+    ? presetHasCap
+      ? "target"
+      : "auto"
+    : videoStudioState.rateControl;
+
   const targetArg = activePreset
     ? ""
-    : videoStudioState.targetMode === "custom"
-      ? videoStudioState.customTarget.trim()
-      : videoStudioState.targetMode === "none"
-        ? ""
+    : effectiveRateControl !== "target"
+      ? ""
+      : videoStudioState.targetMode === "custom"
+        ? videoStudioState.customTarget.trim()
         : videoStudioState.targetMode;
+
   const customMissing =
-    !activePreset && videoStudioState.targetMode === "custom" && targetArg.length === 0;
-  const useCompressCommand = activePreset ? presetHasCap : targetArg.length > 0;
+    !activePreset &&
+    effectiveRateControl === "target" &&
+    videoStudioState.targetMode === "custom" &&
+    targetArg.length === 0;
+  const crfInvalid = !activePreset && effectiveRateControl === "crf" && Boolean(crfError);
+
   const effectiveExt: VideoFormatExt = activePreset ? ".mp4" : videoStudioState.format;
   const effectiveCodec: VideoCodecOption = isVideoCodecCompatible(
     effectiveExt,
@@ -512,38 +912,206 @@ export function VideoStudioPage() {
     ? videoStudioState.codec
     : "";
 
-  const activeAdvancedCount =
-    (!activePreset && videoStudioState.screen !== "" ? 1 : 0) +
-    (effectiveCodec !== "" ? 1 : 0) +
-    (videoStudioState.crf.trim() !== "" ? 1 : 0) +
-    (videoStudioState.twoPass ? 1 : 0) +
-    (videoStudioState.hwaccel !== "off" ? 1 : 0) +
-    extraProfiles.length;
+  const sourceBytes = info?.sizeBytes || videoStudioState.sourceSize || 0;
+  const srcDisplayWidth = info?.displayWidth || info?.video?.width || 0;
+  const srcDisplayHeight = info?.displayHeight || info?.video?.height || 0;
+  const scaledBox = !activePreset
+    ? fitVideoScreenBox(srcDisplayWidth, srcDisplayHeight, videoStudioState.screen)
+    : null;
+  const screenActuallyShrinks = Boolean(scaledBox);
+
+  const estimatedTarget = !activePreset && effectiveRateControl === "target"
+    ? estimateTargetBytes(targetArg, sourceBytes)
+    : null;
+
+  const minimumTargetBytes = (() => {
+    if (!info || sourceBytes <= 0 || info.durationSeconds <= 0) {
+      return 0;
+    }
+    const rawAudioBps = info.audio?.bitrate && info.audio.bitrate > 0 ? info.audio.bitrate : 0;
+    const cappedAudioBps = rawAudioBps > 128_000 ? 128_000 : rawAudioBps;
+    const audioBytes = Math.floor((cappedAudioBps * info.durationSeconds) / 8);
+    return Math.floor(sourceBytes * 0.1) + audioBytes;
+  })();
+
+  const belowMinimumTarget =
+    !activePreset &&
+    effectiveRateControl === "target" &&
+    Boolean(estimatedTarget && minimumTargetBytes > 0 && estimatedTarget < minimumTargetBytes);
+
+  const sourceAlreadyFitsTarget =
+    !activePreset &&
+    effectiveRateControl === "target" &&
+    Boolean(estimatedTarget && sourceBytes > 0 && sourceBytes <= estimatedTarget);
+
+  const hasVisualTransform =
+    screenActuallyShrinks || Boolean(effectiveCodec) || videoStudioState.bakeMetadata;
+
+  const sourceCodecName = info?.video?.codec ?? "";
+  const sourceVideoFitsContainer = canRemuxVideoStreamIntoContainer(
+    sourceCodecName,
+    sourceExtLower,
+    effectiveExt,
+  );
+
+  const willNeedReencode =
+    Boolean(activePreset) ||
+    screenActuallyShrinks ||
+    !sourceVideoFitsContainer ||
+    Boolean(effectiveCodec && sourceCodecName && effectiveCodec !== sourceCodecName.toLowerCase()) ||
+    Boolean(effectiveCodec && !sourceCodecName) ||
+    (effectiveRateControl === "crf") ||
+    (effectiveRateControl === "target" && !(sourceAlreadyFitsTarget && !hasVisualTransform && sourceVideoFitsContainer)) ||
+    videoStudioState.bakeMetadata;
+
+  const plannedTargetCodec = resolvePlannedEncodeVideoCodec(
+    activePreset?.id ?? "",
+    effectiveExt,
+    effectiveCodec,
+    sourceCodecName,
+  );
+
+  const isHwFamilyCodecSupported = (family: HwAccelFamily) => {
+    const codecs = detectedHwCodecs[family];
+    return !codecs || codecs.length === 0 || codecs.includes(plannedTargetCodec);
+  };
+
+  const isHwFamilyCrfSupported = (family: HwAccelFamily) =>
+    effectiveRateControl !== "crf" || CRF_CAPABLE_HW_FAMILIES.has(family);
+
+  const isHwFamilyAllowed = (family: HwAccelFamily) =>
+    willNeedReencode && isHwFamilyCodecSupported(family) && isHwFamilyCrfSupported(family);
+
+  const codecSupportedHwFamilies = detectedHwFamilies.filter(isHwFamilyCodecSupported);
+  const allowedHwFamilies = detectedHwFamilies.filter(isHwFamilyAllowed);
+
+  const hwAccelOptions: SelectOption<VideoHwAccelMode>[] = (() => {
+    const list: SelectOption<VideoHwAccelMode>[] = [
+      { value: "off", label: "CPU 软编" },
+    ];
+    if (allowedHwFamilies.length > 1) {
+      list.push({ value: "auto", label: "自动优选硬编" });
+    }
+    for (const family of detectedHwFamilies) {
+      list.push({
+        value: family,
+        label: formatHwAccelFamilyLabel(family),
+        disabled: !isHwFamilyAllowed(family),
+      });
+    }
+    return list;
+  })();
+
+  const effectiveHwAccel: VideoHwAccelMode = (() => {
+    if (!willNeedReencode || videoStudioState.hwaccel === "off") return "off";
+    if (videoStudioState.hwaccel === "auto") {
+      return allowedHwFamilies.length > 1
+        ? "auto"
+        : (allowedHwFamilies[0] ?? "off");
+    }
+    return allowedHwFamilies.includes(videoStudioState.hwaccel)
+      ? videoStudioState.hwaccel
+      : "off";
+  })();
+
+  // 若源视频已在目标体积上限内、但同时修改了画面尺寸/编码/烘焙：走自适应画质重编（源码率封顶），让缩小分辨率真实减体积且绝不反向压大
+  const useCompressCommand = activePreset
+    ? presetHasCap
+    : effectiveRateControl === "target" && !(sourceAlreadyFitsTarget && hasVisualTransform);
+
+  const hasInvalidVideo =
+    !videoStudioState.inspecting &&
+    (Boolean(videoStudioState.inspectError) || Boolean(info && !info.video));
 
   const canStart =
     Boolean(videoStudioState.sourcePath) &&
+    !videoStudioState.inspecting &&
+    !hasInvalidVideo &&
+    Boolean(info?.video) &&
     !submitting &&
     !customMissing &&
-    (Boolean(activePreset) || !customTargetError);
+    !crfInvalid &&
+    !belowMinimumTarget &&
+    (Boolean(activePreset) || effectiveRateControl !== "target" || !customTargetError);
 
-  const sourceBytes = videoStudioState.info?.sizeBytes || videoStudioState.sourceSize || 0;
-  const targetHint = (() => {
+  const sizeConflictAdvice = (() => {
+    if (activePreset || effectiveRateControl !== "target" || !estimatedTarget) {
+      return null;
+    }
+    if (belowMinimumTarget) {
+      return `低于安全下限 ≈ ${humanSize(minimumTargetBytes)}（原体积 10% + 音轨），请调高目标或改用 CRF。`;
+    }
+    if (sourceAlreadyFitsTarget) {
+      return null;
+    }
+    const duration = info?.durationSeconds ?? 0;
+    const outW = scaledBox?.width || srcDisplayWidth;
+    const outH = scaledBox?.height || srcDisplayHeight;
+    const fps = info?.video?.fps && info.video.fps > 0 ? info.video.fps : 30;
+    if (duration > 1 && outW >= 1280 && outH >= 720) {
+      const totalBps = (estimatedTarget * 8) / duration;
+      const estVideoBps = Math.max(32_000, totalBps - 128_000);
+      const bpp = estVideoBps / (outW * outH * fps);
+      if (bpp < 0.035 && !videoStudioState.screen) {
+        return `${outW}×${outH} 压至 ${humanSize(estimatedTarget)} 码率仅 ≈ ${Math.round(estVideoBps / 1000)} kbps，建议调低画面尺寸。`;
+      }
+    }
+    return null;
+  })();
+
+  const screenHint = (() => {
+    if (activePreset) return "由预设自动控制";
+    if (!videoStudioState.screen) {
+      return srcDisplayWidth > 0 && srcDisplayHeight > 0
+        ? `保持 ${srcDisplayWidth}×${srcDisplayHeight}`
+        : "保持原尺寸";
+    }
+    if (scaledBox) return `缩至 ${scaledBox.width}×${scaledBox.height}`;
+    if (srcDisplayWidth > 0 && srcDisplayHeight > 0) return `源已 ≤ ${videoStudioState.screen}`;
+    return "等比缩小不放大";
+  })();
+
+  const codecHint = (() => {
+    if (effectiveCodec) return `重编码为 ${effectiveCodec.toUpperCase()}`;
+    return willNeedReencode ? "自动匹配目标编码" : "兼容流无损直拷";
+  })();
+
+  const rateControlHint = (() => {
     if (activePreset) {
-      return presetHasCap ? `预设上限 ${humanSize(activePreset.maxSizeBytes)}` : "由场景预设控制";
+      return presetHasCap ? `上限 ${humanSize(activePreset.maxSizeBytes)}` : "由预设自动控制";
     }
-    if (videoStudioState.targetMode === "none") {
-      return "尽量无损直拷";
+    if (effectiveRateControl === "auto") {
+      if (screenActuallyShrinks) return "随新尺寸自适应体积";
+      return willNeedReencode ? "视觉无损自适应码率" : "不重编 · 原大小直拷";
     }
-    if (videoStudioState.targetMode === "50%" && sourceBytes > 0) {
-      return `预计 ≈ ${humanSize(Math.round(sourceBytes * 0.5))}`;
+    if (effectiveRateControl === "crf") {
+      if (crfInvalid) return "需填 0–51 整数";
+      const crfNum = Number(videoStudioState.crf.trim());
+      if (crfNum <= 19) return `CRF ${crfNum} · 接近无损`;
+      if (crfNum <= 24) return `CRF ${crfNum} · 高清均衡`;
+      if (crfNum <= 28) return `CRF ${crfNum} · 节省体积`;
+      return `CRF ${crfNum} · 高倍压缩`;
     }
-    if (videoStudioState.targetMode === "100MB") {
-      return sourceBytes > 0 && sourceBytes <= BYTES_100MB ? "源已小于 100MB" : "压到 100MB 内";
+    if (customMissing) return "请填写目标大小";
+    if (belowMinimumTarget) return `最低需 ≈ ${humanSize(minimumTargetBytes)}`;
+    if (sourceAlreadyFitsTarget) {
+      return hasVisualTransform ? "不超上限 · 随画面缩小" : "源已达标 · 无损直拷";
     }
-    if (videoStudioState.targetMode === "25MB") {
-      return sourceBytes > 0 && sourceBytes <= BYTES_25MB ? "源已小于 25MB" : "压到 25MB 内";
+    if (estimatedTarget) return `压至 ≈ ${humanSize(estimatedTarget)}`;
+    return "按目标大小控码率";
+  })();
+
+  const hwAccelHint = (() => {
+    if (!willNeedReencode) return "无损直拷不重编码";
+    if (!hwProbed) return "正在检测编码器…";
+    if (detectedHwFamilies.length === 0) return "使用 CPU 软件编码";
+    if (codecSupportedHwFamilies.length === 0) {
+      return `${plannedTargetCodec.toUpperCase()} 仅支持软编`;
     }
-    return "支持 % 或 MB";
+    if (allowedHwFamilies.length === 0 && effectiveRateControl === "crf") {
+      return "CRF 模式仅限软编";
+    }
+    return describeHwAccelModeHint(effectiveHwAccel);
   })();
 
   const handleStart = async () => {
@@ -554,7 +1122,7 @@ export function VideoStudioPage() {
     try {
       const suffix = activePreset
         ? `-${activePreset.id}.mp4`
-        : useCompressCommand
+        : useCompressCommand || effectiveRateControl === "crf" || screenActuallyShrinks
           ? `-compressed${effectiveExt}`
           : videoStudioState.bakeMetadata
             ? `-baked${effectiveExt}`
@@ -586,79 +1154,60 @@ export function VideoStudioPage() {
       if (effectiveCodec) {
         args.push("--codec", effectiveCodec);
       }
-      if (!activePreset && videoStudioState.crf.trim()) {
+      if (!activePreset && effectiveRateControl === "crf" && videoStudioState.crf.trim()) {
         args.push("--crf", videoStudioState.crf.trim());
       }
-      if (useCompressCommand && videoStudioState.twoPass) {
+      if (useCompressCommand && videoStudioState.twoPass && effectiveHwAccel === "off") {
         args.push("--two-pass");
       }
-      if (videoStudioState.hwaccel !== "off") {
-        args.push("--hwaccel", videoStudioState.hwaccel);
+      if (effectiveHwAccel !== "off") {
+        args.push("--hwaccel", effectiveHwAccel);
       }
       if (videoStudioState.bakeMetadata) {
         args.push("--bake");
       }
 
       const folder = await resolveParentDir(outputPath);
+      const isCompressingVerb =
+        useCompressCommand || effectiveRateControl === "crf" || screenActuallyShrinks;
       await launchTask({
         title: displayLeafName(videoStudioState.sourcePath),
-        verb: useCompressCommand ? "压缩" : "转换",
-        summarizeKind: useCompressCommand ? "video-compress" : "video-convert",
+        verb: isCompressingVerb ? "压缩" : "转换",
+        summarizeKind: isCompressingVerb ? "video-compress" : "video-convert",
         args,
         workingDir: folder,
         folder,
         product: outputPath,
       });
-
-      // 一源多配置（Multi-Profile）：附加多格式/场景同步派发到并发队列
-      if (extraProfiles.length > 0) {
-        const extraSuffixes = extraProfiles.map((key) =>
-          key === "wechat" ? "-wechat.mp4" : key === "audio-mp3" ? ".mp3" : key,
-        );
-        const extraOutputs = await computeMultiProfileOutputs(
-          videoStudioState.sourcePath,
-          extraSuffixes,
-          videoStudioState.outDirOverride,
-        );
-        for (let idx = 0; idx < extraProfiles.length; idx += 1) {
-          const profileKey = extraProfiles[idx];
-          const extraOut = extraOutputs[idx];
-          if (!extraOut) continue;
-          const extraFolder = await resolveParentDir(extraOut);
-          const extraArgs =
-            profileKey === "wechat"
-              ? ["media", "compress", videoStudioState.sourcePath, "--output", extraOut, "--preset", "wechat"]
-              : profileKey === "audio-mp3"
-                ? ["audio", "convert", videoStudioState.sourcePath, extraOut]
-                : ["media", "convert", videoStudioState.sourcePath, extraOut];
-          await launchTask({
-            title: `${displayLeafName(videoStudioState.sourcePath)} (${profileKey})`,
-            verb: profileKey === "audio-mp3" ? "提取音轨" : "多配置导出",
-            summarizeKind: profileKey === "audio-mp3" ? "audio-convert" : "video-convert",
-            args: extraArgs,
-            workingDir: extraFolder,
-            folder: extraFolder,
-            product: extraOut,
-            navigateToTasks: false,
-          });
-        }
-      }
     } finally {
       setSubmitting(false);
     }
   };
 
-  const info = videoStudioState.info;
-
-  const baseCta = customMissing
-    ? "请填写目标体积"
-    : activePreset
-      ? `按「${activePreset.label}」导出`
-      : useCompressCommand
-        ? "压缩视频"
-        : `转换为 ${effectiveExt.slice(1).toUpperCase()}`;
+  const baseCta = videoStudioState.inspecting
+    ? "正在识别视频…"
+    : hasInvalidVideo
+      ? "文件无法识别"
+      : customMissing
+        ? "请填写目标体积"
+        : crfInvalid
+          ? "请填写有效 CRF (0–51)"
+          : belowMinimumTarget
+            ? "目标体积低于安全下限"
+            : activePreset
+              ? `按「${activePreset.label}」导出`
+              : effectiveRateControl !== "auto" || screenActuallyShrinks
+                ? "压缩并导出视频"
+                : `转换为 ${effectiveExt.slice(1).toUpperCase()}`;
   const ctaLabel =
-    !customMissing && videoStudioState.bakeMetadata ? `${baseCta}（含烘焙）` : baseCta;
+    !videoStudioState.inspecting &&
+    !hasInvalidVideo &&
+    !customMissing &&
+    !crfInvalid &&
+    !belowMinimumTarget &&
+    videoStudioState.bakeMetadata
+      ? `${baseCta}（含烘焙）`
+      : baseCta;
 
   return (
     <PageContainer size="lg">
@@ -699,16 +1248,15 @@ export function VideoStudioPage() {
           </div>
         </div>
 
-        {/* 体检指标条 + 可烘焙显示元数据直控条 */}
+        {/* 体检指标条 + 统一「烘焙选项」下拉 */}
         <VideoInfoInspectSection
           sourcePath={videoStudioState.sourcePath}
           inspecting={videoStudioState.inspecting}
           info={info}
           inspectError={videoStudioState.inspectError}
-          outDirOverride={videoStudioState.outDirOverride}
           bakeChecked={videoStudioState.bakeMetadata}
-          onToggleBake={() =>
-            setVideoStudioState((prev) => ({ ...prev, bakeMetadata: !prev.bakeMetadata }))
+          onChangeBake={(bakeMetadata) =>
+            setVideoStudioState((prev) => ({ ...prev, bakeMetadata }))
           }
         />
 
@@ -722,51 +1270,61 @@ export function VideoStudioPage() {
             {info.suggestions
               .filter((item) => item.kind !== "bakeable")
               .map((advice, idx) => {
-              const action = parseAdviceAction(advice);
-              return (
-                <div
-                  key={`${idx}-${advice.kind}`}
-                  className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--foreground)]/85"
-                >
-                  <span className="min-w-0 flex-1 leading-snug">{advice.note}</span>
-                  {action && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setVideoStudioState((prev) => {
-                          const nextCodec = action.codec ?? prev.codec;
-                          const nextPresetId = action.screen ? "" : prev.presetId;
-                          const currentFormat: VideoFormatExt = nextPresetId ? ".mp4" : prev.format;
-                          const nextFormat: VideoFormatExt = isVideoCodecCompatible(
-                            currentFormat,
-                            nextCodec,
-                          )
-                            ? prev.format
-                            : ".mp4";
-                          return {
-                            ...prev,
-                            presetId: nextPresetId,
-                            format: nextFormat,
-                            screen: action.screen ?? prev.screen,
-                            codec: nextCodec,
-                            advancedOpen: true,
-                          };
-                        })
-                      }
-                      className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[var(--primary)]/40 bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--primary)] transition-colors hover:border-[var(--primary)] hover:bg-[color-mix(in_srgb,var(--primary)_9%,var(--surface))]"
-                    >
-                      <Wand2 className="h-3 w-3" />
-                      {action.label}
-                    </button>
-                  )}
-                </div>
-              );
-            })}
+                const action = parseAdviceAction(advice);
+                return (
+                  <div
+                    key={`${idx}-${advice.kind}`}
+                    className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--foreground)]/85"
+                  >
+                    <span className="min-w-0 flex-1 leading-snug">{advice.note}</span>
+                    {action && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setVideoStudioState((prev) => {
+                            const nextCodec = action.codec ?? prev.codec;
+                            const nextPresetId = action.screen ? "" : prev.presetId;
+                            const currentFormat: VideoFormatExt = nextPresetId ? ".mp4" : prev.format;
+                            const nextFormat: VideoFormatExt = isVideoCodecCompatible(
+                              currentFormat,
+                              nextCodec,
+                            )
+                              ? prev.format
+                              : ".mp4";
+                            return {
+                              ...prev,
+                              presetId: nextPresetId,
+                              format: nextFormat,
+                              screen: action.screen ?? prev.screen,
+                              codec: nextCodec,
+                            };
+                          })
+                        }
+                        className="inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-[var(--primary)]/40 bg-[var(--surface)] px-2 text-[11.5px] font-medium text-[var(--primary)] transition-colors hover:border-[var(--primary)] hover:bg-[color-mix(in_srgb,var(--primary)_9%,var(--surface))]"
+                      >
+                        <Wand2 className="h-3 w-3" />
+                        {action.label}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
           </div>
         )}
       </div>
 
-      {/* 场景预设网格：一键适配社交/通信/设备规格，点「自定义」或复点取消 */}
+      {hasInvalidVideo ? (
+        <div className="mt-4 flex items-center gap-2.5">
+          <Button variant="danger-outline" size="lg" onClick={handleClear}>
+            移除文件
+          </Button>
+          <Button variant="primary" size="lg" onClick={() => void handleBrowse()}>
+            更换视频…
+          </Button>
+        </div>
+      ) : (
+        <>
+          {/* 场景预设网格：一键适配社交/通信/设备规格，点「切回自定义」或复点取消 */}
       <div className="mt-4">
         <div className="flex items-center justify-between pb-2">
           <span className="text-[13px] font-medium text-[var(--foreground)]">场景预设</span>
@@ -776,7 +1334,7 @@ export function VideoStudioPage() {
               onClick={() => setVideoStudioState((prev) => ({ ...prev, presetId: "" }))}
               className="cursor-pointer text-[12px] text-[var(--primary)] hover:underline"
             >
-              切回自定义
+              切回自定义参数
             </button>
           )}
         </div>
@@ -826,18 +1384,24 @@ export function VideoStudioPage() {
         )}
       </div>
 
-      {/* 主参数区 */}
-      <div className="mt-4 space-y-1">
-        <OpenSettingRow
+      {/* 封装、画面尺寸与编码参数区（不折叠，全平铺贯穿式卡片） */}
+      <SurfaceCard className="mt-4 overflow-hidden divide-y divide-[var(--border)]">
+        <FieldRow
           label="输出格式"
-          hint={activePreset ? "预设固定 MP4" : "支持 MP4 / MKV / MOV / WebM / AVI / FLV / WMV / MPG / VOB / TS / M2TS / 3GP / 3G2 / OGV / SWF"}
+          hint={
+            activePreset
+              ? "预设固定为 MP4"
+              : sourceExtLower === effectiveExt
+                ? `保持 ${effectiveExt.slice(1).toUpperCase()} 封装`
+                : `封装为 ${effectiveExt.slice(1).toUpperCase()}`
+          }
         >
           <Select<VideoFormatExt>
             ariaLabel="输出视频格式"
             disabled={Boolean(activePreset)}
             value={effectiveExt}
             minMenuWidth={196}
-            className="w-full max-w-[210px]"
+            className="w-full max-w-[216px]"
             options={VIDEO_FORMAT_OPTIONS.map((item) => ({
               ...item,
               disabled: Boolean(activePreset) && item.value !== ".mp4",
@@ -850,45 +1414,190 @@ export function VideoStudioPage() {
               }))
             }
           />
-        </OpenSettingRow>
+        </FieldRow>
 
-        <OpenSettingRow label="体积目标" hint={targetHint} alignTop>
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <SegmentedControl<VideoTargetMode>
-                ariaLabel="体积目标"
-                value={activePreset ? "none" : videoStudioState.targetMode}
-                options={VIDEO_TARGET_MODE_OPTIONS.map((item) => ({
-                  ...item,
-                  disabled: Boolean(activePreset),
-                }))}
-                onChange={(targetMode) =>
-                  setVideoStudioState((prev) => ({ ...prev, targetMode }))
-                }
-              />
-              {!activePreset && videoStudioState.targetMode === "custom" && (
-                <input
-                  type="text"
-                  value={videoStudioState.customTarget}
-                  onChange={(event) =>
-                    setVideoStudioState((prev) => ({
-                      ...prev,
-                      customTarget: event.target.value,
-                    }))
-                  }
-                  placeholder="如 80MB / 40%"
-                  aria-label="自定义目标体积"
-                  className="h-8.5 w-[148px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12.5px] text-[var(--foreground)] placeholder:font-sans placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none"
-                />
-              )}
-            </div>
-            {!activePreset && customTargetError && (
-              <p className="text-[12px] text-[var(--danger)]">{customTargetError}</p>
+        <FieldRow label="画面尺寸" hint={screenHint}>
+          <Select<VideoScreenPreset>
+            disabled={Boolean(activePreset)}
+            value={activePreset ? "" : videoStudioState.screen}
+            options={VIDEO_SCREEN_OPTIONS}
+            ariaLabel="画面尺寸"
+            minMenuWidth={196}
+            className="w-full max-w-[216px]"
+            onChange={(screen) => setVideoStudioState((prev) => ({ ...prev, screen }))}
+          />
+        </FieldRow>
+
+        <FieldRow label="视频编码" hint={codecHint}>
+          <SegmentedControl<VideoCodecOption>
+            ariaLabel="视频编码"
+            value={effectiveCodec}
+            options={VIDEO_CODEC_OPTIONS.map((item) => ({
+              ...item,
+              disabled: !isVideoCodecCompatible(effectiveExt, item.value),
+            }))}
+            onChange={(codec) => setVideoStudioState((prev) => ({ ...prev, codec }))}
+          />
+        </FieldRow>
+
+        <FieldRow label="编码与体积" hint={rateControlHint}>
+          <div className="space-y-2.5">
+            <SegmentedControl<VideoRateControlMode>
+              ariaLabel="编码与体积控制方式"
+              value={effectiveRateControl}
+              options={VIDEO_RATE_CONTROL_OPTIONS.map((item) => ({
+                ...item,
+                disabled: Boolean(activePreset),
+              }))}
+              onChange={(rateControl) =>
+                setVideoStudioState((prev) => ({
+                  ...prev,
+                  rateControl,
+                  crf: rateControl === "crf" && !prev.crf.trim() ? "23" : prev.crf,
+                }))
+              }
+            />
+
+            {!activePreset && effectiveRateControl === "crf" && (
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={videoStudioState.crf}
+                    onChange={(event) =>
+                      setVideoStudioState((prev) => ({ ...prev, crf: event.target.value }))
+                    }
+                    placeholder="0–51（默认 23）"
+                    aria-label="恒定画质 CRF"
+                    className="h-8.5 w-[136px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12.5px] text-[var(--foreground)] placeholder:font-sans placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {[
+                      { value: "18", label: "18 极清" },
+                      { value: "23", label: "23 推荐" },
+                      { value: "27", label: "27 均衡" },
+                      { value: "31", label: "31 小体积" },
+                    ].map((presetChip) => {
+                      const active = videoStudioState.crf.trim() === presetChip.value;
+                      return (
+                        <button
+                          key={presetChip.value}
+                          type="button"
+                          onClick={() =>
+                            setVideoStudioState((prev) => ({ ...prev, crf: presetChip.value }))
+                          }
+                          className={cn(
+                            "h-7 cursor-pointer rounded-md border px-2 text-[11.5px] transition-colors",
+                            active
+                              ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_11%,var(--surface))] font-medium text-[var(--primary)]"
+                              : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
+                          )}
+                        >
+                          {presetChip.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                {crfError && <p className="text-[11.5px] text-[var(--danger)]">{crfError}</p>}
+              </div>
+            )}
+
+            {!activePreset && effectiveRateControl === "target" && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <SegmentedControl<VideoTargetMode>
+                    ariaLabel="目标体积档位"
+                    value={videoStudioState.targetMode}
+                    options={VIDEO_TARGET_MODE_OPTIONS}
+                    onChange={(targetMode) =>
+                      setVideoStudioState((prev) => ({ ...prev, targetMode }))
+                    }
+                  />
+                  {videoStudioState.targetMode === "custom" && (
+                    <input
+                      type="text"
+                      value={videoStudioState.customTarget}
+                      onChange={(event) =>
+                        setVideoStudioState((prev) => ({
+                          ...prev,
+                          customTarget: event.target.value,
+                        }))
+                      }
+                      placeholder="如 60MB / 40%"
+                      aria-label="自定义目标体积"
+                      className="h-8.5 w-[144px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12.5px] text-[var(--foreground)] placeholder:font-sans placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none"
+                    />
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
+                  <Switch
+                    size="sm"
+                    disabled={effectiveHwAccel !== "off"}
+                    checked={effectiveHwAccel === "off" && videoStudioState.twoPass}
+                    onCheckedChange={(checked) =>
+                      setVideoStudioState((prev) => ({ ...prev, twoPass: checked }))
+                    }
+                    label="双遍编码 (2-Pass)"
+                  />
+                  <span className="text-[11.5px] text-[var(--muted-foreground)]">
+                    {effectiveHwAccel !== "off" ? "硬编仅单遍" : "控体积更准"}
+                  </span>
+                </div>
+
+                {customTargetError && (
+                  <p className="text-[12px] text-[var(--danger)]">{customTargetError}</p>
+                )}
+
+                {sizeConflictAdvice && (
+                  <div className="flex items-start gap-2 rounded-lg border border-[color-mix(in_srgb,var(--warning)_40%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_8%,var(--surface))] px-3 py-1.5 text-[11.5px] leading-relaxed text-[var(--warning)]">
+                    <TriangleAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{sizeConflictAdvice}</span>
+                  </div>
+                )}
+              </div>
             )}
           </div>
-        </OpenSettingRow>
+        </FieldRow>
 
-        <OpenSettingRow label="输出位置" hint="默认源文件旁" alignTop>
+        <FieldRow label="硬件加速" hint={hwAccelHint}>
+          {detectedHwFamilies.length === 0 ? (
+            <div className="inline-flex h-8 items-center rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/45 px-3 text-[12.5px] text-[var(--muted-foreground)]">
+              CPU 软编
+            </div>
+          ) : detectedHwFamilies.length === 1 ? (
+            <SegmentedControl<VideoHwAccelMode>
+              ariaLabel="硬件加速"
+              value={effectiveHwAccel}
+              options={[
+                { value: "off", label: "CPU 软编", disabled: !willNeedReencode },
+                {
+                  value: detectedHwFamilies[0],
+                  label: formatHwAccelFamilyLabel(detectedHwFamilies[0]),
+                  disabled: !isHwFamilyAllowed(detectedHwFamilies[0]),
+                },
+              ]}
+              onChange={(hwaccel) => setVideoStudioState((prev) => ({ ...prev, hwaccel }))}
+            />
+          ) : (
+            <Select<VideoHwAccelMode>
+              ariaLabel="硬件加速"
+              disabled={!willNeedReencode}
+              value={effectiveHwAccel}
+              minMenuWidth={220}
+              className="w-full max-w-[244px]"
+              options={hwAccelOptions}
+              onChange={(hwaccel) => setVideoStudioState((prev) => ({ ...prev, hwaccel }))}
+            />
+          )}
+        </FieldRow>
+
+        <FieldRow
+          label="输出位置"
+          hint={videoStudioState.outDirOverride ? "保存到指定目录" : "保存到源文件旁"}
+        >
           <OutputDirField
             value={videoStudioState.outDirOverride}
             onChange={(outDirOverride) =>
@@ -897,165 +1606,8 @@ export function VideoStudioPage() {
             onPickDir={handlePickOutDir}
             defaultDir={defaultParentDir}
           />
-        </OpenSettingRow>
-      </div>
-
-      {/* 高级画面与编码折叠卡 */}
-      <div
-        className={cn(
-          "mt-3 overflow-hidden rounded-[10px] border border-[var(--border)] transition-colors duration-150",
-          videoStudioState.advancedOpen ? "bg-[var(--surface)]" : "bg-transparent",
-        )}
-      >
-        <button
-          type="button"
-          aria-expanded={videoStudioState.advancedOpen}
-          onClick={() =>
-            setVideoStudioState((prev) => ({ ...prev, advancedOpen: !prev.advancedOpen }))
-          }
-          className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-2.5 text-left transition-colors duration-120 hover:bg-[var(--surface-hover)]/80"
-        >
-          <span className="text-[13px] text-[var(--foreground)]">画面与编码</span>
-          {!videoStudioState.advancedOpen && activeAdvancedCount > 0 && (
-            <span className="text-[12px] text-[var(--muted-foreground)]">
-              已调整 {activeAdvancedCount} 项
-            </span>
-          )}
-          <span className="flex-1" />
-          <ChevronDown
-            className={cn(
-              "h-3.5 w-3.5 text-[var(--muted-foreground)] transition-transform duration-150",
-              videoStudioState.advancedOpen && "rotate-180",
-            )}
-          />
-        </button>
-
-        {videoStudioState.advancedOpen && (
-          <div className="space-y-1 border-t border-[var(--border)] px-3.5 pt-1.5 pb-2.5">
-            <OpenSettingRow
-              label="画面分辨率"
-              hint={activePreset ? "由场景预设接管" : "等比适配上限"}
-            >
-              <Select<VideoScreenPreset>
-                disabled={Boolean(activePreset)}
-                value={activePreset ? "" : videoStudioState.screen}
-                options={VIDEO_SCREEN_OPTIONS}
-                ariaLabel="画面分辨率"
-                minMenuWidth={184}
-                className="w-full max-w-[196px]"
-                onChange={(screen) => setVideoStudioState((prev) => ({ ...prev, screen }))}
-              />
-            </OpenSettingRow>
-
-            <OpenSettingRow label="视频编码" hint="自动按容器优选">
-              <SegmentedControl<VideoCodecOption>
-                ariaLabel="视频编码"
-                value={effectiveCodec}
-                options={VIDEO_CODEC_OPTIONS.map((item) => ({
-                  ...item,
-                  disabled: !isVideoCodecCompatible(effectiveExt, item.value),
-                }))}
-                onChange={(codec) => setVideoStudioState((prev) => ({ ...prev, codec }))}
-              />
-            </OpenSettingRow>
-
-            <OpenSettingRow label="恒定画质 CRF" hint="0–51，越小越清晰，留空自动" alignTop>
-              <div>
-                <input
-                  type="text"
-                  disabled={Boolean(activePreset)}
-                  value={videoStudioState.crf}
-                  onChange={(event) =>
-                    setVideoStudioState((prev) => ({ ...prev, crf: event.target.value }))
-                  }
-                  placeholder="留空自动（建议 18–28）"
-                  className="h-8.5 w-[180px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12.5px] text-[var(--foreground)] placeholder:font-sans placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none disabled:opacity-50"
-                />
-                <QuickValueChips
-                  values={["18", "22", "26", "30"]}
-                  current={videoStudioState.crf}
-                  disabled={Boolean(activePreset)}
-                  onSelect={(crf) => setVideoStudioState((prev) => ({ ...prev, crf }))}
-                />
-              </div>
-            </OpenSettingRow>
-
-            <OpenSettingRow label="双遍编码" hint="目标体积模式下更精准控制码率分配">
-              <SegmentedControl<"off" | "on">
-                ariaLabel="双遍编码"
-                value={videoStudioState.twoPass ? "on" : "off"}
-                options={[
-                  { value: "off", label: "单遍（更快）" },
-                  { value: "on", label: "2-Pass（体积更准）", disabled: !useCompressCommand },
-                ]}
-                onChange={(mode) =>
-                  setVideoStudioState((prev) => ({ ...prev, twoPass: mode === "on" }))
-                }
-              />
-            </OpenSettingRow>
-
-            <OpenSettingRow label="GPU 硬编" hint="可自动探测本机显卡硬件加速" alignTop>
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Select<VideoHwAccelMode>
-                    ariaLabel="GPU 硬件加速"
-                    value={videoStudioState.hwaccel}
-                    minMenuWidth={208}
-                    className="w-[216px]"
-                    options={VIDEO_HWACCEL_OPTIONS}
-                    onChange={(hwaccel) => setVideoStudioState((prev) => ({ ...prev, hwaccel }))}
-                  />
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={hwProbing}
-                    onClick={() => void handleProbeHwAccel()}
-                  >
-                    <Cpu className="h-3.5 w-3.5" />
-                    {hwProbing ? "探测中…" : "探测 GPU"}
-                  </Button>
-                </div>
-                {hwSummary && (
-                  <p className="text-[11.5px] text-[var(--muted-foreground)]">{hwSummary}</p>
-                )}
-              </div>
-            </OpenSettingRow>
-
-            <OpenSettingRow label="一源多配置" hint="一次勾选额外同步导出多份成品" alignTop>
-              <div className="flex flex-wrap gap-1.5">
-                {[
-                  { key: ".webm", label: "+ WebM" },
-                  { key: ".mkv", label: "+ MKV" },
-                  { key: ".mov", label: "+ MOV" },
-                  { key: "wechat", label: "+ 微信 ≤25MB" },
-                  { key: "audio-mp3", label: "+ 提取 MP3 音轨" },
-                ].map((profile) => {
-                  const active = extraProfiles.includes(profile.key);
-                  return (
-                    <button
-                      key={profile.key}
-                      type="button"
-                      onClick={() =>
-                        setExtraProfiles((prev) =>
-                          active ? prev.filter((k) => k !== profile.key) : [...prev, profile.key],
-                        )
-                      }
-                      className={cn(
-                        "h-7 cursor-pointer rounded-md border px-2.5 text-[12px] transition-colors",
-                        active
-                          ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_11%,var(--surface))] font-medium text-[var(--primary)]"
-                          : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
-                      )}
-                    >
-                      {profile.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </OpenSettingRow>
-          </div>
-        )}
-      </div>
+        </FieldRow>
+      </SurfaceCard>
 
       {/* 主行动行 */}
       <div className="mt-6 flex items-center gap-2.5">
@@ -1063,14 +1615,16 @@ export function VideoStudioPage() {
           取消
         </Button>
         <Button variant="primary" size="lg" disabled={!canStart} onClick={() => void handleStart()}>
-          {extraProfiles.length > 0 ? `${ctaLabel} + ${extraProfiles.length} 份附加` : ctaLabel}
+          {ctaLabel}
         </Button>
       </div>
+        </>
+      )}
     </PageContainer>
   );
 }
 
-/** 独立视频工具页共用壳：各自独立的视频槽位 + 实时体检卡 + 复制体检 + 输出目录管理 */
+/** 独立视频工具页共用壳：各自独立的视频槽位 + 实时体检卡 + 导出烘焙开关 + 输出目录管理 */
 function StandaloneVideoToolPage({
   toolKey,
   emptyTitle,
@@ -1085,6 +1639,8 @@ function StandaloneVideoToolPage({
     extraPaths: string[];
     onChangeExtraPaths: (next: string[]) => void;
     info: MediaInfoReport | null;
+    bakeMetadata: boolean;
+    onChangeBakeMetadata: (next: boolean) => void;
     outDirOverride: string;
     defaultParentDir: string;
     onChangeOutDir: (dir: string) => void;
@@ -1127,6 +1683,7 @@ function StandaloneVideoToolPage({
         inspecting: false,
         info: null,
         inspectError: "",
+        bakeMetadata: false,
         outDirOverride: "",
       },
     }));
@@ -1188,28 +1745,60 @@ function StandaloneVideoToolPage({
           inspecting={slot.inspecting}
           info={info}
           inspectError={slot.inspectError}
-          outDirOverride={slot.outDirOverride}
+          hideBakeBar={
+            toolKey === "video-rotate" ||
+            toolKey === "video-gif" ||
+            toolKey === "video-metadata" ||
+            toolKey === "video-cover"
+          }
+          bakeChecked={slot.bakeMetadata}
+          onChangeBake={(bakeMetadata) =>
+            setVideoToolSlots((prev) => ({
+              ...prev,
+              [toolKey]: {
+                ...prev[toolKey],
+                bakeMetadata,
+              },
+            }))
+          }
         />
       </div>
 
-      {renderPanel({
-        sourcePath: slot.sourcePath,
-        extraPaths: slot.extraPaths,
-        onChangeExtraPaths: (extraPaths) =>
-          setVideoToolSlots((prev) => ({
-            ...prev,
-            [toolKey]: { ...prev[toolKey], extraPaths },
-          })),
-        info,
-        outDirOverride: slot.outDirOverride,
-        defaultParentDir,
-        onChangeOutDir: (outDirOverride) =>
-          setVideoToolSlots((prev) => ({
-            ...prev,
-            [toolKey]: { ...prev[toolKey], outDirOverride },
-          })),
-        onPickOutDir: handlePickOutDir,
-      })}
+      {!slot.inspecting && (Boolean(slot.inspectError) || Boolean(info && !info.video)) ? (
+        <div className="mt-4 flex items-center gap-2.5">
+          <Button variant="danger-outline" size="lg" onClick={handleClear}>
+            移除文件
+          </Button>
+          <Button variant="primary" size="lg" onClick={() => void handleBrowse()}>
+            更换视频…
+          </Button>
+        </div>
+      ) : (
+        renderPanel({
+          sourcePath: slot.sourcePath,
+          extraPaths: slot.extraPaths,
+          onChangeExtraPaths: (extraPaths) =>
+            setVideoToolSlots((prev) => ({
+              ...prev,
+              [toolKey]: { ...prev[toolKey], extraPaths },
+            })),
+          info,
+          bakeMetadata: slot.bakeMetadata,
+          onChangeBakeMetadata: (bakeMetadata) =>
+            setVideoToolSlots((prev) => ({
+              ...prev,
+              [toolKey]: { ...prev[toolKey], bakeMetadata },
+            })),
+          outDirOverride: slot.outDirOverride,
+          defaultParentDir,
+          onChangeOutDir: (outDirOverride) =>
+            setVideoToolSlots((prev) => ({
+              ...prev,
+              [toolKey]: { ...prev[toolKey], outDirOverride },
+            })),
+          onPickOutDir: handlePickOutDir,
+        })
+      )}
     </PageContainer>
   );
 }
@@ -1220,7 +1809,7 @@ export function VideoClipPage() {
     <StandaloneVideoToolPage
       toolKey="video-clip"
       emptyTitle="拖入视频截取片段"
-      emptyDescription="支持按起始与结束时间码无损关键帧快剪（秒出）或逐帧精准裁剪"
+      emptyDescription="支持双端拖动时间轴无损快剪或逐帧精准裁剪"
       renderPanel={(props) => <VideoClipPanel {...props} />}
     />
   );
@@ -1232,7 +1821,7 @@ export function VideoSplitPage() {
     <StandaloneVideoToolPage
       toolKey="video-split"
       emptyTitle="拖入视频批量分割"
-      emptyDescription="支持按段数、每段时长或单段目标体积均匀切分为多个片段，支持无损直切与重编码切片"
+      emptyDescription="按段数、时长或目标体积均匀切分视频"
       renderPanel={(props) => <VideoSplitPanel {...props} />}
     />
   );
@@ -1244,22 +1833,15 @@ export function VideoSpeedPage() {
     <StandaloneVideoToolPage
       toolKey="video-speed"
       emptyTitle="拖入视频调整播放倍速"
-      emptyDescription="支持 0.25× 慢放到 4.0× 快进，音画同步且自动保持原音调"
+      emptyDescription="0.25× – 4.0× 音画同步变速，自动保持原音调"
       renderPanel={(props) => <VideoSpeedPanel {...props} />}
     />
   );
 }
 
-/** 5. 视频拼接页（多段视频首尾拼接） */
+/** 5. 视频拼接页（多段视频拖拽排序 + 自定义基准画幅首尾拼接） */
 export function VideoMergePage() {
-  return (
-    <StandaloneVideoToolPage
-      toolKey="video-merge"
-      emptyTitle="拖入主视频开始多段拼接"
-      emptyDescription="载入首个视频后可继续追加多段片段，按顺序首尾无缝合并"
-      renderPanel={(props) => <VideoMergePanel {...props} />}
-    />
-  );
+  return <VideoMergeStudio />;
 }
 
 /** 6. 视频配乐消音页（静音 / 换音轨 / 混入背景音乐） */
@@ -1268,7 +1850,7 @@ export function VideoMuxPage() {
     <StandaloneVideoToolPage
       toolKey="video-mux"
       emptyTitle="拖入视频消音或添加配乐"
-      emptyDescription="视频画面无损直拷不降质，支持一键静音、替换新音轨或按比例混入背景音乐"
+      emptyDescription="画面无损直拷，支持消音、换音轨或混入配乐"
       renderPanel={(props) => <VideoMuxPanel {...props} />}
     />
   );
@@ -1280,7 +1862,7 @@ export function VideoDemuxPage() {
     <StandaloneVideoToolPage
       toolKey="video-demux"
       emptyTitle="拖入视频无损拆流"
-      emptyDescription="将视频内的画面轨、音轨与内嵌字幕轨原封不动分离为独立文件（零重编码）"
+      emptyDescription="零重编码分离画面轨、音轨与内嵌字幕"
       renderPanel={(props) => <VideoDemuxPanel {...props} />}
     />
   );
@@ -1292,7 +1874,7 @@ export function VideoRotatePage() {
     <StandaloneVideoToolPage
       toolKey="video-rotate"
       emptyTitle="拖入视频旋转或翻转画面"
-      emptyDescription="支持左转 90°、右转 90°、倒置 180°、左右镜像、上下翻转，以及把手机旋转元数据烘焙进画面像素"
+      emptyDescription="支持 90°/180° 无损快转、镜像翻转与像素烘焙"
       renderPanel={(props) => <VideoRotatePanel {...props} />}
     />
   );
@@ -1304,7 +1886,7 @@ export function VideoCropPage() {
     <StandaloneVideoToolPage
       toolKey="video-crop"
       emptyTitle="拖入视频裁切画面区域"
-      emptyDescription="按像素起点坐标与宽高精确裁剪视频画面，轻松去除黑边或多余边缘"
+      emptyDescription="按像素坐标与宽高裁剪画面"
       renderPanel={(props) => <VideoCropPanel {...props} />}
     />
   );
@@ -1316,7 +1898,7 @@ export function VideoDelogoPage() {
     <StandaloneVideoToolPage
       toolKey="video-delogo"
       emptyTitle="拖入视频去除水印或打马赛克"
-      emptyDescription="支持配置多个坐标矩形与生效时间段，智能模糊或马赛克遮挡台标与水印"
+      emptyDescription="支持多区域与指定时段遮盖台标或模糊"
       renderPanel={(props) => <VideoDelogoPanel {...props} />}
     />
   );
@@ -1328,7 +1910,7 @@ export function VideoWatermarkPage() {
     <StandaloneVideoToolPage
       toolKey="video-watermark"
       emptyTitle="拖入视频添加文字或图片水印"
-      emptyDescription="支持中文文字与透明 PNG 图标水印，可自由调节位置、透明度、占比与起止时段"
+      emptyDescription="支持文字与透明图标水印，可调位置、透明度与时段"
       renderPanel={(props) => <VideoWatermarkPanel {...props} />}
     />
   );
@@ -1340,7 +1922,7 @@ export function VideoSubtitlePage() {
     <StandaloneVideoToolPage
       toolKey="video-subtitle"
       emptyTitle="拖入视频封装、烧录或提取字幕"
-      emptyDescription="支持外挂 SRT / ASS / VTT 软封装、硬烧录进画面，以及无损提取视频内嵌字幕轨"
+      emptyDescription="支持 SRT / ASS / VTT 字幕"
       renderPanel={(props) => <VideoSubtitlePanel {...props} />}
     />
   );
@@ -1352,7 +1934,7 @@ export function VideoFilterPage() {
     <StandaloneVideoToolPage
       toolKey="video-filter"
       emptyTitle="拖入视频防抖、调色或补黑边"
-      emptyDescription="支持画面防抖、降噪、反交错、黑白怀旧、16:9/9:16/1:1 画幅补边、亮度/对比度/饱和度调色与倒放"
+      emptyDescription="支持防抖、降噪、画幅比例补边、调色与倒放"
       renderPanel={(props) => <VideoFilterPanel {...props} />}
     />
   );
@@ -1364,20 +1946,103 @@ export function VideoMetadataPage() {
     <StandaloneVideoToolPage
       toolKey="video-metadata"
       emptyTitle="拖入视频编辑或清除元数据"
-      emptyDescription="无损流拷贝修改标题、作者、年份、简介等容器元数据，或一键清除全部隐私标签"
+      emptyDescription="无损修改容器标签或一键清除隐私信息"
       renderPanel={(props) => <VideoMetadataPanel {...props} />}
     />
   );
 }
 
-/** 15. 视频转 GIF 页 */
+/** 15. 视频转 GIF 页（剪映风格全视口独立 NLE 多轨工作台，脱离常规表单容器） */
 export function VideoGifPage() {
+  const { videoToolSlots, setVideoToolSlots, selectSingleFileForPage } = useApp();
+  const slot = videoToolSlots["video-gif"];
+  const defaultParentDir = useDefaultParentDir(slot.sourcePath);
+
+  const handleBrowse = async () => {
+    const picked = await pickFiles({
+      title: "选择视频文件",
+      multiple: false,
+      directory: false,
+      filters: VIDEO_DIALOG_FILTERS,
+    });
+    if (picked.length > 0) {
+      await selectSingleFileForPage("video-gif", picked);
+    }
+  };
+
+  const handlePickOutDir = async () => {
+    const picked = await pickFiles({ title: "选择输出位置", multiple: false, directory: true });
+    if (picked.length > 0) {
+      setVideoToolSlots((prev) => ({
+        ...prev,
+        "video-gif": { ...prev["video-gif"], outDirOverride: picked[0] },
+      }));
+    }
+  };
+
+  const handleClear = () => {
+    setVideoToolSlots((prev) => ({
+      ...prev,
+      "video-gif": {
+        sourcePath: "",
+        sourceSize: null,
+        extraPaths: [],
+        inspecting: false,
+        info: null,
+        inspectError: "",
+        bakeMetadata: false,
+        outDirOverride: "",
+      },
+    }));
+  };
+
+  if (!slot.sourcePath) {
+    return (
+      <div className="h-full overflow-y-auto px-4 pt-4 sm:px-7">
+        <EmptyDropHero
+          title="拖入视频进入 GIF 创作台"
+          description="剪映式多轨工作台：固定画布构图、画面位置/缩放/旋转关键帧、系统字体描边字幕与帧率倍速控制"
+          fileLabel="选择视频…"
+          onPickFiles={handleBrowse}
+        />
+      </div>
+    );
+  }
+
+  const info = slot.info;
+  if (!slot.inspecting && (Boolean(slot.inspectError) || Boolean(info && !info.video))) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+        <div className="max-w-md text-[13.5px] font-medium text-[var(--danger)]">
+          {slot.inspectError || "所选文件不包含可识别的视频画面轨"}
+        </div>
+        <div className="flex items-center gap-2.5">
+          <Button variant="danger-outline" size="md" onClick={handleClear}>
+            移除文件
+          </Button>
+          <Button variant="primary" size="md" onClick={() => void handleBrowse()}>
+            更换视频…
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <StandaloneVideoToolPage
-      toolKey="video-gif"
-      emptyTitle="拖入视频生成高清 GIF 动图"
-      emptyDescription="采用双遍最优调色板防锯齿，可自定义帧率、宽度与截取起止时间段"
-      renderPanel={(props) => <VideoGifPanel {...props} />}
+    <VideoGifStudio
+      sourcePath={slot.sourcePath}
+      info={info}
+      outDirOverride={slot.outDirOverride}
+      defaultParentDir={defaultParentDir}
+      onChangeOutDir={(outDirOverride) =>
+        setVideoToolSlots((prev) => ({
+          ...prev,
+          "video-gif": { ...prev["video-gif"], outDirOverride },
+        }))
+      }
+      onPickOutDir={handlePickOutDir}
+      onBrowseSource={handleBrowse}
+      onClearSource={handleClear}
     />
   );
 }
@@ -1388,7 +2053,7 @@ export function VideoScreenshotPage() {
     <StandaloneVideoToolPage
       toolKey="video-screenshot"
       emptyTitle="拖入视频截取高清静帧"
-      emptyDescription="按指定时间码精准抽取单帧画面，导出 PNG 无损图或 JPG 静帧"
+      emptyDescription="按时间码抽取 PNG 或 JPG 高清静帧"
       renderPanel={(props) => <VideoScreenshotPanel {...props} />}
     />
   );
@@ -1399,8 +2064,8 @@ export function VideoCoverPage() {
   return (
     <StandaloneVideoToolPage
       toolKey="video-cover"
-      emptyTitle="拖入视频嵌入封面缩略图"
-      emptyDescription="将指定图片无损嵌入视频容器作为封面缩略图，资源管理器与播放器即刻展示"
+      emptyTitle="拖入视频设置封面"
+      emptyDescription="自动拉伸铺满视频画幅，支持同时写入容器元数据封面与硬渲染片头第 1 帧"
       renderPanel={(props) => <VideoCoverPanel {...props} />}
     />
   );
@@ -1412,17 +2077,36 @@ export function VideoInsertFramePage() {
     <StandaloneVideoToolPage
       toolKey="video-insert-frame"
       emptyTitle="拖入视频插入静帧片头或画面"
-      emptyDescription="在视频片头、片尾或任意指定时刻插入静态图片并保持指定停留时长"
+      emptyDescription="在片头、片尾或指定时刻插入静态图片"
       renderPanel={(props) => <VideoInsertFramePanel {...props} />}
     />
   );
 }
 
+const AUDIO_BITRATE_SELECT_OPTIONS: { value: string; kbps: number; label: string }[] = [
+  { value: "320k", kbps: 320, label: "320 kbps · 极高音质" },
+  { value: "256k", kbps: 256, label: "256 kbps · 高清音乐" },
+  { value: "192k", kbps: 192, label: "192 kbps · 标准音乐" },
+  { value: "128k", kbps: 128, label: "128 kbps · 通用均衡" },
+  { value: "96k", kbps: 96, label: "96 kbps · 播客 / 人声" },
+  { value: "64k", kbps: 64, label: "64 kbps · 语音小体积" },
+  { value: "32k", kbps: 32, label: "32 kbps · 极限语音" },
+];
+
+const AUDIO_SAMPLE_RATE_SELECT_OPTIONS: SelectOption<string>[] = [
+  { value: "", label: "保持原采样率（推荐）" },
+  { value: "48000", label: "48000 Hz · 影视标准" },
+  { value: "44100", label: "44100 Hz · CD 音乐标准" },
+  { value: "32000", label: "32000 Hz · 广播语音" },
+  { value: "24000", label: "24000 Hz · 高清语音" },
+  { value: "22050", label: "22050 Hz · 标准语音" },
+  { value: "16000", label: "16000 Hz · 语音识别 / 通话" },
+  { value: "8000", label: "8000 Hz · 电话窄带" },
+];
+
 /**
- * 一体化音频处理工作室：
- * 合并原「音频转换」与「音频压缩」，带 `audio info` 实时体检（时长/编码/码率/采样率/声道）。
- * 拖入视频时默认直接提取原音轨（同编码无损直拷秒出），并可按需转换格式或开启码率/声道压缩；
- * 拖入纯音频时支持保留原格式压缩或目标格式互转。
+ * 一体化音频转换与码率工作室：
+ * 统一以行业标准的「目标码率（kbps）+ 实时预计体积」替代生硬的「压约一半」，单卡片结构化平铺。
  */
 export function AudioStudioPage() {
   const {
@@ -1432,10 +2116,7 @@ export function AudioStudioPage() {
     launchTask,
     pushToast,
   } = useApp();
-  const [bitrateError, setBitrateError] = useState("");
-  const [sampleRateError, setSampleRateError] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [extraAudioExts, setExtraAudioExts] = useState<AudioFormatExt[]>([]);
   const defaultParentDir = useDefaultParentDir(audioStudioState.sourcePath);
 
   const info: MediaInfoReport | null = audioStudioState.info;
@@ -1457,49 +2138,8 @@ export function AudioStudioPage() {
     audioStudioState.outputChoice === "keep"
       ? isVideoSource
         ? isLosslessAudioFormat(nativeTarget.ext)
-        : sourceExtLower === ".flac" || sourceExtLower === ".wav"
+        : isLosslessAudioFormat(resolvedTargetExt)
       : isLosslessAudioFormat(audioStudioState.outputChoice);
-  const effectiveCompressMode: AudioCompressMode = isLosslessOutput
-    ? "none"
-    : audioStudioState.compressMode;
-
-  useEffect(() => {
-    if (effectiveCompressMode !== "bitrate") {
-      setBitrateError("");
-      return;
-    }
-    const raw = audioStudioState.bitrate.trim();
-    if (!raw) {
-      setBitrateError("");
-      return;
-    }
-    let cancelled = false;
-    void validateMediaFieldRemote("bitrate", raw).then((issue) => {
-      if (!cancelled) {
-        setBitrateError(issue);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [audioStudioState.bitrate, effectiveCompressMode]);
-
-  useEffect(() => {
-    const raw = audioStudioState.sampleRate.trim();
-    if (!raw) {
-      setSampleRateError("");
-      return;
-    }
-    let cancelled = false;
-    void validateMediaFieldRemote("sample-rate", raw).then((issue) => {
-      if (!cancelled) {
-        setSampleRateError(issue);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [audioStudioState.sampleRate]);
 
   const handleBrowse = async () => {
     const picked = await pickFiles({
@@ -1536,7 +2176,7 @@ export function AudioStudioPage() {
     return (
       <EmptyDropHero
         title="拖入音频或视频转换压缩"
-        description="拖入视频默认无损提取原音轨并可按需转格式或压缩；拖入音频支持 MP3 / M4A / FLAC / WAV / AIFF / CAF / DTS / OGG / Opus 等全格式互转"
+        description="拖入视频默认无损提取原音轨；拖入音频支持 MP3 / M4A / FLAC / WAV / AIFF / Opus / OGG 等全格式互转与码率调节"
         fileLabel="选择音频或视频…"
         onPickFiles={handleBrowse}
       />
@@ -1544,24 +2184,21 @@ export function AudioStudioPage() {
   }
 
   const sourceBytes = info?.sizeBytes || audioStudioState.sourceSize || 0;
-  const durationLabel = info ? formatMediaDuration(info.durationSeconds) : "";
-  const sourceBitrateKbps =
-    audioStream && audioStream.bitrate > 0 ? Math.round(audioStream.bitrate / 1000) : 0;
-  const hasAudioReshape =
-    audioStudioState.mono || audioStudioState.sampleRate.trim().length > 0;
-  const activeAdvancedCount =
-    (audioStudioState.mono ? 1 : 0) + (audioStudioState.sampleRate.trim() ? 1 : 0);
+  const durationSec = info?.durationSeconds ?? 0;
+  const durationLabel = info ? formatMediaDuration(durationSec) : "";
+  const selectedBitrate = isLosslessOutput ? "" : audioStudioState.bitrate.trim();
+  const selectedSampleRate = audioStudioState.sampleRate.trim();
+  const hasAudioReshape = audioStudioState.mono || selectedSampleRate.length > 0;
 
   const willStreamCopy =
     isVideoSource &&
     !videoMissingAudio &&
     isKeepMode &&
     nativeTarget.streamCopyCapable &&
-    effectiveCompressMode === "none" &&
+    selectedBitrate.length === 0 &&
     !hasAudioReshape;
-  const customBitrateMissing =
-    effectiveCompressMode === "bitrate" && audioStudioState.bitrate.trim().length === 0;
-  const audioNoOp = !isVideoSource && isKeepMode && effectiveCompressMode === "none" && !hasAudioReshape;
+  const audioNoOp =
+    !isVideoSource && isKeepMode && selectedBitrate.length === 0 && !hasAudioReshape;
 
   const nativeExtUpper = nativeTarget.ext.slice(1).toUpperCase();
   const sourceExtUpper = sourceExtLower ? sourceExtLower.slice(1).toUpperCase() : "";
@@ -1576,8 +2213,7 @@ export function AudioStudioPage() {
         }
       : {
           value: "keep",
-          label: "保持原格式",
-          hint: sourceExtUpper ? `${sourceExtUpper} · 仅压缩` : "仅压缩",
+          label: sourceExtUpper ? `保持原格式 (${sourceExtUpper})` : "保持原格式",
         },
     ...AUDIO_FORMAT_OPTIONS.map((item) => ({
       value: item.value as AudioOutputChoice,
@@ -1586,53 +2222,48 @@ export function AudioStudioPage() {
     })),
   ];
 
-  const outputFormatHint = isVideoSource
-    ? isKeepMode
-      ? willStreamCopy
-        ? "保留原编码无损提取"
-        : effectiveCompressMode !== "none" || hasAudioReshape
-          ? `封装为 ${nativeExtUpper} 并按参数重编`
-          : `自动封装为 ${nativeExtUpper}`
-      : `提取并转为 ${targetExtUpper}`
-    : isKeepMode
-      ? "原格式压缩瘦身"
-      : `转为 ${targetExtUpper}`;
+  const bitrateSelectOptions: SelectOption<string>[] = [
+    ...(isVideoSource || !isKeepMode
+      ? [
+          {
+            value: "",
+            label: willStreamCopy ? "保持原码率（无损直拷）" : "自动标准音质（推荐）",
+          },
+        ]
+      : []),
+    ...AUDIO_BITRATE_SELECT_OPTIONS.map((opt) => ({
+      value: opt.value,
+      label: opt.label,
+    })),
+  ];
 
-  const compressModeHint = (() => {
-    if (isLosslessOutput) {
-      return "无损格式不可调码率";
-    }
-    if (effectiveCompressMode === "none") {
-      return willStreamCopy
-        ? "无损直拷原音轨"
-        : isVideoSource
-          ? "按默认音质提取"
-          : "保留原音质转换";
-    }
-    if (effectiveCompressMode === "half") {
-      if (sourceBitrateKbps > 384) {
-        return "高码率/无损源压至 192k";
-      }
-      if (sourceBitrateKbps > 32) {
-        return `预计 ≈ ${Math.max(32, Math.round(sourceBitrateKbps / 2))}k`;
-      }
-      if (sourceBitrateKbps > 0) {
-        return "源码率已 ≤ 32k";
-      }
-      return "约 96k（源未标码率）";
-    }
-    return "自定义目标码率";
-  })();
+  const effectiveBitrateValue =
+    !isVideoSource && isKeepMode && !isLosslessOutput && selectedBitrate === ""
+      ? "128k"
+      : selectedBitrate;
+
+  const activeKbps =
+    AUDIO_BITRATE_SELECT_OPTIONS.find((item) => item.value === effectiveBitrateValue)?.kbps ?? 0;
+  const estimatedSizeBytes =
+    !isLosslessOutput && durationSec > 0 && activeKbps > 0
+      ? Math.round((activeKbps * 1000 * durationSec) / 8)
+      : 0;
+
+  const isSilkBridgeSource = sourceExtLower === ".silk";
+  const audioBlockingError =
+    !audioStudioState.inspecting && !isSilkBridgeSource
+      ? audioStudioState.inspectError ||
+        (info && !info.audio ? "该文件不包含音轨，无法进行音频处理" : "")
+      : "";
 
   const canStart =
     Boolean(audioStudioState.sourcePath) &&
     !audioStudioState.inspecting &&
+    !audioBlockingError &&
+    (Boolean(info?.audio) || isSilkBridgeSource) &&
     !submitting &&
     !videoMissingAudio &&
-    !customBitrateMissing &&
-    !audioNoOp &&
-    !bitrateError &&
-    !sampleRateError;
+    (!audioNoOp || (!isLosslessOutput && effectiveBitrateValue.length > 0));
 
   const handleStart = async () => {
     if (!canStart) {
@@ -1640,11 +2271,9 @@ export function AudioStudioPage() {
     }
     setSubmitting(true);
     try {
-      const sampleRate = audioStudioState.sampleRate.trim();
-      const explicitBitrate = audioStudioState.bitrate.trim();
       const appendShapeFlags = (args: string[]) => {
-        if (sampleRate) {
-          args.push("--sample-rate", sampleRate);
+        if (selectedSampleRate) {
+          args.push("--sample-rate", selectedSampleRate);
         }
         if (audioStudioState.mono) {
           args.push("--mono");
@@ -1665,42 +2294,24 @@ export function AudioStudioPage() {
         return;
       }
 
-      let args: string[];
-      let verb: string;
-      let summarizeKind: "audio-convert" | "audio-compress";
-
-      if (effectiveCompressMode === "half") {
-        // 无损/超高码率源或未标码率源转为有损时给出合理码率上限；常规有损源直调 `audio compress` 按 50% 压缩
-        if (sourceBitrateKbps > 384) {
-          args = ["audio", "convert", audioStudioState.sourcePath, outputPath, "--bitrate", "192k"];
-        } else if (sourceBitrateKbps === 0) {
-          args = ["audio", "convert", audioStudioState.sourcePath, outputPath, "--bitrate", "96k"];
-        } else if (sourceBitrateKbps <= 32) {
-          args = ["audio", "convert", audioStudioState.sourcePath, outputPath, "--bitrate", "32k"];
-        } else {
-          args = ["audio", "compress", audioStudioState.sourcePath, "--output", outputPath];
-        }
-        appendShapeFlags(args);
-        verb = isVideoSource ? "提取并压缩" : isKeepMode ? "压缩" : "转换并压缩";
-        summarizeKind = "audio-compress";
-      } else if (effectiveCompressMode === "bitrate") {
-        args = [
-          "audio",
-          "convert",
-          audioStudioState.sourcePath,
-          outputPath,
-          "--bitrate",
-          explicitBitrate,
-        ];
-        appendShapeFlags(args);
-        verb = isVideoSource ? "提取并压缩" : isKeepMode ? "压缩" : "转换并压缩";
-        summarizeKind = "audio-compress";
-      } else {
-        args = ["audio", "convert", audioStudioState.sourcePath, outputPath];
-        appendShapeFlags(args);
-        verb = isVideoSource ? (isKeepMode ? "提取音轨" : "提取并转换") : "转换";
-        summarizeKind = "audio-convert";
+      const args = ["audio", "convert", audioStudioState.sourcePath, outputPath];
+      if (!isLosslessOutput && effectiveBitrateValue) {
+        args.push("--bitrate", effectiveBitrateValue);
       }
+      appendShapeFlags(args);
+
+      const hasExplicitBitrate = !isLosslessOutput && effectiveBitrateValue.length > 0;
+      const verb = isVideoSource
+        ? isKeepMode && !hasExplicitBitrate
+          ? "提取音轨"
+          : "提取并转换"
+        : isKeepMode
+          ? "压缩音频"
+          : hasExplicitBitrate
+            ? "转换并调码率"
+            : "音频转换";
+      const summarizeKind: "audio-convert" | "audio-compress" =
+        isKeepMode && !isVideoSource ? "audio-compress" : "audio-convert";
 
       const folder = await resolveParentDir(outputPath);
       await launchTask({
@@ -1712,29 +2323,6 @@ export function AudioStudioPage() {
         folder,
         product: outputPath,
       });
-
-      if (extraAudioExts.length > 0) {
-        const extraOutputs = await computeMultiProfileOutputs(
-          audioStudioState.sourcePath,
-          extraAudioExts,
-          audioStudioState.outDirOverride,
-        );
-        for (let idx = 0; idx < extraAudioExts.length; idx += 1) {
-          const outPath = extraOutputs[idx];
-          if (!outPath) continue;
-          const extraFolder = await resolveParentDir(outPath);
-          await launchTask({
-            title: `${displayLeafName(audioStudioState.sourcePath)} (${extraAudioExts[idx].slice(1).toUpperCase()})`,
-            verb: "多格式导出",
-            summarizeKind: "audio-convert",
-            args: ["audio", "convert", audioStudioState.sourcePath, outPath],
-            workingDir: extraFolder,
-            folder: extraFolder,
-            product: outPath,
-            navigateToTasks: false,
-          });
-        }
-      }
     } finally {
       setSubmitting(false);
     }
@@ -1744,34 +2332,29 @@ export function AudioStudioPage() {
     if (audioStudioState.inspecting) {
       return "正在识别音轨…";
     }
+    if (audioBlockingError) {
+      return "文件无法识别";
+    }
     if (videoMissingAudio) {
       return "视频不含音轨";
     }
-    if (customBitrateMissing) {
-      return "请填写目标码率";
-    }
-    if (audioNoOp) {
-      return "请选择压缩或目标格式";
+    if (isLosslessOutput && !isVideoSource && isKeepMode && !hasAudioReshape) {
+      return "请调整声道/采样率或更换输出格式";
     }
     if (isVideoSource) {
       if (willStreamCopy) {
         return `无损提取音轨 (.${targetExtUpper})`;
       }
-      if (effectiveCompressMode !== "none") {
-        return `提取并压缩为 ${targetExtUpper}`;
-      }
-      if (isKeepMode) {
-        return `提取音轨 (.${targetExtUpper})`;
-      }
-      return `提取并转为 ${targetExtUpper}`;
+      return `提取音轨为 ${targetExtUpper}`;
     }
     if (isKeepMode) {
-      return "压缩音频";
+      return effectiveBitrateValue
+        ? `按 ${effectiveBitrateValue} 导出 ${targetExtUpper}`
+        : `重新导出 ${targetExtUpper}`;
     }
-    if (effectiveCompressMode !== "none") {
-      return `转换并压缩为 ${targetExtUpper}`;
-    }
-    return `转换为 ${targetExtUpper}`;
+    return effectiveBitrateValue
+      ? `转换为 ${targetExtUpper}（${effectiveBitrateValue}）`
+      : `转换为 ${targetExtUpper}`;
   })();
 
   return (
@@ -1819,150 +2402,203 @@ export function AudioStudioPage() {
           </div>
         </div>
 
-        <div className="border-t border-[var(--border)]/80 bg-[var(--bg)]/45 px-3.5 py-2">
+        <div className="border-t border-[var(--border)]/80 bg-[color-mix(in_srgb,var(--bg)_55%,var(--surface))]">
           {audioStudioState.inspecting ? (
-            <div className="flex items-center gap-2 text-[12px] text-[var(--muted-foreground)]">
+            <div className="flex items-center gap-2 px-3.5 py-2.5 text-[12px] text-[var(--muted-foreground)]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--primary)]" />
               正在读取音轨编码、码率与采样率…
             </div>
-          ) : info ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {videoMissingAudio ? (
-                <span className="inline-flex items-center gap-1 rounded-md bg-[color-mix(in_srgb,var(--danger)_12%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--danger)]">
-                  <TriangleAlert className="h-3 w-3" />
-                  该视频不含音轨
-                </span>
-              ) : isVideoSource ? (
-                <>
-                  <SpecPill accent>
-                    <Music className="mr-1 h-3 w-3" />
-                    提取音轨
-                  </SpecPill>
-                  {willStreamCopy && (
-                    <span className="inline-flex items-center rounded-md bg-[color-mix(in_srgb,var(--success)_13%,transparent)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)]">
-                      无损直拷
-                    </span>
-                  )}
-                </>
-              ) : null}
-              {durationLabel && <SpecPill>{durationLabel}</SpecPill>}
-              {audioStream?.codec && <SpecPill accent>{audioStream.codec.toUpperCase()}</SpecPill>}
-              {audioStream && audioStream.bitrate > 0 && (
-                <SpecPill>{formatMediaBitrate(audioStream.bitrate)}</SpecPill>
-              )}
-              {audioStream && audioStream.sampleRate > 0 && (
-                <SpecPill>{(audioStream.sampleRate / 1000).toFixed(1)} kHz</SpecPill>
-              )}
-              {audioStream && audioStream.channels > 0 && (
-                <SpecPill>{formatAudioChannels(audioStream.channels)}</SpecPill>
-              )}
-              <button
-                type="button"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(
-                    formatMediaInfoText(audioStudioState.sourcePath, info),
-                  );
-                  pushToast("success", "已复制音频体检详情到剪贴板");
-                }}
-                title="复制详细媒体信息"
-                className="ml-auto inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] text-[var(--muted-foreground)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--foreground)]"
-              >
-                <Copy className="h-3 w-3" />
-                复制体检
-              </button>
+          ) : audioBlockingError ? (
+            <div className="flex items-center gap-1.5 px-3.5 py-2.5 text-[12px] text-[var(--danger)]">
+              <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+              <span>{audioBlockingError}</span>
             </div>
-          ) : audioStudioState.inspectError ? (
-            <div className="text-[12px] text-[var(--muted-foreground)]">
-              {audioStudioState.inspectError}（仍可直接转换或压缩）
+          ) : videoMissingAudio ? (
+            <div className="flex items-center gap-1.5 px-3.5 py-2.5 text-[12px] text-[var(--danger)]">
+              <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+              <span>该视频不含音轨</span>
+            </div>
+          ) : info ? (
+            <div className="grid grid-cols-2 sm:grid-cols-4">
+              <MediaSpecCell
+                index={0}
+                label="封装与时长"
+                primary={
+                  <span>
+                    {formatContainerDisplayName(info.format, audioStudioState.sourcePath) || "音频"}
+                  </span>
+                }
+                secondary={
+                  [
+                    durationLabel || "未知时长",
+                    isVideoSource ? (willStreamCopy ? "视频直拷提取" : "视频提取音轨") : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")
+                }
+              />
+              <MediaSpecCell
+                index={1}
+                label="音频编码"
+                primary={
+                  <span className="text-[var(--primary)]">
+                    {audioStream?.codec ? formatCodecDisplayName(audioStream.codec) : "未知编码"}
+                  </span>
+                }
+                secondary={
+                  willStreamCopy && isVideoSource ? "可无损直拷原流" : "标准音频流"
+                }
+              />
+              <MediaSpecCell
+                index={2}
+                label="采样与声道"
+                primary={
+                  <span>
+                    {(audioStream && formatSampleRateDisplay(audioStream.sampleRate)) || "未知采样率"}
+                  </span>
+                }
+                secondary={
+                  audioStream && audioStream.channels > 0
+                    ? formatAudioChannels(audioStream.channels)
+                    : "标准声道"
+                }
+              />
+              <MediaSpecCell
+                index={3}
+                label="码率规格"
+                headerAction={
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(
+                        formatMediaInfoText(audioStudioState.sourcePath, info),
+                      );
+                      pushToast("success", "已复制音频体检详情到剪贴板");
+                    }}
+                    title="复制完整媒体体检信息"
+                    className="-my-0.5 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>复制</span>
+                  </button>
+                }
+                primary={
+                  <span>
+                    {(audioStream && formatMediaBitrate(audioStream.bitrate)) || "动态 / 无损"}
+                  </span>
+                }
+                secondary={sourceBytes > 0 ? `文件 ${humanSize(sourceBytes)}` : "就绪"}
+              />
+            </div>
+          ) : isSilkBridgeSource && audioStudioState.inspectError ? (
+            <div className="px-3.5 py-2.5 text-[12px] text-[var(--muted-foreground)]">
+              已识别微信/QQ SILK 语音后缀，导出时将调用本机 silk_v3_decoder 解码
             </div>
           ) : null}
         </div>
       </div>
 
+      {audioBlockingError ? (
+        <div className="mt-4 flex items-center gap-2.5">
+          <Button variant="danger-outline" size="lg" onClick={handleClear}>
+            移除文件
+          </Button>
+          <Button variant="primary" size="lg" onClick={() => void handleBrowse()}>
+            更换文件…
+          </Button>
+        </div>
+      ) : (
+        <>
       {(sourceExtLower === ".silk" || sourceExtLower === ".amr") && (
         <div className="mt-3 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-[12px] text-[var(--muted-foreground)]">
           已识别微信/QQ 语音后缀：若为 SILK v3 格式，引擎将自动调用本机 <span className="font-mono">silk_v3_decoder</span> 桥接解码。
         </div>
       )}
 
-      {/* 主参数区 */}
-      <div className="mt-5 space-y-1">
-        <OpenSettingRow label="输出格式" hint={outputFormatHint}>
+      {/* 整洁单卡片参数区（消除散乱输入框与「压约一半」怪异交互） */}
+      <SurfaceCard className="mt-4 divide-y divide-[var(--border)]/80 overflow-hidden">
+        <FieldRow label="输出格式">
           <Select<AudioOutputChoice>
             value={audioStudioState.outputChoice}
             options={outputFormatOptions}
             ariaLabel="输出音频格式"
-            minMenuWidth={204}
-            className="w-full max-w-[224px]"
+            minMenuWidth={224}
+            className="w-[224px] max-w-full"
             onChange={(outputChoice) =>
-              setAudioStudioState((prev) => {
-                const nextIsLossless =
-                  outputChoice === "keep"
-                    ? isVideoSource
-                      ? isLosslessAudioFormat(nativeTarget.ext)
-                      : sourceExtLower === ".flac" || sourceExtLower === ".wav"
-                    : isLosslessAudioFormat(outputChoice);
-                const nextCompressMode: AudioCompressMode = nextIsLossless
-                  ? "none"
-                  : !isVideoSource && outputChoice === "keep" && prev.compressMode === "none"
-                    ? "half"
-                    : prev.compressMode;
-                return {
-                  ...prev,
-                  outputChoice,
-                  compressMode: nextCompressMode,
-                };
-              })
+              setAudioStudioState((prev) => ({
+                ...prev,
+                outputChoice,
+                bitrate:
+                  !isVideoSource && outputChoice === "keep" && !prev.bitrate
+                    ? "128k"
+                    : outputChoice !== "keep"
+                      ? ""
+                      : prev.bitrate,
+              }))
             }
           />
-        </OpenSettingRow>
+        </FieldRow>
 
-        <OpenSettingRow label="压缩方式" hint={compressModeHint} alignTop>
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <SegmentedControl<AudioCompressMode>
-                ariaLabel="音频压缩方式"
-                value={effectiveCompressMode}
-                options={AUDIO_COMPRESS_MODE_OPTIONS.map((item) => ({
-                  ...item,
-                  disabled: isLosslessOutput && item.value !== "none",
-                }))}
-                onChange={(compressMode) =>
-                  setAudioStudioState((prev) => ({ ...prev, compressMode }))
+        {!isLosslessOutput ? (
+          <FieldRow label="目标码率" hint="决定音质与体积">
+            <div className="flex flex-wrap items-center gap-3">
+              <Select<string>
+                value={effectiveBitrateValue}
+                options={bitrateSelectOptions}
+                ariaLabel="目标音频码率"
+                minMenuWidth={224}
+                className="w-[224px] max-w-full"
+                onChange={(bitrate) =>
+                  setAudioStudioState((prev) => ({ ...prev, bitrate }))
                 }
               />
-              {effectiveCompressMode === "bitrate" && (
-                <input
-                  type="text"
-                  value={audioStudioState.bitrate}
-                  onChange={(event) =>
-                    setAudioStudioState((prev) => ({ ...prev, bitrate: event.target.value }))
-                  }
-                  placeholder="如 128k"
-                  aria-label="目标码率"
-                  className="h-8.5 w-[132px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12.5px] text-[var(--foreground)] placeholder:font-sans placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none"
-                />
+              {estimatedSizeBytes > 0 && (
+                <span className="text-[12.5px] text-[var(--muted-foreground)] tabular-nums">
+                  预计约 {humanSize(estimatedSizeBytes)}
+                </span>
               )}
             </div>
+          </FieldRow>
+        ) : (
+          !isVideoSource &&
+          isKeepMode &&
+          !hasAudioReshape && (
+            <FieldRow label="编码体积">
+              <span className="text-[12.5px] text-[var(--muted-foreground)]">
+                无损格式无码率参数，可通过下方合并单声道或降低采样率缩减体积
+              </span>
+            </FieldRow>
+          )
+        )}
 
-            {effectiveCompressMode === "bitrate" && (
-              <QuickValueChips
-                values={AUDIO_BITRATE_CHIPS}
-                current={audioStudioState.bitrate}
-                onSelect={(bitrate) => setAudioStudioState((prev) => ({ ...prev, bitrate }))}
-              />
-            )}
+        <FieldRow label="声道">
+          <SegmentedControl<AudioChannelMode>
+            ariaLabel="声道"
+            value={audioStudioState.mono ? "mono" : "keep"}
+            options={[
+              { value: "keep", label: "保持原声道" },
+              { value: "mono", label: "合并单声道" },
+            ]}
+            onChange={(mode) =>
+              setAudioStudioState((prev) => ({ ...prev, mono: mode === "mono" }))
+            }
+          />
+        </FieldRow>
 
-            {isLosslessOutput && !isVideoSource && isKeepMode && !hasAudioReshape && (
-              <p className="text-[12px] text-[var(--muted-foreground)]">
-                无损原格式需在下方展开「声道与采样率」减体积，或切换为 MP3 / M4A
-              </p>
-            )}
-            {bitrateError && <p className="text-[12px] text-[var(--danger)]">{bitrateError}</p>}
-          </div>
-        </OpenSettingRow>
+        <FieldRow label="采样率" hint="有损格式下不影响体积">
+          <Select<string>
+            value={selectedSampleRate}
+            options={AUDIO_SAMPLE_RATE_SELECT_OPTIONS}
+            ariaLabel="音频采样率"
+            minMenuWidth={224}
+            className="w-[224px] max-w-full"
+            onChange={(sampleRate) =>
+              setAudioStudioState((prev) => ({ ...prev, sampleRate }))
+            }
+          />
+        </FieldRow>
 
-        <OpenSettingRow label="输出位置" hint="默认源文件旁" alignTop>
+        <FieldRow label="输出位置">
           <OutputDirField
             value={audioStudioState.outDirOverride}
             onChange={(outDirOverride) =>
@@ -1971,121 +2607,17 @@ export function AudioStudioPage() {
             onPickDir={handlePickOutDir}
             defaultDir={defaultParentDir}
           />
-        </OpenSettingRow>
-      </div>
-
-      {/* 声道与采样率折叠卡 */}
-      <div
-        className={cn(
-          "mt-3 overflow-hidden rounded-[10px] border border-[var(--border)] transition-colors duration-150",
-          audioStudioState.advancedOpen ? "bg-[var(--surface)]" : "bg-transparent",
-        )}
-      >
-        <button
-          type="button"
-          aria-expanded={audioStudioState.advancedOpen}
-          onClick={() =>
-            setAudioStudioState((prev) => ({ ...prev, advancedOpen: !prev.advancedOpen }))
-          }
-          className="flex w-full cursor-pointer items-center gap-2 px-3.5 py-2.5 text-left transition-colors duration-120 hover:bg-[var(--surface-hover)]/80"
-        >
-          <span className="text-[13px] text-[var(--foreground)]">声道与采样率</span>
-          {!audioStudioState.advancedOpen && activeAdvancedCount > 0 && (
-            <span className="text-[12px] text-[var(--muted-foreground)]">
-              已调整 {activeAdvancedCount} 项
-            </span>
-          )}
-          <span className="flex-1" />
-          <ChevronDown
-            className={cn(
-              "h-3.5 w-3.5 text-[var(--muted-foreground)] transition-transform duration-150",
-              audioStudioState.advancedOpen && "rotate-180",
-            )}
-          />
-        </button>
-
-        {audioStudioState.advancedOpen && (
-          <div className="space-y-1 border-t border-[var(--border)] px-3.5 pt-1.5 pb-2.5">
-            <OpenSettingRow label="声道" hint="语音可并单声道">
-              <SegmentedControl<AudioChannelMode>
-                ariaLabel="声道"
-                value={audioStudioState.mono ? "mono" : "keep"}
-                options={[
-                  { value: "keep", label: "保持原声道" },
-                  { value: "mono", label: "合并单声道" },
-                ]}
-                onChange={(mode) =>
-                  setAudioStudioState((prev) => ({ ...prev, mono: mode === "mono" }))
-                }
-              />
-            </OpenSettingRow>
-
-            <OpenSettingRow label="采样率" hint="留空跟随源" alignTop>
-              <div>
-                <input
-                  type="text"
-                  value={audioStudioState.sampleRate}
-                  onChange={(event) =>
-                    setAudioStudioState((prev) => ({ ...prev, sampleRate: event.target.value }))
-                  }
-                  placeholder="如 44100"
-                  aria-label="采样率"
-                  className="h-8.5 w-full max-w-[200px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 font-mono text-[12.5px] text-[var(--foreground)] placeholder:font-sans placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none"
-                />
-                <QuickValueChips
-                  values={AUDIO_SAMPLE_RATE_CHIPS}
-                  current={audioStudioState.sampleRate}
-                  onSelect={(sampleRate) =>
-                    setAudioStudioState((prev) => ({ ...prev, sampleRate }))
-                  }
-                />
-                {sampleRateError && (
-                  <p className="mt-1 text-[12px] text-[var(--danger)]">{sampleRateError}</p>
-                )}
-              </div>
-            </OpenSettingRow>
-
-            <OpenSettingRow label="一源多格式" hint="同步额外导出多种音频格式" alignTop>
-              <div className="flex flex-wrap gap-1.5">
-                {([".mp3", ".m4a", ".m4r", ".flac", ".wav", ".opus"] as AudioFormatExt[]).map(
-                  (ext) => {
-                    const active = extraAudioExts.includes(ext);
-                    return (
-                      <button
-                        key={ext}
-                        type="button"
-                        onClick={() =>
-                          setExtraAudioExts((prev) =>
-                            active ? prev.filter((item) => item !== ext) : [...prev, ext],
-                          )
-                        }
-                        className={cn(
-                          "h-7 cursor-pointer rounded-md border px-2.5 font-mono text-[11.5px] transition-colors",
-                          active
-                            ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_11%,var(--surface))] font-medium text-[var(--primary)]"
-                            : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
-                        )}
-                      >
-                        + {ext.slice(1).toUpperCase()}
-                      </button>
-                    );
-                  },
-                )}
-              </div>
-            </OpenSettingRow>
-          </div>
-        )}
-      </div>
+        </FieldRow>
+      </SurfaceCard>
 
       {/* 主行动行 */}
-      <div className="mt-6 flex items-center gap-2.5">
-        <Button variant="danger-outline" size="lg" onClick={handleClear}>
-          取消
-        </Button>
+      <div className="mt-4">
         <Button variant="primary" size="lg" disabled={!canStart} onClick={() => void handleStart()}>
-          {extraAudioExts.length > 0 ? `${ctaLabel} + ${extraAudioExts.length} 格式` : ctaLabel}
+          {ctaLabel}
         </Button>
       </div>
+        </>
+      )}
     </PageContainer>
   );
 }
@@ -2104,6 +2636,7 @@ function StandaloneAudioToolPage({
     sourcePath: string;
     extraPaths: string[];
     onChangeExtraPaths: (next: string[]) => void;
+    info: MediaInfoReport | null;
     outDirOverride: string;
     defaultParentDir: string;
     onChangeOutDir: (dir: string) => void;
@@ -2113,7 +2646,7 @@ function StandaloneAudioToolPage({
   const { audioToolSlots, setAudioToolSlots, selectSingleFileForPage, pushToast } = useApp();
   const slot = audioToolSlots[toolKey];
   const defaultParentDir = useDefaultParentDir(slot.sourcePath);
-  const acceptsMulti = toolKey === "audio-merge" || toolKey === "audio-mix";
+  const acceptsMulti = toolKey === "audio-mix";
 
   const handleBrowse = async () => {
     const picked = await pickFiles({
@@ -2147,18 +2680,42 @@ function StandaloneAudioToolPage({
         inspecting: false,
         info: null,
         inspectError: "",
+        bakeMetadata: false,
         outDirOverride: "",
       },
     }));
   };
 
   if (!slot.sourcePath) {
+    const stagedCover = toolKey === "audio-cover" ? slot.extraPaths[0] ?? "" : "";
     return (
       <EmptyDropHero
         title={emptyTitle}
         description={emptyDescription}
         fileLabel="选择音频或视频…"
         onPickFiles={handleBrowse}
+        footer={
+          stagedCover ? (
+            <div className="inline-flex max-w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12px] text-[var(--foreground)] shadow-xs">
+              <span className="text-[var(--muted-foreground)]">已暂存封面图：</span>
+              <span className="max-w-[260px] truncate font-mono font-medium">
+                {displayLeafName(stagedCover)}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  setAudioToolSlots((prev) => ({
+                    ...prev,
+                    "audio-cover": { ...prev["audio-cover"], extraPaths: [] },
+                  }))
+                }
+                className="cursor-pointer text-[11.5px] text-[var(--muted-foreground)] hover:text-[var(--danger)]"
+              >
+                清除
+              </button>
+            </div>
+          ) : undefined
+        }
       />
     );
   }
@@ -2173,7 +2730,11 @@ function StandaloneAudioToolPage({
       <div className="flex flex-wrap items-center justify-between gap-2 pt-1 pb-1">
         <div className="flex min-w-0 items-baseline gap-2">
           <span className="text-[13px] font-medium text-[var(--foreground)]">当前音频</span>
-          <span className="text-[12px] text-[var(--muted-foreground)]">拖入文件可替换</span>
+          <span className="text-[12px] text-[var(--muted-foreground)]">
+            {toolKey === "audio-cover"
+              ? "拖入音频替换源文件，拖入图片设为封面"
+              : "拖入文件可替换"}
+          </span>
         </div>
         <FilePickActions size="sm" fileLabel="更换文件…" onPickFiles={handleBrowse} />
       </div>
@@ -2205,78 +2766,116 @@ function StandaloneAudioToolPage({
           </div>
         </div>
 
-        <div className="border-t border-[var(--border)]/80 bg-[var(--bg)]/45 px-3.5 py-2">
+        <div className="border-t border-[var(--border)]/80 bg-[color-mix(in_srgb,var(--bg)_55%,var(--surface))]">
           {slot.inspecting ? (
-            <div className="flex items-center gap-2 text-[12px] text-[var(--muted-foreground)]">
+            <div className="flex items-center gap-2 px-3.5 py-2.5 text-[12px] text-[var(--muted-foreground)]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--primary)]" />
               正在读取音轨编码、码率与采样率…
             </div>
-          ) : info ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {info.format && <SpecPill>{info.format.toUpperCase()}</SpecPill>}
-              {durationLabel && <SpecPill>{durationLabel}</SpecPill>}
-              {audioStream?.codec && <SpecPill accent>{audioStream.codec.toUpperCase()}</SpecPill>}
-              {audioStream && audioStream.bitrate > 0 && (
-                <SpecPill>{formatMediaBitrate(audioStream.bitrate)}</SpecPill>
-              )}
-              {audioStream && audioStream.sampleRate > 0 && (
-                <SpecPill>{(audioStream.sampleRate / 1000).toFixed(1)} kHz</SpecPill>
-              )}
-              {audioStream && audioStream.channels > 0 && (
-                <SpecPill>{formatAudioChannels(audioStream.channels)}</SpecPill>
-              )}
-              <button
-                type="button"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(formatMediaInfoText(slot.sourcePath, info));
-                  pushToast("success", "已复制音频体检详情到剪贴板");
-                }}
-                title="复制详细媒体信息"
-                className="ml-auto inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 text-[11px] text-[var(--muted-foreground)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--foreground)]"
-              >
-                <Copy className="h-3 w-3" />
-                复制体检
-              </button>
+          ) : slot.inspectError || (info && !info.audio) ? (
+            <div className="flex items-center gap-1.5 px-3.5 py-2.5 text-[12px] text-[var(--danger)]">
+              <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+              <span>{slot.inspectError || "该文件不包含音轨，无法进行音频处理"}</span>
             </div>
-          ) : slot.inspectError ? (
-            <div className="text-[12px] text-[var(--muted-foreground)]">
-              {slot.inspectError}（仍可直接处理）
+          ) : info ? (
+            <div className="grid grid-cols-2 sm:grid-cols-4">
+              <MediaSpecCell
+                index={0}
+                label="封装与时长"
+                primary={
+                  <span>{formatContainerDisplayName(info.format, slot.sourcePath) || "音频"}</span>
+                }
+                secondary={durationLabel || "未知时长"}
+              />
+              <MediaSpecCell
+                index={1}
+                label="音频编码"
+                primary={
+                  <span className="text-[var(--primary)]">
+                    {audioStream?.codec ? formatCodecDisplayName(audioStream.codec) : "未知编码"}
+                  </span>
+                }
+                secondary="音轨流正常"
+              />
+              <MediaSpecCell
+                index={2}
+                label="采样与声道"
+                primary={
+                  <span>
+                    {(audioStream && formatSampleRateDisplay(audioStream.sampleRate)) || "未知采样率"}
+                  </span>
+                }
+                secondary={
+                  audioStream && audioStream.channels > 0
+                    ? formatAudioChannels(audioStream.channels)
+                    : "标准声道"
+                }
+              />
+              <MediaSpecCell
+                index={3}
+                label="码率规格"
+                headerAction={
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await navigator.clipboard.writeText(formatMediaInfoText(slot.sourcePath, info));
+                      pushToast("success", "已复制音频体检详情到剪贴板");
+                    }}
+                    title="复制完整媒体体检信息"
+                    className="-my-0.5 inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-sans text-[11px] text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>复制</span>
+                  </button>
+                }
+                primary={
+                  <span>
+                    {(audioStream && formatMediaBitrate(audioStream.bitrate)) || "动态 / 无损"}
+                  </span>
+                }
+                secondary={sourceBytes > 0 ? `文件 ${humanSize(sourceBytes)}` : "就绪"}
+              />
             </div>
           ) : null}
         </div>
       </div>
 
-      {renderPanel({
-        sourcePath: slot.sourcePath,
-        extraPaths: slot.extraPaths,
-        onChangeExtraPaths: (extraPaths) =>
-          setAudioToolSlots((prev) => ({
-            ...prev,
-            [toolKey]: { ...prev[toolKey], extraPaths },
-          })),
-        outDirOverride: slot.outDirOverride,
-        defaultParentDir,
-        onChangeOutDir: (outDirOverride) =>
-          setAudioToolSlots((prev) => ({
-            ...prev,
-            [toolKey]: { ...prev[toolKey], outDirOverride },
-          })),
-        onPickOutDir: handlePickOutDir,
-      })}
+      {!slot.inspecting && (Boolean(slot.inspectError) || Boolean(info && !info.audio)) ? (
+        <div className="mt-4 flex items-center gap-2.5">
+          <Button variant="danger-outline" size="lg" onClick={handleClear}>
+            移除文件
+          </Button>
+          <Button variant="primary" size="lg" onClick={() => void handleBrowse()}>
+            更换文件…
+          </Button>
+        </div>
+      ) : (
+        renderPanel({
+          sourcePath: slot.sourcePath,
+          extraPaths: slot.extraPaths,
+          onChangeExtraPaths: (extraPaths) =>
+            setAudioToolSlots((prev) => ({
+              ...prev,
+              [toolKey]: { ...prev[toolKey], extraPaths },
+            })),
+          info,
+          outDirOverride: slot.outDirOverride,
+          defaultParentDir,
+          onChangeOutDir: (outDirOverride) =>
+            setAudioToolSlots((prev) => ({
+              ...prev,
+              [toolKey]: { ...prev[toolKey], outDirOverride },
+            })),
+          onPickOutDir: handlePickOutDir,
+        })
+      )}
     </PageContainer>
   );
 }
 
-/** 2. 音频拼接页（多段音频首尾相连） */
+/** 2. 音频拼接页（多段音频拖拽排序 + 重复添加 + 段间静音首尾拼接） */
 export function AudioMergePage() {
-  return (
-    <StandaloneAudioToolPage
-      toolKey="audio-merge"
-      emptyTitle="拖入主音频开始首尾拼接"
-      emptyDescription="按顺序将多段音频首尾合并为一条成品，支持设置段间静音秒数与目标格式"
-      renderPanel={(props) => <AudioMergePanel {...props} />}
-    />
-  );
+  return <AudioMergeStudio />;
 }
 
 /** 3. 音频混音页（多轨同时叠加混音） */
@@ -2285,19 +2884,19 @@ export function AudioMixPage() {
     <StandaloneAudioToolPage
       toolKey="audio-mix"
       emptyTitle="拖入主音频开始多轨混音"
-      emptyDescription="将多条音轨同时叠加混合输出，可按最长轨、最短轨或主轨确定成品时长"
+      emptyDescription="多条音轨叠加输出，可设时长对齐策略"
       renderPanel={(props) => <AudioMixPanel {...props} />}
     />
   );
 }
 
-/** 4. 音频裁剪页（区间截取片段） */
+/** 4. 音频裁剪页（可视化波形试听 + 双端拖动时间轴截取片段） */
 export function AudioClipPage() {
   return (
     <StandaloneAudioToolPage
       toolKey="audio-clip"
       emptyTitle="拖入音频裁剪片段"
-      emptyDescription="按精确秒数或 00:01:30 时间码截取指定区间音频"
+      emptyDescription="波形试听与双端拖动时间轴裁剪，支持直接拖入视频"
       renderPanel={(props) => <AudioClipPanel {...props} />}
     />
   );
@@ -2309,7 +2908,7 @@ export function AudioSplitPage() {
     <StandaloneAudioToolPage
       toolKey="audio-split"
       emptyTitle="拖入音频批量分段"
-      emptyDescription="按指定段数或每段秒数自动均匀切分为多条编号音频并输出至独立子目录"
+      emptyDescription="按段数或每段秒数均匀切分音频"
       renderPanel={(props) => <AudioSplitPanel {...props} />}
     />
   );
@@ -2321,7 +2920,7 @@ export function AudioFilterPage() {
     <StandaloneAudioToolPage
       toolKey="audio-filter"
       emptyTitle="拖入音频调整音效滤镜"
-      emptyDescription="支持音量增益、EBU R128 响度归一化、人声降噪、倒放、回声、淡入淡出、变速与延迟"
+      emptyDescription="支持增益、响度归一化、降噪、淡入淡出与变速"
       renderPanel={(props) => <AudioFilterPanel {...props} />}
     />
   );
@@ -2333,7 +2932,7 @@ export function AudioCoverPage() {
     <StandaloneAudioToolPage
       toolKey="audio-cover"
       emptyTitle="拖入音频嵌入专辑封面"
-      emptyDescription="为 MP3 / M4A / FLAC 音频文件嵌入高清专辑封面图片"
+      emptyDescription="拖入音频载入源文件，已有音频时拖入图片自动设为封面"
       renderPanel={(props) => <AudioCoverPanel {...props} />}
     />
   );
@@ -2345,7 +2944,7 @@ export function AudioMetadataPage() {
     <StandaloneAudioToolPage
       toolKey="audio-metadata"
       emptyTitle="拖入音频编辑或清除 ID3 标签"
-      emptyDescription="无损流拷贝修改曲名、歌手、专辑、年份、流派与音轨号，或一键清除全部标签"
+      emptyDescription="无损修改曲名、歌手与专辑标签，或一键清空"
       renderPanel={(props) => <AudioMetadataPanel {...props} />}
     />
   );

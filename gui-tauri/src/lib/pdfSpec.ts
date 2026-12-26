@@ -6,13 +6,35 @@ export const PDF_DIALOG_FILTERS: FileDialogFilter[] = [
 ];
 
 export const OFFICE_DIALOG_FILTERS: FileDialogFilter[] = [
-  { name: "旧版 Office / WPS 文档", extensions: ["doc", "wps", "xls", "et", "ppt", "dps"] },
+  {
+    name: "旧版与带宏/模板 Office 文档",
+    extensions: [
+      "doc",
+      "wps",
+      "docm",
+      "dotx",
+      "dotm",
+      "xls",
+      "et",
+      "xlsm",
+      "xltx",
+      "xltm",
+      "ppt",
+      "dps",
+      "pptm",
+      "ppsx",
+      "potx",
+      "potm",
+      "ppsm",
+    ],
+  },
 ];
 
 export const OFFICE_TO_PDF_DIALOG_FILTERS: FileDialogFilter[] = [
   {
-    name: "Office / WPS / OpenDocument 文档",
+    name: "Office / WPS / OpenDocument / OFD 文档",
     extensions: [
+      "ofd",
       "doc",
       "docx",
       "wps",
@@ -30,10 +52,133 @@ export const OFFICE_TO_PDF_DIALOG_FILTERS: FileDialogFilter[] = [
   },
 ];
 
+export const OFFICE_SHEET_DIALOG_FILTERS: FileDialogFilter[] = [
+  {
+    name: "表格与含表文档",
+    extensions: [
+      "xlsx",
+      "xlsm",
+      "xltx",
+      "xls",
+      "et",
+      "ods",
+      "csv",
+      "tsv",
+      "json",
+      "md",
+      "docx",
+      "doc",
+      "wps",
+      "html",
+      "htm",
+    ],
+  },
+];
+
+export const OFFICE_EXTRACT_DIALOG_FILTERS: FileDialogFilter[] = [
+  {
+    name: "Office / WPS / OpenDocument / OFD 文档",
+    extensions: [
+      "docx",
+      "doc",
+      "wps",
+      "pptx",
+      "ppt",
+      "dps",
+      "xlsx",
+      "xls",
+      "et",
+      "odt",
+      "odp",
+      "ods",
+      "ofd",
+    ],
+  },
+];
+
+export const OFFICE_CLEAN_DIALOG_FILTERS: FileDialogFilter[] = [
+  {
+    name: "OOXML 办公文档 (.docx/.docm/.xlsx/.xlsm/.pptx/.pptm)",
+    extensions: [
+      "docm",
+      "docx",
+      "dotm",
+      "dotx",
+      "xlsm",
+      "xlsx",
+      "xltm",
+      "xltx",
+      "pptm",
+      "pptx",
+      "ppsm",
+      "ppsx",
+      "potm",
+      "potx",
+    ],
+  },
+];
+
+export const DOC_IMAGES_DIALOG_FILTERS: FileDialogFilter[] = [
+  {
+    name: "PDF 与 Office / WPS / ODF / OFD 文档",
+    extensions: [
+      "pdf",
+      "docx",
+      "docm",
+      "dotx",
+      "dotm",
+      "doc",
+      "wps",
+      "pptx",
+      "pptm",
+      "ppsx",
+      "ppsm",
+      "potx",
+      "potm",
+      "ppt",
+      "dps",
+      "xlsx",
+      "xlsm",
+      "xltx",
+      "xltm",
+      "xls",
+      "et",
+      "odt",
+      "ods",
+      "odp",
+      "ofd",
+    ],
+  },
+];
+
+export const FONT_DIALOG_FILTERS: FileDialogFilter[] = [
+  {
+    name: "字体与字体合集 (.ttf / .otf / .woff / .woff2 / .ttc / .otc)",
+    extensions: ["ttf", "otf", "woff", "woff2", "ttc", "otc"],
+  },
+];
+
 export const EBOOK_DIALOG_FILTERS: FileDialogFilter[] = [
   {
-    name: "电子书与文本文档",
-    extensions: ["epub", "txt", "md", "markdown", "html", "htm", "mobi", "azw3", "fb2", "rtf"],
+    name: "电子书、漫画与文本文档",
+    extensions: [
+      "epub",
+      "mobi",
+      "azw3",
+      "azw",
+      "fb2",
+      "fbz",
+      "cbz",
+      "cbr",
+      "cb7",
+      "cbt",
+      "txt",
+      "md",
+      "markdown",
+      "html",
+      "htm",
+      "rtf",
+    ],
   },
 ];
 

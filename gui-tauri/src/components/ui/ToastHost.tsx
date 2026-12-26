@@ -1,3 +1,4 @@
+import { Button as BaseButton } from "@base-ui/react/button";
 import { AlertCircle, CheckCircle2, Info, TriangleAlert, X } from "lucide-react";
 import { useApp } from "@/context/AppContext";
 import { cn } from "@/lib/cn";
@@ -28,25 +29,26 @@ export function ToastHost() {
         return (
           <div
             key={item.id}
+            role="status"
             className={cn(
-              "pointer-events-auto flex max-w-lg items-center gap-2.5 rounded-xl border bg-[var(--surface)] px-3.5 py-2.5 text-[12.5px] text-[var(--foreground)] shadow-[0_8px_24px_rgba(15,23,42,0.14)] backdrop-blur-md",
+              "animate-popover-in pointer-events-auto flex max-w-lg items-center gap-2.5 rounded-xl border bg-[var(--surface)] px-3.5 py-2.5 text-[12.5px] text-[var(--foreground)] shadow-[var(--shadow-popup)] backdrop-blur-md",
               item.kind === "error"
-                ? "border-[color-mix(in_srgb,var(--danger)_40%,var(--border))]"
+                ? "border-[color-mix(in_srgb,var(--danger)_42%,var(--border))]"
                 : item.kind === "warning"
-                  ? "border-[color-mix(in_srgb,var(--warning)_40%,var(--border))]"
-                  : "border-[var(--border-strong)]",
+                  ? "border-[color-mix(in_srgb,var(--warning)_42%,var(--border))]"
+                  : "border-[var(--border)]",
             )}
           >
             {icon}
             <span className="leading-snug">{item.text}</span>
-            <button
+            <BaseButton
               type="button"
               onClick={() => dismissToast(item.id)}
               aria-label="关闭提示"
-              className="ml-1 rounded-md p-0.5 text-[var(--muted-foreground)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+              className="ml-1 inline-flex cursor-pointer items-center justify-center rounded-md p-0.5 text-[var(--muted-foreground)] transition-colors outline-none hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)] focus-visible:ring-[2.5px] focus-visible:ring-[var(--ring)]"
             >
               <X className="h-3.5 w-3.5" />
-            </button>
+            </BaseButton>
           </div>
         );
       })}

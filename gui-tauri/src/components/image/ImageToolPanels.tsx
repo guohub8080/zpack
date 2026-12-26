@@ -1,26 +1,68 @@
-import { FolderOpen } from "lucide-react";
-import { useState } from "react";
+import { Loader2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ImageCropStudio } from "@/components/image/ImageCropStudio";
+import { ImageFilterStudio } from "@/components/image/ImageFilterStudio";
+import { ImageMergeStudio } from "@/components/image/ImageMergeStudio";
+import { ImageWatermarkStudio } from "@/components/image/ImageWatermarkStudio";
 import { Button } from "@/components/ui/Button";
+import { NumberField } from "@/components/ui/NumberField";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
-import { Select } from "@/components/ui/Select";
 import { OpenSettingRow, OutputDirField } from "@/components/ui/SettingRow";
-import { Slider } from "@/components/ui/Slider";
 import { useApp, type ImageStudioEntry } from "@/context/AppContext";
-import {
-  computeBatchSuffixedOutputs,
-  computeNamedOutput,
-  createTransientPngBeside,
-  pickFiles,
-  resolveParentDir,
-} from "@/lib/bridge";
+import { computeBatchSuffixedOutputs, resolveParentDir } from "@/lib/bridge";
 import { displayLeafName } from "@/lib/format";
 import {
+  computeCanvasPixels,
+  convertDimensionValue,
   extractFileExtension,
-  IMAGE_DIALOG_FILTERS,
-  WATERMARK_POSITION_OPTIONS,
+  formatDimensionNumber,
+  NEW_IMAGE_PPI_OPTIONS,
+  type NewImagePpiMode,
   type WatermarkPosition,
 } from "@/lib/mediaSpec";
-import { renderTextWatermarkPng } from "@/lib/watermarkCanvas";
+
+export type ImagePreviewTransformOp =
+  | "rotate-right"
+  | "rotate-left"
+  | "rotate-180"
+  | "mirror"
+  | "flip";
+
+export interface ImagePreviewWatermarkEffect {
+  overlayUrl: string;
+  overlayWidth: number;
+  overlayHeight: number;
+  position: WatermarkPosition;
+  scalePct: number;
+  opacityPct: number;
+}
+
+export interface ImagePreviewFilterEffect {
+  grayscale: boolean;
+  sepia: boolean;
+  invert: boolean;
+  brightness: number;
+  contrast: number;
+  saturation: number;
+  hue: number;
+  blur: number;
+  sharpen: number;
+}
+
+export interface ImagePreviewEffect {
+  /** 旋转 / 镜像实时变换预览 */
+  transformOp?: ImagePreviewTransformOp;
+  /** 缩放目标尺寸与适配方式实时预览 */
+  resize?: {
+    targetWidthPx: number;
+    targetHeightPx: number;
+    fitMode: "fit" | "exact";
+  };
+  /** 图片水印实时叠加预览（直接叠在顶部原图预览框上，避免重复第二张预览图） */
+  watermark?: ImagePreviewWatermarkEffect;
+  /** 图片调色实时滤镜预览（直接作用于顶部原图预览框） */
+  filter?: ImagePreviewFilterEffect;
+}
 
 interface ImagePanelBaseProps {
   entries: ImageStudioEntry[];
@@ -28,6 +70,9 @@ interface ImagePanelBaseProps {
   defaultParentDir: string;
   onChangeOutDir: (dir: string) => void;
   onPickOutDir: () => void;
+  onChangePreviewEffect?: (effect: ImagePreviewEffect | null) => void;
+  onRemoveEntry?: (path: string) => void;
+  onMoveEntry?: (fromIdx: number, toIdx: number) => void;
 }
 
 const INPUT_CLASS =
@@ -49,17 +94,143 @@ function ImageGeometryPanel({
   defaultParentDir,
   onChangeOutDir,
   onPickOutDir,
+  onChangePreviewEffect,
 }: ImagePanelBaseProps & { mode: "resize" | "transform" }) {
   const { launchTask, pushToast } = useApp();
   const [widthVal, setWidthVal] = useState("1920");
   const [heightVal, setHeightVal] = useState("1080");
   const [unit, setUnit] = useState<"px" | "mm" | "cm" | "in">("px");
-  const [ppi, setPpi] = useState("300");
+  const [ppiMode, setPpiMode] = useState<NewImagePpiMode>("300");
+  const [customPpi, setCustomPpi] = useState<number | null>(300);
   const [fitMode, setFitMode] = useState<"fit" | "exact">("fit");
-  const [transformOp, setTransformOp] = useState<
-    "rotate-right" | "rotate-left" | "rotate-180" | "mirror" | "flip"
-  >("rotate-right");
+  const [transformOp, setTransformOp] = useState<ImagePreviewTransformOp>("rotate-right");
   const [submitting, setSubmitting] = useState(false);
+
+  const firstEntry = entries[0];
+  const sourceW = firstEntry ? firstEntry.displayWidth || firstEntry.width || 0 : 0;
+  const sourceH = firstEntry ? firstEntry.displayHeight || firstEntry.height || 0 : 0;
+  const seededSourceKeyRef = useRef("");
+
+  const effectivePpi =
+    ppiMode === "custom"
+      ? Math.max(1, Math.min(2400, Math.round(customPpi ?? 300)))
+      : Number(ppiMode);
+
+  const firstPath = firstEntry?.path ?? "";
+
+  // 载入新图片时，将默认目标宽高自动对齐为该图真实像素（避免还停在固定的 1920×1080）
+  useEffect(() => {
+    if (subAction !== "resize") {
+      return;
+    }
+    const seedKey = firstPath && sourceW > 0 && sourceH > 0 ? `${firstPath}|${sourceW}x${sourceH}` : "";
+    if (!seedKey || seededSourceKeyRef.current === seedKey) {
+      return;
+    }
+    seededSourceKeyRef.current = seedKey;
+    setWidthVal(
+      formatDimensionNumber(
+        convertDimensionValue(sourceW, "px", unit, effectivePpi),
+        unit,
+      ),
+    );
+    setHeightVal(
+      formatDimensionNumber(
+        convertDimensionValue(sourceH, "px", unit, effectivePpi),
+        unit,
+      ),
+    );
+  }, [subAction, firstPath, sourceW, sourceH, unit, effectivePpi]);
+
+  const parsedWidth = Number(widthVal.trim());
+  const parsedHeight = Number(heightVal.trim());
+  const targetPixels =
+    Number.isFinite(parsedWidth) &&
+    parsedWidth > 0 &&
+    Number.isFinite(parsedHeight) &&
+    parsedHeight > 0
+      ? computeCanvasPixels(parsedWidth, parsedHeight, unit, effectivePpi)
+      : null;
+  const targetPxW = targetPixels?.widthPx ?? 0;
+  const targetPxH = targetPixels?.heightPx ?? 0;
+
+  // 实时同步预览效果给上方 ImagePreviewBox（全部依赖均为原始值，卸载时自动清理）
+  useEffect(() => {
+    if (!onChangePreviewEffect) {
+      return;
+    }
+    if (subAction === "transform") {
+      onChangePreviewEffect({ transformOp });
+    } else if (targetPxW > 0 && targetPxH > 0) {
+      onChangePreviewEffect({
+        resize: {
+          targetWidthPx: targetPxW,
+          targetHeightPx: targetPxH,
+          fitMode,
+        },
+      });
+    } else {
+      onChangePreviewEffect(null);
+    }
+  }, [onChangePreviewEffect, subAction, transformOp, targetPxW, targetPxH, fitMode]);
+
+  useEffect(
+    () => () => {
+      onChangePreviewEffect?.(null);
+    },
+    [onChangePreviewEffect],
+  );
+
+  // 计算首张图片按当前参数处理后的真实输出像素，用于按钮旁简洁提示（与 rust-core resize_dimensions 同口径）
+  const previewOutputDims = (() => {
+    if (sourceW <= 0 || sourceH <= 0) {
+      return null;
+    }
+    if (subAction === "transform") {
+      const swapsAxes = transformOp === "rotate-right" || transformOp === "rotate-left";
+      return {
+        outW: swapsAxes ? sourceH : sourceW,
+        outH: swapsAxes ? sourceW : sourceH,
+      };
+    }
+    if (!targetPixels) {
+      return null;
+    }
+    if (fitMode === "exact") {
+      return { outW: targetPixels.widthPx, outH: targetPixels.heightPx };
+    }
+    const scale = Math.min(targetPixels.widthPx / sourceW, targetPixels.heightPx / sourceH);
+    if (scale < 1) {
+      return {
+        outW: Math.max(1, Math.floor(sourceW * scale)),
+        outH: Math.max(1, Math.floor(sourceH * scale)),
+      };
+    }
+    return { outW: sourceW, outH: sourceH };
+  })();
+
+  const handleChangeUnit = (nextUnit: "px" | "mm" | "cm" | "in") => {
+    if (nextUnit === unit) {
+      return;
+    }
+    if (Number.isFinite(parsedWidth) && parsedWidth > 0) {
+      setWidthVal(
+        formatDimensionNumber(
+          convertDimensionValue(parsedWidth, unit, nextUnit, effectivePpi),
+          nextUnit,
+        ),
+      );
+    }
+    if (Number.isFinite(parsedHeight) && parsedHeight > 0) {
+      setHeightVal(
+        formatDimensionNumber(
+          convertDimensionValue(parsedHeight, unit, nextUnit, effectivePpi),
+          nextUnit,
+        ),
+      );
+    }
+    setUnit(nextUnit);
+  };
 
   const handleRun = async () => {
     if (entries.length === 0) return;
@@ -86,7 +257,7 @@ function ImageGeometryPanel({
               : `${widthVal.trim()}x${heightVal.trim()}${unit}`;
           const args = ["image", "resize", src, out, "--size", sizeSpec];
           if (unit !== "px") {
-            args.push("--ppi", ppi.trim() || "300");
+            args.push("--ppi", String(effectivePpi));
           }
           if (fitMode === "exact") {
             args.push("--exact");
@@ -122,7 +293,7 @@ function ImageGeometryPanel({
     <div className="space-y-1">
       {subAction === "resize" ? (
         <>
-          <OpenSettingRow label="目标尺寸" hint="支持像素或印刷物理单位">
+          <OpenSettingRow label="目标尺寸" hint="像素或物理单位">
             <div className="flex flex-wrap items-center gap-2">
               <input value={widthVal} onChange={(e) => setWidthVal(e.target.value)} placeholder="宽" className={`${INPUT_CLASS} w-[92px]`} />
               <span className="text-[12px] text-[var(--muted-foreground)]">×</span>
@@ -136,14 +307,43 @@ function ImageGeometryPanel({
                   { value: "cm", label: "cm" },
                   { value: "in", label: "in" },
                 ]}
-                onChange={setUnit}
+                onChange={handleChangeUnit}
               />
-              {unit !== "px" && (
-                <input value={ppi} onChange={(e) => setPpi(e.target.value)} placeholder="PPI" className={`${INPUT_CLASS} w-[76px]`} />
-              )}
             </div>
           </OpenSettingRow>
-          <OpenSettingRow label="适配策略" hint="默认保持原长宽比不拉伸">
+          {unit !== "px" && (
+            <OpenSettingRow label="打印密度" hint="印刷常用 300 PPI">
+              <div className="flex flex-wrap items-center gap-2">
+                <SegmentedControl<NewImagePpiMode>
+                  ariaLabel="打印密度 (PPI)"
+                  value={ppiMode}
+                  options={NEW_IMAGE_PPI_OPTIONS}
+                  onChange={setPpiMode}
+                />
+                {ppiMode === "custom" && (
+                  <div className="inline-flex items-center gap-1.5">
+                    <NumberField
+                      value={customPpi}
+                      onValueChange={(val) =>
+                        setCustomPpi(
+                          val === null ? null : Math.max(1, Math.min(2400, Math.round(val))),
+                        )
+                      }
+                      min={1}
+                      max={2400}
+                      step={10}
+                      smallStep={1}
+                      placeholder="300"
+                      ariaLabel="自定义 PPI"
+                      className="w-[108px]"
+                    />
+                    <span className="text-[12px] text-[var(--muted-foreground)]">PPI</span>
+                  </div>
+                )}
+              </div>
+            </OpenSettingRow>
+          )}
+          <OpenSettingRow label="适配策略" hint="默认保持比例">
             <SegmentedControl<"fit" | "exact">
               ariaLabel="缩放模式"
               value={fitMode}
@@ -156,7 +356,7 @@ function ImageGeometryPanel({
           </OpenSettingRow>
         </>
       ) : (
-        <OpenSettingRow label="方向变换" hint="无损像素旋转或镜像">
+        <OpenSettingRow label="方向变换" hint="旋转或镜像">
           <SegmentedControl<typeof transformOp>
             ariaLabel="图片旋转翻转"
             value={transformOp}
@@ -181,15 +381,22 @@ function ImageGeometryPanel({
         />
       </OpenSettingRow>
 
-      <div className="pt-4">
+      <div className="flex flex-wrap items-center gap-3 pt-4">
         <Button
           variant="primary"
           size="lg"
-          disabled={submitting || (subAction === "resize" && (!widthVal.trim() || !heightVal.trim()))}
+          disabled={submitting || (subAction === "resize" && !targetPixels)}
           onClick={() => void handleRun()}
         >
           {subAction === "resize" ? `缩放 ${entries.length} 张图片` : `旋转翻转 ${entries.length} 张图片`}
         </Button>
+        {previewOutputDims && sourceW > 0 && sourceH > 0 && (
+          <span className="font-mono text-[12px] text-[var(--muted-foreground)] tabular-nums">
+            {previewOutputDims.outW === sourceW && previewOutputDims.outH === sourceH
+              ? `${sourceW} × ${sourceH} px`
+              : `${sourceW} × ${sourceH} → ${previewOutputDims.outW} × ${previewOutputDims.outH} px`}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -203,445 +410,55 @@ export function ImageRotatePanel(props: ImagePanelBaseProps) {
   return <ImageGeometryPanel {...props} mode="transform" />;
 }
 
-/** 图片裁切 / 水印 / 滤镜调色内部实现 */
-function ImagePixelEditPanel({
-  mode: subAction,
-  entries,
-  outDirOverride,
-  defaultParentDir,
-  onChangeOutDir,
-  onPickOutDir,
-}: ImagePanelBaseProps & { mode: "watermark" | "filter" | "crop" }) {
-  const { launchTask, pushToast } = useApp();
-
-  const [cropX, setCropX] = useState("0");
-  const [cropY, setCropY] = useState("0");
-  const [cropW, setCropW] = useState("800");
-  const [cropH, setCropH] = useState("600");
-
-  const [wmType, setWmType] = useState<"text" | "image">("text");
-  const [wmText, setWmText] = useState("仅供审核使用");
-  const [wmImage, setWmImage] = useState("");
-  const [wmPos, setWmPos] = useState<WatermarkPosition>("bottom-right");
-  const [wmOpacity, setWmOpacity] = useState(55);
-  const [wmScale, setWmScale] = useState(22);
-  const [wmAngle, setWmAngle] = useState(-20);
-
-  const [grayscale, setGrayscale] = useState(false);
-  const [invert, setInvert] = useState(false);
-  const [sepia, setSepia] = useState(false);
-  const [brightness, setBrightness] = useState(0);
-  const [contrast, setContrast] = useState(0);
-  const [saturation, setSaturation] = useState(0);
-  const [hue, setHue] = useState(0);
-  const [blur, setBlur] = useState(0);
-  const [sharpen, setSharpen] = useState(0);
-  const [submitting, setSubmitting] = useState(false);
-
-  const handleRun = async () => {
-    if (entries.length === 0) return;
-    setSubmitting(true);
-    try {
-      const sources = entries.map((e) => e.path);
-      const suffixes = sources.map((p) => `-${subAction}${safeImageExt(p)}`);
-      const outputs = await computeBatchSuffixedOutputs(sources, suffixes, outDirOverride);
-      if (outputs.length !== sources.length) {
-        pushToast("error", "无法推导输出路径");
-        return;
-      }
-
-      let renderedPngBytes: Uint8Array | null = null;
-      if (subAction === "watermark" && wmType === "text") {
-        renderedPngBytes = await renderTextWatermarkPng({
-          text: wmText,
-          fontSizePx: 46,
-          angleDeg: wmPos === "tile" ? wmAngle : 0,
-        });
-      }
-
-      for (let idx = 0; idx < sources.length; idx += 1) {
-        const src = sources[idx];
-        const out = outputs[idx];
-        if (!out) continue;
-        const folder = await resolveParentDir(out);
-
-        if (subAction === "crop") {
-          await launchTask({
-            title: displayLeafName(src),
-            verb: "图片裁切",
-            summarizeKind: "image-studio",
-            args: [
-              "image",
-              "crop",
-              src,
-              out,
-              "--x",
-              cropX.trim() || "0",
-              "--y",
-              cropY.trim() || "0",
-              "--width",
-              cropW.trim(),
-              "--height",
-              cropH.trim(),
-            ],
-            workingDir: folder,
-            folder,
-            product: out,
-          });
-        } else if (subAction === "watermark") {
-          const cleanupFiles: string[] = [];
-          let overlayPath = wmImage;
-          if (wmType === "text" && renderedPngBytes) {
-            overlayPath = await createTransientPngBeside(out, renderedPngBytes);
-            cleanupFiles.push(overlayPath);
-          }
-          await launchTask({
-            title: displayLeafName(src),
-            verb: "添加水印",
-            summarizeKind: "image-studio",
-            args: [
-              "image",
-              "watermark",
-              src,
-              out,
-              "--image",
-              overlayPath,
-              "--position",
-              wmPos,
-              "--opacity",
-              String(wmOpacity),
-              "--scale",
-              String(wmScale),
-            ],
-            workingDir: folder,
-            folder,
-            product: out,
-            cleanupFiles,
-          });
-        } else {
-          const args = ["image", "filter", src, out];
-          if (grayscale) args.push("--grayscale");
-          if (invert) args.push("--invert");
-          if (sepia) args.push("--sepia");
-          if (brightness !== 0) args.push("--brightness", String(brightness));
-          if (contrast !== 0) args.push("--contrast", String(contrast));
-          if (saturation !== 0) args.push("--saturation", String(saturation));
-          if (hue !== 0) args.push("--hue", String(hue));
-          if (blur > 0) args.push("--blur", String(blur));
-          if (sharpen > 0) args.push("--sharpen", String(sharpen));
-          if (args.length <= 4) {
-            pushToast("warning", "请至少选择或调整一项滤镜参数");
-            return;
-          }
-          await launchTask({
-            title: displayLeafName(src),
-            verb: "图片滤镜",
-            summarizeKind: "image-studio",
-            args,
-            workingDir: folder,
-            folder,
-            product: out,
-          });
-        }
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
+export function ImageCropPanel(props: ImagePanelBaseProps) {
   return (
-    <div className="space-y-1">
-      {subAction === "watermark" && (
-        <>
-          <OpenSettingRow label="水印类型" hint="文字原生支持中文抗锯齿">
-            <SegmentedControl<"text" | "image">
-              ariaLabel="水印来源"
-              value={wmType}
-              options={[
-                { value: "text", label: "文字水印" },
-                { value: "image", label: "图片 / Logo" },
-              ]}
-              onChange={setWmType}
-            />
-          </OpenSettingRow>
-          {wmType === "text" ? (
-            <OpenSettingRow label="水印文字" hint="支持中文与平铺斜角">
-              <input
-                type="text"
-                value={wmText}
-                onChange={(e) => setWmText(e.target.value)}
-                placeholder="输入水印文字"
-                className={`${INPUT_CLASS} w-full max-w-[280px] font-sans`}
-              />
-            </OpenSettingRow>
-          ) : (
-            <OpenSettingRow label="水印图片" hint="推荐透明 PNG">
-              <div className="flex items-center gap-2">
-                <span className="min-w-0 flex-1 truncate rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-mono text-[12px]">
-                  {wmImage ? displayLeafName(wmImage) : "未选择水印图片"}
-                </span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={async () => {
-                    const picked = await pickFiles({ title: "选择水印图片", filters: IMAGE_DIALOG_FILTERS });
-                    if (picked[0]) setWmImage(picked[0]);
-                  }}
-                >
-                  <FolderOpen className="h-3.5 w-3.5" />
-                  选择…
-                </Button>
-              </div>
-            </OpenSettingRow>
-          )}
-          <OpenSettingRow label="位置与参数" hint={`透明度 ${wmOpacity}% · 比例 ${wmScale}%`}>
-            <div className="flex flex-wrap items-center gap-3">
-              <Select<WatermarkPosition>
-                ariaLabel="水印位置"
-                value={wmPos}
-                options={WATERMARK_POSITION_OPTIONS}
-                className="w-[128px]"
-                onChange={setWmPos}
-              />
-              <Slider value={wmOpacity} min={10} max={100} step={5} ariaLabel="透明度" className="w-[120px]" onChange={setWmOpacity} />
-              <Slider value={wmScale} min={5} max={60} step={1} ariaLabel="水印尺寸占比" className="w-[110px]" onChange={setWmScale} />
-            </div>
-          </OpenSettingRow>
-          {wmType === "text" && wmPos === "tile" && (
-            <OpenSettingRow label="斜铺角度" hint={`${wmAngle}°`}>
-              <Slider value={wmAngle} min={-45} max={45} step={5} ariaLabel="倾斜角度" className="max-w-[220px]" onChange={setWmAngle} />
-            </OpenSettingRow>
-          )}
-        </>
-      )}
-
-      {subAction === "filter" && (
-        <>
-          <OpenSettingRow label="一键风格" hint="可多选叠加">
-            <div className="flex flex-wrap gap-1.5">
-              {[
-                { label: "黑白灰度", active: grayscale, toggle: () => setGrayscale((v) => !v) },
-                { label: "怀旧棕褐", active: sepia, toggle: () => setSepia((v) => !v) },
-                { label: "反色底片", active: invert, toggle: () => setInvert((v) => !v) },
-              ].map((item) => (
-                <button
-                  key={item.label}
-                  type="button"
-                  onClick={item.toggle}
-                  className={
-                    item.active
-                      ? "h-7 cursor-pointer rounded-md border border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_12%,var(--surface))] px-2.5 text-[12px] font-medium text-[var(--primary)]"
-                      : "h-7 cursor-pointer rounded-md border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12px] text-[var(--muted-foreground)] hover:text-[var(--foreground)]"
-                  }
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          </OpenSettingRow>
-          <OpenSettingRow
-            label="色彩与锐度"
-            hint={`亮 ${brightness} · 对比 ${contrast} · 饱和 ${saturation} · 色相 ${hue}° · 模糊 ${blur} · 锐化 ${sharpen}`}
-            alignTop
-          >
-            <div className="space-y-2 max-w-[300px]">
-              <Slider value={brightness} min={-100} max={100} step={5} ariaLabel="亮度" onChange={setBrightness} />
-              <Slider value={contrast} min={-100} max={100} step={5} ariaLabel="对比度" onChange={setContrast} />
-              <Slider value={saturation} min={-100} max={100} step={5} ariaLabel="饱和度" onChange={setSaturation} />
-              <Slider value={hue} min={-180} max={180} step={5} ariaLabel="色相旋转" onChange={setHue} />
-              <Slider value={blur} min={0} max={20} step={1} ariaLabel="高斯模糊" onChange={setBlur} />
-              <Slider value={sharpen} min={0} max={10} step={1} ariaLabel="锐化" onChange={setSharpen} />
-            </div>
-          </OpenSettingRow>
-        </>
-      )}
-
-      {subAction === "crop" && (
-        <OpenSettingRow label="裁切框" hint="X / Y / 宽 / 高（px）">
-          <div className="flex flex-wrap items-center gap-2">
-            <input value={cropX} onChange={(e) => setCropX(e.target.value)} placeholder="X" className={`${INPUT_CLASS} w-[76px]`} />
-            <input value={cropY} onChange={(e) => setCropY(e.target.value)} placeholder="Y" className={`${INPUT_CLASS} w-[76px]`} />
-            <input value={cropW} onChange={(e) => setCropW(e.target.value)} placeholder="宽" className={`${INPUT_CLASS} w-[84px]`} />
-            <input value={cropH} onChange={(e) => setCropH(e.target.value)} placeholder="高" className={`${INPUT_CLASS} w-[84px]`} />
-          </div>
-        </OpenSettingRow>
-      )}
-
-      <OpenSettingRow label="输出位置" hint="默认源文件旁" alignTop>
-        <OutputDirField
-          value={outDirOverride}
-          onChange={onChangeOutDir}
-          onPickDir={onPickOutDir}
-          defaultDir={defaultParentDir}
-        />
-      </OpenSettingRow>
-
-      <div className="pt-4">
-        <Button
-          variant="primary"
-          size="lg"
-          disabled={
-            submitting ||
-            (subAction === "watermark" && ((wmType === "text" && !wmText.trim()) || (wmType === "image" && !wmImage)))
-          }
-          onClick={() => void handleRun()}
-        >
-          {subAction === "crop"
-            ? `裁切 ${entries.length} 张图片`
-            : subAction === "watermark"
-              ? `为 ${entries.length} 张图片加水印`
-              : `调色处理 ${entries.length} 张图片`}
-        </Button>
-      </div>
-    </div>
+    <ImageCropStudio
+      entries={props.entries}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
   );
 }
 
-export function ImageCropPanel(props: ImagePanelBaseProps) {
-  return <ImagePixelEditPanel {...props} mode="crop" />;
-}
-
 export function ImageWatermarkPanel(props: ImagePanelBaseProps) {
-  return <ImagePixelEditPanel {...props} mode="watermark" />;
+  return (
+    <ImageWatermarkStudio
+      entries={props.entries}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+      onChangePreviewEffect={props.onChangePreviewEffect}
+    />
+  );
 }
 
 export function ImageFilterPanel(props: ImagePanelBaseProps) {
-  return <ImagePixelEditPanel {...props} mode="filter" />;
+  return (
+    <ImageFilterStudio
+      entries={props.entries}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+      onChangePreviewEffect={props.onChangePreviewEffect}
+    />
+  );
 }
 
-/** 长图拼接面板（纵向 / 横向、间距与输出格式） */
-export function ImageMergePanel({
-  entries,
-  outDirOverride,
-  defaultParentDir,
-  onChangeOutDir,
-  onPickOutDir,
-}: ImagePanelBaseProps) {
-  const { launchTask, pushToast } = useApp();
-  const [direction, setDirection] = useState<"vertical" | "horizontal">("vertical");
-  const [gapPx, setGapPx] = useState("0");
-  const [outputExt, setOutputExt] = useState<".png" | ".jpg" | ".webp">(".png");
-  const [quality, setQuality] = useState(90);
-  const [submitting, setSubmitting] = useState(false);
-
-  const handleRun = async () => {
-    if (entries.length < 2) {
-      pushToast("warning", "长图拼接至少需要 2 张图片");
-      return;
-    }
-    setSubmitting(true);
-    try {
-      const firstPath = entries[0].path;
-      const outputPath = await computeNamedOutput(
-        firstPath,
-        `拼图长图${outputExt}`,
-        outDirOverride,
-      );
-      if (!outputPath) {
-        pushToast("error", "无法推导输出路径");
-        return;
-      }
-      const folder = await resolveParentDir(outputPath);
-      const args = [
-        "image",
-        "merge",
-        ...entries.map((entry) => entry.path),
-        outputPath,
-        "--direction",
-        direction,
-        "--gap",
-        gapPx.trim() || "0",
-      ];
-      if (outputExt !== ".png") {
-        args.push("--quality", String(quality));
-      }
-      await launchTask({
-        title: `拼接 ${entries.length} 张图片`,
-        verb: "长图拼接",
-        summarizeKind: "image-studio",
-        args,
-        workingDir: folder,
-        folder,
-        product: outputPath,
-      });
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
+export function ImageMergePanel(props: ImagePanelBaseProps) {
   return (
-    <div className="space-y-1">
-      <OpenSettingRow label="拼接方向" hint="至少需要 2 张图片，按列表顺序拼接">
-        <SegmentedControl<"vertical" | "horizontal">
-          ariaLabel="拼接方向"
-          value={direction}
-          options={[
-            { value: "vertical", label: "纵向长图" },
-            { value: "horizontal", label: "横向拼接" },
-          ]}
-          onChange={setDirection}
-        />
-      </OpenSettingRow>
-
-      <OpenSettingRow label="图片间距" hint="单位像素（0 为无缝衔接）">
-        <input
-          value={gapPx}
-          onChange={(event) => setGapPx(event.target.value)}
-          className={`${INPUT_CLASS} w-[96px]`}
-        />
-      </OpenSettingRow>
-
-      <OpenSettingRow label="输出格式" hint="PNG 无损，JPG / WebP 体积更小">
-        <SegmentedControl<".png" | ".jpg" | ".webp">
-          ariaLabel="长图输出格式"
-          value={outputExt}
-          options={[
-            { value: ".png", label: "PNG" },
-            { value: ".jpg", label: "JPG" },
-            { value: ".webp", label: "WebP" },
-          ]}
-          onChange={setOutputExt}
-        />
-      </OpenSettingRow>
-
-      {outputExt !== ".png" && (
-        <OpenSettingRow label="导出画质" hint="1–100，默认 90 兼顾清晰度与体积">
-          <div className="flex w-[220px] items-center gap-3">
-            <Slider
-              ariaLabel="长图导出画质"
-              min={1}
-              max={100}
-              step={1}
-              value={quality}
-              onChange={setQuality}
-            />
-            <span className="w-8 text-right font-mono text-[12px] text-[var(--foreground)] tabular-nums">
-              {quality}
-            </span>
-          </div>
-        </OpenSettingRow>
-      )}
-
-      <OpenSettingRow label="输出位置" hint="默认源文件旁" alignTop>
-        <OutputDirField
-          value={outDirOverride}
-          onChange={onChangeOutDir}
-          onPickDir={onPickOutDir}
-          defaultDir={defaultParentDir}
-        />
-      </OpenSettingRow>
-
-      <div className="pt-4">
-        <Button
-          variant="primary"
-          size="lg"
-          disabled={submitting || entries.length < 2}
-          onClick={() => void handleRun()}
-        >
-          {entries.length < 2 ? "至少需要 2 张图片" : `拼接 ${entries.length} 张长图`}
-        </Button>
-      </div>
-    </div>
+    <ImageMergeStudio
+      entries={props.entries}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+      onRemove={props.onRemoveEntry}
+      onMove={props.onMoveEntry}
+    />
   );
 }
 
@@ -661,11 +478,11 @@ export function ImageLivePhotoPanel({
   const singleEntry = entries.length === 1 ? entries[0] : null;
 
   const handleRun = async () => {
-    if (entries.length === 0) return;
+    if (matchedEntries.length === 0 || inspectingCount > 0) return;
     setSubmitting(true);
     try {
       const trimmedOutDir = outDirOverride.trim();
-      for (const entry of entries) {
+      for (const entry of matchedEntries) {
         const args = ["image", "livephoto", entry.path];
         if (trimmedOutDir) {
           args.push("--output-dir", trimmedOutDir);
@@ -690,18 +507,28 @@ export function ImageLivePhotoPanel({
     <div className="space-y-1">
       <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/50 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--muted-foreground)]">
         {inspectingCount > 0 ? (
-          <span>正在检测实况照片配对视频…</span>
+          <span className="inline-flex items-center gap-2">
+            <Loader2 className="size-3.5 shrink-0 animate-spin text-[var(--primary)]" />
+            正在检测苹果配对实况与安卓内嵌动态照片…
+          </span>
         ) : singleEntry ? (
-          singleEntry.isLivePhoto && singleEntry.liveVideoPath ? (
-            <span className="text-[var(--foreground)]">
-              已识别配对动态视频：
-              <span className="font-mono">{displayLeafName(singleEntry.liveVideoPath)}</span>
-              ，提取后保存为 <span className="font-mono">video_</span> 前缀副本。
-            </span>
+          singleEntry.isLivePhoto ? (
+            singleEntry.livePhotoKind === "android-motion" ? (
+              <span className="text-[var(--foreground)]">
+                已识别安卓动态照片（内嵌 MP4 视频流），提取后保存为{" "}
+                <span className="font-mono">video_</span> 前缀独立视频。
+              </span>
+            ) : (
+              <span className="text-[var(--foreground)]">
+                已识别苹果配对实况视频：
+                <span className="font-mono">{displayLeafName(singleEntry.liveVideoPath)}</span>
+                ，提取后保存为 <span className="font-mono">video_</span> 前缀副本。
+              </span>
+            )
           ) : (
             <span>
-              当前文件同目录未发现同名 <span className="font-mono">.MOV / .mp4</span>{" "}
-              配对视频，请确认原片与动态视频位于同一文件夹。
+              该图片为静态图片：未检测到安卓内嵌动态视频，同目录也未发现同名{" "}
+              <span className="font-mono">.MOV / .mp4</span> 配对短片。
             </span>
           )
         ) : (
@@ -710,8 +537,7 @@ export function ImageLivePhotoPanel({
             <span className="font-medium text-[var(--foreground)] tabular-nums">
               {matchedEntries.length} / {entries.length}
             </span>{" "}
-            张包含同目录配对动态视频（<span className="font-mono">.MOV / .mp4</span>），提取后保存为{" "}
-            <span className="font-mono">video_</span> 前缀副本。
+            张包含动态视频（提取后保存为 <span className="font-mono">video_</span> 前缀视频）。
           </span>
         )}
       </div>
@@ -729,12 +555,16 @@ export function ImageLivePhotoPanel({
         <Button
           variant="primary"
           size="lg"
-          disabled={submitting || entries.length === 0}
+          disabled={submitting || inspectingCount > 0 || matchedEntries.length === 0}
           onClick={() => void handleRun()}
         >
-          {entries.length === 1
-            ? "提取动态视频"
-            : `批量提取 ${entries.length} 张实况视频`}
+          {inspectingCount > 0
+            ? "正在检测实况照片…"
+            : matchedEntries.length === 0
+              ? "未检测到实况视频"
+              : matchedEntries.length === 1
+                ? "提取动态视频"
+                : `批量提取 ${matchedEntries.length} 张实况视频`}
         </Button>
       </div>
     </div>

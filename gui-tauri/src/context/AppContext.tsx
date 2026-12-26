@@ -12,11 +12,13 @@ import {
 import {
   applyWebviewZoom,
   cancelEngineTask,
+  cleanupClipboardImageTemp,
   countArchiveVolumes,
   fetchEngineInfo,
   measurePaths,
   openFolderInExplorer,
   resolveParentDir,
+  revealPathInExplorer,
   runBriefCommand,
   startEngineTask,
   startEngineTaskPipeline,
@@ -49,10 +51,12 @@ import {
 } from "@/lib/cryptoSpec";
 import { displayLeafName, humanSize } from "@/lib/format";
 import {
+  AUDIO_FORMAT_OPTIONS,
   extractFileExtension,
   isLikelyVideoPath,
   parseMediaInfoReport,
   type AudioCompressMode,
+  type AudioFormatExt,
   type AudioOutputChoice,
   type ImageCompressMode,
   type ImageCompressStrategy,
@@ -65,6 +69,7 @@ import {
   type VideoCodecOption,
   type VideoFormatExt,
   type VideoHwAccelMode,
+  type VideoRateControlMode,
   type VideoScreenPreset,
   type VideoTargetMode,
 } from "@/lib/mediaSpec";
@@ -141,6 +146,7 @@ export interface LaunchTaskPipelineSpec {
   folder?: string | null;
   product?: string | null;
   partialOutput?: string | null;
+  cleanupFiles?: string[] | null;
   openAfterOverride?: DonePolicy;
   navigateToTasks?: boolean;
 }
@@ -201,6 +207,7 @@ export interface VideoStudioPageState {
   /** 空串为自定义，非空为内置场景预设 ID（wechat / bilibili / douyin / youtube / ...） */
   presetId: string;
   format: VideoFormatExt;
+  rateControl: VideoRateControlMode;
   targetMode: VideoTargetMode;
   customTarget: string;
   screen: VideoScreenPreset;
@@ -210,7 +217,6 @@ export interface VideoStudioPageState {
   hwaccel: VideoHwAccelMode;
   /** 导出时是否单遍同步烘焙显示元数据（`--bake`：旋转 / SAR / VFR / HDR） */
   bakeMetadata: boolean;
-  advancedOpen: boolean;
   outDirOverride: string;
 }
 
@@ -241,8 +247,43 @@ export interface ImageStudioEntry {
   displayWidth: number | null;
   displayHeight: number | null;
   isLivePhoto: boolean;
+  livePhotoKind: "" | "apple-paired" | "android-motion";
   liveVideoPath: string;
   inspecting: boolean;
+}
+
+export type LivePhotoWorkMode = "extract" | "make";
+export type LivePhotoMakeFormat = "android" | "apple" | "both";
+
+export interface LivePhotoMakeState {
+  mode: LivePhotoWorkMode;
+  videoPath: string;
+  videoSize: number | null;
+  coverPath: string;
+  timeSec: number;
+  targetFormat: LivePhotoMakeFormat;
+  outDirOverride: string;
+}
+
+export type OcrEngineChoice = "builtin" | "system";
+export type ImageRecognizeMode = "single" | "batch-qr";
+
+export interface ImageOcrPageState {
+  mode: ImageRecognizeMode;
+  sourcePath: string;
+  sourceSize: number | null;
+  fromClipboard: boolean;
+  engineChoice: OcrEngineChoice;
+  recognizedText: string;
+  lineCount: number;
+  engine: string;
+}
+
+export interface ImageRedactPageState {
+  sourcePath: string;
+  sourceSize: number | null;
+  fromClipboard: boolean;
+  outDirOverride: string;
 }
 
 export interface ImageStudioPageState {
@@ -340,6 +381,7 @@ function createEmptyMediaSlot(): VideoToolSlot {
     inspecting: false,
     info: null,
     inspectError: "",
+    bakeMetadata: false,
     outDirOverride: "",
   };
 }
@@ -368,10 +410,46 @@ export interface VideoToolSlot {
   inspecting: boolean;
   info: MediaInfoReport | null;
   inspectError: string;
+  bakeMetadata: boolean;
   outDirOverride: string;
 }
 
 export type SingleMediaPageId = "media" | VideoToolKey | "audio" | AudioToolKey;
+
+export interface VideoMergeItem {
+  id: string;
+  path: string;
+  size: number | null;
+  inspecting: boolean;
+  info: MediaInfoReport | null;
+  error: string;
+}
+
+export interface VideoMergePageState {
+  items: VideoMergeItem[];
+  /** `"first"` 表示自动跟随当前第 1 段视频；否则为指定片段的 `VideoMergeItem.id` */
+  referenceId: string;
+  bakeMetadata: boolean;
+  outDirOverride: string;
+}
+
+export interface AudioMergeItem {
+  id: string;
+  path: string;
+  size: number | null;
+  inspecting: boolean;
+  info: MediaInfoReport | null;
+  error: string;
+}
+
+export interface AudioMergePageState {
+  items: AudioMergeItem[];
+  gapSec: number;
+  targetExt: AudioFormatExt;
+  /** 用户是否已手动选过输出格式；未手动指定前，空列表首次载入音频会自动跟随其格式 */
+  formatTouched: boolean;
+  outDirOverride: string;
+}
 
 export interface PdfMergeItem {
   path: string;
@@ -450,16 +528,104 @@ export interface PdfToolsPageState {
   slots: Record<PdfSingleToolKey, PdfSingleToolSlot>;
 }
 
+export type EbookTargetExt =
+  | ".epub"
+  | ".pdf"
+  | ".fb2"
+  | ".cbz"
+  | ".txt"
+  | ".md"
+  | ".html"
+  | ".mobi"
+  | ".azw3";
+
 export interface EbookPageState {
   sourcePath: string;
   sourceSize: number | null;
-  targetExt: ".epub" | ".txt" | ".html" | ".mobi" | ".azw3";
+  targetExt: EbookTargetExt;
   title: string;
   author: string;
   outDirOverride: string;
 }
 
+export type OfficeDataSubMode = "sheet" | "extract" | "clean";
+export type OfficeSheetTargetExt =
+  | ".xlsx"
+  | ".ods"
+  | ".csv"
+  | ".tsv"
+  | ".json"
+  | ".md"
+  | ".html";
+export type OfficeExtractTargetExt = ".md" | ".txt" | ".html";
+
+export interface OfficeDataPageState {
+  subMode: OfficeDataSubMode;
+  sourcePath: string;
+  sourceSize: number | null;
+  sheetTargetExt: OfficeSheetTargetExt;
+  sheetSelector: string;
+  csvBom: boolean;
+  jsonArrayMode: boolean;
+  extractTargetExt: OfficeExtractTargetExt;
+  previewText: string;
+  outDirOverride: string;
+}
+
+export type DocImagesMinPreset = "0" | "5" | "10" | "50" | "100" | "custom";
+
+export interface DocImagesPageState {
+  entries: TrackedEntry[];
+  minPreset: DocImagesMinPreset;
+  customMinKb: string;
+  keepDuplicates: boolean;
+  password: string;
+  outDirOverride: string;
+}
+
+export type FontConvertTargetExt = ".woff2" | ".woff" | ".ttf" | ".otf";
+
+export interface FontToolPageState {
+  entries: TrackedEntry[];
+  targetExt: FontConvertTargetExt;
+  woff2Quality: number;
+  outDirOverride: string;
+  subsetPath: string;
+  subsetSize: number | null;
+  subsetOutDir: string;
+  splitPath: string;
+  splitSize: number | null;
+  splitOutDir: string;
+}
+
+export type QrPageTab = "studio" | "batch";
+
+export interface QrDecodeEntry {
+  path: string;
+  size: number | null;
+  fromClipboard: boolean;
+}
+
+export interface QrDecodePageState {
+  activeTab: QrPageTab;
+  items: QrDecodeEntry[];
+  seedText: string;
+}
+
+export type SubtitleTargetExt = ".srt" | ".ass" | ".vtt" | ".lrc" | ".txt";
+
+export interface SubtitleConvertPageState {
+  entries: TrackedEntry[];
+  targetExt: SubtitleTargetExt;
+  offsetMs: number;
+  outDirOverride: string;
+}
+
 export interface RenamePageState {
+  paths: string[];
+}
+
+export interface FileMetaPageState {
   paths: string[];
 }
 
@@ -584,6 +750,14 @@ interface AppContextValue {
   setVideoStudioState: React.Dispatch<React.SetStateAction<VideoStudioPageState>>;
   videoToolSlots: Record<VideoToolKey, VideoToolSlot>;
   setVideoToolSlots: React.Dispatch<React.SetStateAction<Record<VideoToolKey, VideoToolSlot>>>;
+  videoMergeState: VideoMergePageState;
+  setVideoMergeState: React.Dispatch<React.SetStateAction<VideoMergePageState>>;
+  addVideoMergePaths: (paths: string[]) => Promise<void>;
+  duplicateVideoMergeItem: (targetId: string) => void;
+  audioMergeState: AudioMergePageState;
+  setAudioMergeState: React.Dispatch<React.SetStateAction<AudioMergePageState>>;
+  addAudioMergePaths: (paths: string[]) => Promise<void>;
+  duplicateAudioMergeItem: (targetId: string) => void;
   audioStudioState: AudioStudioPageState;
   setAudioStudioState: React.Dispatch<React.SetStateAction<AudioStudioPageState>>;
   audioToolSlots: Record<AudioToolKey, VideoToolSlot>;
@@ -592,6 +766,28 @@ interface AppContextValue {
   setImageStudioState: React.Dispatch<React.SetStateAction<ImageStudioPageState>>;
   imageToolSlots: Record<ImageToolKey, ImageToolSlot>;
   setImageToolSlots: React.Dispatch<React.SetStateAction<Record<ImageToolKey, ImageToolSlot>>>;
+  livePhotoMakeState: LivePhotoMakeState;
+  setLivePhotoMakeState: React.Dispatch<React.SetStateAction<LivePhotoMakeState>>;
+  selectLivePhotoInput: (paths: string[]) => Promise<void>;
+  imageOcrState: ImageOcrPageState;
+  setImageOcrState: React.Dispatch<React.SetStateAction<ImageOcrPageState>>;
+  selectImageOcrFile: (
+    paths: string[],
+    options?: { fromClipboard?: boolean; forceSingle?: boolean },
+  ) => Promise<void>;
+  clearImageOcrFile: () => void;
+  imageRedactState: ImageRedactPageState;
+  setImageRedactState: React.Dispatch<React.SetStateAction<ImageRedactPageState>>;
+  selectImageRedactFile: (
+    paths: string[],
+    options?: { fromClipboard?: boolean },
+  ) => Promise<void>;
+  clearImageRedactFile: () => void;
+  handoffImageToRedact: (
+    sourcePath: string,
+    sourceSize: number | null,
+    fromClipboard: boolean,
+  ) => void;
   imageNewState: ImageNewPageState;
   setImageNewState: React.Dispatch<React.SetStateAction<ImageNewPageState>>;
   selectSingleFileForPage: (page: SingleMediaPageId, paths: string[]) => Promise<void>;
@@ -607,6 +803,12 @@ interface AppContextValue {
   setOfficeState: React.Dispatch<React.SetStateAction<OfficePageState>>;
   selectOfficeFile: (mode: OfficeWorkMode, paths: string[]) => Promise<void>;
   detectOfficeEngines: () => Promise<void>;
+  officeDataState: OfficeDataPageState;
+  setOfficeDataState: React.Dispatch<React.SetStateAction<OfficeDataPageState>>;
+  selectOfficeDataFile: (paths: string[]) => Promise<void>;
+  docImagesState: DocImagesPageState;
+  setDocImagesState: React.Dispatch<React.SetStateAction<DocImagesPageState>>;
+  addDocImagesPaths: (paths: string[]) => Promise<void>;
   pdfToolsState: PdfToolsPageState;
   setPdfToolsState: React.Dispatch<React.SetStateAction<PdfToolsPageState>>;
   ebookState: EbookPageState;
@@ -615,6 +817,25 @@ interface AppContextValue {
   renameState: RenamePageState;
   setRenameState: React.Dispatch<React.SetStateAction<RenamePageState>>;
   addRenamePaths: (paths: string[]) => Promise<void>;
+  fileMetaState: FileMetaPageState;
+  setFileMetaState: React.Dispatch<React.SetStateAction<FileMetaPageState>>;
+  addFileMetaPaths: (paths: string[]) => Promise<void>;
+  fontToolState: FontToolPageState;
+  setFontToolState: React.Dispatch<React.SetStateAction<FontToolPageState>>;
+  addFontToolPaths: (paths: string[]) => Promise<void>;
+  selectFontSingleFile: (slot: "subset" | "split", paths: string[]) => Promise<void>;
+  qrDecodeState: QrDecodePageState;
+  setQrDecodeState: React.Dispatch<React.SetStateAction<QrDecodePageState>>;
+  addQrDecodeFiles: (
+    paths: string[],
+    options?: { fromClipboard?: boolean },
+  ) => Promise<void>;
+  removeQrDecodeFile: (path: string) => void;
+  clearQrDecodeFiles: () => void;
+  handoffQrTextToStudio: (text: string) => void;
+  subtitleConvertState: SubtitleConvertPageState;
+  setSubtitleConvertState: React.Dispatch<React.SetStateAction<SubtitleConvertPageState>>;
+  addSubtitleConvertPaths: (paths: string[]) => Promise<void>;
   keysState: KeysPageState;
   setKeysState: React.Dispatch<React.SetStateAction<KeysPageState>>;
   encryptState: CipherPageState;
@@ -821,10 +1042,15 @@ async function applyTaskSummary(task: TaskItem, reply: EngineReply): Promise<Tas
         const strategy = readStringField(data, "strategy");
         const details: string[] = [];
         if (originalBytes > 0) {
-          details.push(`原 ${humanSize(originalBytes)}`);
+          if (sizeBytes > 0) {
+            const sizeRatioPercent = Math.round((sizeBytes * 100) / originalBytes);
+            details.push(`原 ${humanSize(originalBytes)}，体积 ${sizeRatioPercent}%`);
+          } else {
+            details.push(`原 ${humanSize(originalBytes)}`);
+          }
         }
         if (scalePercent > 0 && scalePercent !== 100) {
-          details.push(`缩至 ${scalePercent}%`);
+          details.push(`尺寸 ${scalePercent}%`);
         }
         if (strategy === "last-resort") {
           details.push("画质已降级");
@@ -889,11 +1115,18 @@ async function applyTaskSummary(task: TaskItem, reply: EngineReply): Promise<Tas
     task.summarizeKind === "ebook" ||
     task.summarizeKind === "generic"
   ) {
-    const outputPath =
-      readStringField(data, "output") ?? readStringField(data, "output_dir");
-    if (outputPath) {
-      product = readStringField(data, "output") ?? product;
-      folder = readStringField(data, "output_dir") ?? (await resolveParentDir(outputPath));
+    const outputFile =
+      readStringField(data, "output") ??
+      readStringField(data, "archive") ??
+      readStringField(data, "extracted") ??
+      readStringField(data, "photo");
+    const outputDir = readStringField(data, "output_dir");
+    if (outputFile) {
+      product = outputFile;
+      folder = outputDir ?? (await resolveParentDir(outputFile));
+    } else if (outputDir) {
+      product = outputDir;
+      folder = outputDir;
     }
     const sizeBytes =
       readNumberField(data, "size_bytes") || readNumberField(data, "total_size_bytes");
@@ -979,6 +1212,8 @@ type PendingQueueEntry =
 export function AppProvider({ children }: { children: ReactNode }) {
   const [activePage, setActivePage] = useState<PageId>("home");
   const [homeEntries, setHomeEntries] = useState<TrackedEntry[]>([]);
+  const homeEntriesRef = useRef<TrackedEntry[]>(homeEntries);
+  homeEntriesRef.current = homeEntries;
   const [theme, setThemeAtom] = useAtom(themeAtom);
   const [scale, setScaleAtom] = useAtom(scaleAtom);
   const [donePolicy, setDonePolicyAtom] = useAtom(donePolicyAtom);
@@ -1009,6 +1244,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     password: "",
     advancedOpen: false,
   });
+  const compressStateRef = useRef<CompressPageState>(compressState);
+  compressStateRef.current = compressState;
 
   const [extractState, setExtractState] = useState<ExtractPageState>({
     archivePath: "",
@@ -1047,6 +1284,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     blankBeforeBurn: false,
     probedOnce: false,
   });
+  const burnStateRef = useRef<BurnPageState>(burnState);
+  burnStateRef.current = burnState;
 
   const [videoStudioState, setVideoStudioState] = useState<VideoStudioPageState>({
     sourcePath: "",
@@ -1056,22 +1295,44 @@ export function AppProvider({ children }: { children: ReactNode }) {
     inspectError: "",
     presetId: "",
     format: ".mp4",
-    targetMode: "none",
+    rateControl: "auto",
+    targetMode: "50%",
     customTarget: "",
     screen: "",
     codec: "",
-    crf: "",
+    crf: "23",
     twoPass: false,
     hwaccel: "off",
     bakeMetadata: false,
-    advancedOpen: false,
     outDirOverride: "",
   });
   const videoInspectSeqRef = useRef(0);
   const [videoToolSlots, setVideoToolSlots] = useState<Record<VideoToolKey, VideoToolSlot>>(() =>
     buildMediaSlots(VIDEO_TOOL_KEYS),
   );
+  const videoToolSlotsRef = useRef(videoToolSlots);
+  videoToolSlotsRef.current = videoToolSlots;
   const videoSlotSeqRef = useRef<Record<VideoToolKey, number>>(buildSeqRecord(VIDEO_TOOL_KEYS));
+  const videoMergeItemSeqRef = useRef(0);
+  const [videoMergeState, setVideoMergeState] = useState<VideoMergePageState>({
+    items: [],
+    referenceId: "first",
+    bakeMetadata: false,
+    outDirOverride: "",
+  });
+  const videoMergeItemsRef = useRef<VideoMergeItem[]>([]);
+  videoMergeItemsRef.current = videoMergeState.items;
+
+  const audioMergeItemSeqRef = useRef(0);
+  const [audioMergeState, setAudioMergeState] = useState<AudioMergePageState>({
+    items: [],
+    gapSec: 0,
+    targetExt: ".mp3",
+    formatTouched: false,
+    outDirOverride: "",
+  });
+  const audioMergeItemsRef = useRef<AudioMergeItem[]>([]);
+  audioMergeItemsRef.current = audioMergeState.items;
 
   const [audioStudioState, setAudioStudioState] = useState<AudioStudioPageState>({
     sourcePath: "",
@@ -1091,6 +1352,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [audioToolSlots, setAudioToolSlots] = useState<Record<AudioToolKey, VideoToolSlot>>(() =>
     buildMediaSlots(AUDIO_TOOL_KEYS),
   );
+  const audioToolSlotsRef = useRef(audioToolSlots);
+  audioToolSlotsRef.current = audioToolSlots;
   const audioSlotSeqRef = useRef<Record<AudioToolKey, number>>(buildSeqRecord(AUDIO_TOOL_KEYS));
 
   const [imageStudioState, setImageStudioState] = useState<ImageStudioPageState>({
@@ -1103,10 +1366,54 @@ export function AppProvider({ children }: { children: ReactNode }) {
     strategy: "size-first",
     outDirOverride: "",
   });
+  const imageStudioStateRef = useRef<ImageStudioPageState>(imageStudioState);
+  imageStudioStateRef.current = imageStudioState;
 
   const [imageToolSlots, setImageToolSlots] = useState<Record<ImageToolKey, ImageToolSlot>>(
     buildImageSlots,
   );
+  const imageToolSlotsRef = useRef<Record<ImageToolKey, ImageToolSlot>>(imageToolSlots);
+  imageToolSlotsRef.current = imageToolSlots;
+
+  const [livePhotoMakeState, setLivePhotoMakeState] = useState<LivePhotoMakeState>({
+    mode: "extract",
+    videoPath: "",
+    videoSize: null,
+    coverPath: "",
+    timeSec: 0,
+    targetFormat: "android",
+    outDirOverride: "",
+  });
+
+  const [imageOcrState, setImageOcrState] = useState<ImageOcrPageState>({
+    mode: "single",
+    sourcePath: "",
+    sourceSize: null,
+    fromClipboard: false,
+    engineChoice: "builtin",
+    recognizedText: "",
+    lineCount: 0,
+    engine: "",
+  });
+  const imageOcrStateRef = useRef<ImageOcrPageState>(imageOcrState);
+  imageOcrStateRef.current = imageOcrState;
+
+  const [imageRedactState, setImageRedactState] = useState<ImageRedactPageState>({
+    sourcePath: "",
+    sourceSize: null,
+    fromClipboard: false,
+    outDirOverride: "",
+  });
+  const imageRedactStateRef = useRef<ImageRedactPageState>(imageRedactState);
+  imageRedactStateRef.current = imageRedactState;
+
+  const [qrDecodeState, setQrDecodeState] = useState<QrDecodePageState>({
+    activeTab: "studio",
+    items: [],
+    seedText: "",
+  });
+  const qrDecodeStateRef = useRef<QrDecodePageState>(qrDecodeState);
+  qrDecodeStateRef.current = qrDecodeState;
 
   const [imageNewState, setImageNewState] = useState<ImageNewPageState>({
     presetCategory: "paper",
@@ -1127,6 +1434,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     outDirOverride: "",
     password: "",
   });
+  const pdfMergeStateRef = useRef<PdfMergePageState>(pdfMergeState);
+  pdfMergeStateRef.current = pdfMergeState;
 
   const [pdfEditState, setPdfEditState] = useState<PdfEditPageState>({
     sourcePath: "",
@@ -1195,6 +1504,52 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const [renameState, setRenameState] = useState<RenamePageState>({
     paths: [],
+  });
+
+  const [fileMetaState, setFileMetaState] = useState<FileMetaPageState>({
+    paths: [],
+  });
+
+  const [officeDataState, setOfficeDataState] = useState<OfficeDataPageState>({
+    subMode: "sheet",
+    sourcePath: "",
+    sourceSize: null,
+    sheetTargetExt: ".xlsx",
+    sheetSelector: "",
+    csvBom: true,
+    jsonArrayMode: false,
+    extractTargetExt: ".md",
+    previewText: "",
+    outDirOverride: "",
+  });
+
+  const [docImagesState, setDocImagesState] = useState<DocImagesPageState>({
+    entries: [],
+    minPreset: "5",
+    customMinKb: "20",
+    keepDuplicates: false,
+    password: "",
+    outDirOverride: "",
+  });
+
+  const [fontToolState, setFontToolState] = useState<FontToolPageState>({
+    entries: [],
+    targetExt: ".woff2",
+    woff2Quality: 11,
+    outDirOverride: "",
+    subsetPath: "",
+    subsetSize: null,
+    subsetOutDir: "",
+    splitPath: "",
+    splitSize: null,
+    splitOutDir: "",
+  });
+
+  const [subtitleConvertState, setSubtitleConvertState] = useState<SubtitleConvertPageState>({
+    entries: [],
+    targetExt: ".srt",
+    offsetMs: 0,
+    outDirOverride: "",
   });
 
   const [keysState, setKeysState] = useState<KeysPageState>({
@@ -1547,8 +1902,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }),
           );
           pushToast("success", `${updated.title} · ${updated.result ?? "已完成"}`);
-          if (updated.openAfter === "open-folder" && updated.folder) {
-            void openFolderInExplorer(updated.folder);
+          if (updated.summarizeKind === "burn") {
+            setBurnState((prev) => ({ ...prev, probedOnce: false }));
+          }
+          if (updated.openAfter === "open-folder") {
+            if (updated.product) {
+              void revealPathInExplorer(updated.product).catch((error) =>
+                pushToast("error", String(error)),
+              );
+            } else if (updated.folder) {
+              void openFolderInExplorer(updated.folder).catch((error) =>
+                pushToast("error", String(error)),
+              );
+            }
           }
         });
       }
@@ -1571,19 +1937,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const startQueuedItem = useCallback(
     async (entry: PendingQueueEntry): Promise<void> => {
       try {
+        const autoPartialSingle =
+          entry.kind === "single"
+            ? (entry.spec.partialArchive ??
+              (entry.spec.summarizeKind !== "extract" &&
+              entry.spec.summarizeKind !== "rename" &&
+              entry.spec.summarizeKind !== "burn"
+                ? (entry.spec.product ?? null)
+                : null))
+            : null;
         const realTaskId =
           entry.kind === "single"
             ? await startEngineTask({
                 args: entry.spec.args,
                 workingDir: entry.spec.workingDir ?? null,
                 stdinText: entry.spec.stdinText ?? null,
-                partialArchive: entry.spec.partialArchive ?? null,
+                partialArchive: autoPartialSingle,
                 cleanupFiles: entry.spec.cleanupFiles ?? null,
               })
             : await startEngineTaskPipeline({
                 steps: entry.spec.steps,
                 workingDir: entry.spec.workingDir ?? null,
-                partialOutput: entry.spec.partialOutput ?? null,
+                partialOutput: entry.spec.partialOutput ?? entry.spec.product ?? null,
+                cleanupFiles: entry.spec.cleanupFiles ?? null,
               });
         setTasks((prev) =>
           prev.map((task) =>
@@ -1662,11 +2038,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return true;
       }
       try {
+        const autoPartial =
+          spec.partialArchive ??
+          (spec.summarizeKind !== "extract" &&
+          spec.summarizeKind !== "rename" &&
+          spec.summarizeKind !== "burn"
+            ? (spec.product ?? null)
+            : null);
         const taskId = await startEngineTask({
           args: spec.args,
           workingDir: spec.workingDir ?? null,
           stdinText: spec.stdinText ?? null,
-          partialArchive: spec.partialArchive ?? null,
+          partialArchive: autoPartial,
           cleanupFiles: spec.cleanupFiles ?? null,
         });
         const canRetry = !spec.cleanupFiles || spec.cleanupFiles.length === 0;
@@ -1740,7 +2123,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const taskId = await startEngineTaskPipeline({
           steps: spec.steps,
           workingDir: spec.workingDir ?? null,
-          partialOutput: spec.partialOutput ?? null,
+          partialOutput: spec.partialOutput ?? spec.product ?? null,
+          cleanupFiles: spec.cleanupFiles ?? null,
         });
         const newTask: TaskItem = {
           id: taskId,
@@ -1824,29 +2208,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      const existingSet = new Set(compressStateRef.current.entries.map((item) => item.path));
       const addedDirs: string[] = [];
-      setCompressState((prev) => {
-        const existingSet = new Set(prev.entries.map((item) => item.path));
-        const freshEntries: TrackedEntry[] = [];
-        for (const info of validInfos) {
-          if (existingSet.has(info.path)) {
-            continue;
-          }
-          existingSet.add(info.path);
-          if (info.is_dir) {
-            addedDirs.push(info.path);
-          }
-          freshEntries.push({
-            path: info.path,
-            isDir: info.is_dir,
-            size: info.size,
-            sizing: info.is_dir,
-          });
+      const freshEntries: TrackedEntry[] = [];
+      for (const info of validInfos) {
+        if (existingSet.has(info.path)) {
+          continue;
         }
-        if (freshEntries.length === 0) {
+        existingSet.add(info.path);
+        if (info.is_dir) {
+          addedDirs.push(info.path);
+        }
+        freshEntries.push({
+          path: info.path,
+          isDir: info.is_dir,
+          size: info.size,
+          sizing: info.is_dir,
+        });
+      }
+      if (freshEntries.length === 0) {
+        return;
+      }
+      setCompressState((prev) => {
+        const seen = new Set(prev.entries.map((item) => item.path));
+        const toAdd = freshEntries.filter((item) => !seen.has(item.path));
+        if (toAdd.length === 0) {
           return prev;
         }
-        return { ...prev, entries: [...prev.entries, ...freshEntries] };
+        return { ...prev, entries: [...prev.entries, ...toAdd] };
       });
 
       if (addedDirs.length > 0) {
@@ -2107,42 +2496,46 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      const currentEntries = burnStateRef.current.entries;
+      const existingSet = new Set(currentEntries.map((item) => item.path));
+      let holdsImage = currentEntries.some((item) => isDiscImagePath(item.path, item.isDir));
       const addedDirs: string[] = [];
       const refused: string[] = [];
+      const kept: TrackedEntry[] = [];
 
-      setBurnState((prev) => {
-        const existingSet = new Set(prev.entries.map((item) => item.path));
-        let holdsImage = prev.entries.some((item) => isDiscImagePath(item.path, item.isDir));
-        const kept: TrackedEntry[] = [];
-
-        for (const info of validInfos) {
-          if (existingSet.has(info.path)) {
-            continue;
-          }
-          const isImage = isDiscImagePath(info.path, info.is_dir);
-          const anythingThere = prev.entries.length > 0 || kept.length > 0;
-          if ((isImage && anythingThere) || (!isImage && holdsImage)) {
-            refused.push(displayLeafName(info.path));
-            continue;
-          }
-          existingSet.add(info.path);
-          holdsImage = holdsImage || isImage;
-          if (info.is_dir) {
-            addedDirs.push(info.path);
-          }
-          kept.push({
-            path: info.path,
-            isDir: info.is_dir,
-            size: info.size,
-            sizing: info.is_dir,
-          });
+      for (const info of validInfos) {
+        if (existingSet.has(info.path)) {
+          continue;
         }
-
-        if (kept.length === 0) {
-          return prev;
+        const isImage = isDiscImagePath(info.path, info.is_dir);
+        const anythingThere = currentEntries.length > 0 || kept.length > 0;
+        if ((isImage && anythingThere) || (!isImage && holdsImage)) {
+          refused.push(displayLeafName(info.path));
+          continue;
         }
-        return { ...prev, entries: [...prev.entries, ...kept] };
-      });
+        existingSet.add(info.path);
+        holdsImage = holdsImage || isImage;
+        if (info.is_dir) {
+          addedDirs.push(info.path);
+        }
+        kept.push({
+          path: info.path,
+          isDir: info.is_dir,
+          size: info.size,
+          sizing: info.is_dir,
+        });
+      }
+
+      if (kept.length > 0) {
+        setBurnState((prev) => {
+          const seen = new Set(prev.entries.map((item) => item.path));
+          const toAdd = kept.filter((item) => !seen.has(item.path));
+          if (toAdd.length === 0) {
+            return prev;
+          }
+          return { ...prev, entries: [...prev.entries, ...toAdd] };
+        });
+      }
 
       if (refused.length > 0) {
         const shown =
@@ -2190,15 +2583,212 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
       const acceptsMulti =
-        page === "video-merge" || page === "audio-merge" || page === "audio-mix";
+        page === "video-merge" ||
+        page === "audio-merge" ||
+        page === "audio-mix" ||
+        page === "video-cover" ||
+        page === "audio-cover";
       if (files.length > 1 && !acceptsMulti) {
         pushToast("info", "当前页面一次处理单个文件，已载入首个文件");
+      }
+      const isCoverImg = (rawPath: string) =>
+        [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp",
+          ".bmp",
+          ".gif",
+          ".heic",
+          ".heif",
+          ".avif",
+          ".tiff",
+          ".tif",
+        ].includes(extractFileExtension(rawPath).toLowerCase());
+      if (page === "video-cover") {
+        const droppedImages = files.filter((item) => isCoverImg(item.path));
+        const droppedVideos = files.filter((item) => !isCoverImg(item.path));
+
+        // 已载入视频时直接拖入图片：自动填入封面图片槽，绝不覆盖掉当前视频源
+        if (droppedVideos.length === 0 && droppedImages.length > 0) {
+          if (videoToolSlotsRef.current["video-cover"].sourcePath) {
+            setVideoToolSlots((prev) => ({
+              ...prev,
+              "video-cover": {
+                ...prev["video-cover"],
+                extraPaths: [droppedImages[0].path],
+              },
+            }));
+          } else {
+            pushToast("info", "请先拖入目标视频，再选择或拖入封面图片");
+          }
+          return;
+        }
+
+        if (droppedVideos.length > 0) {
+          const targetVideo = droppedVideos[0];
+          videoSlotSeqRef.current["video-cover"] += 1;
+          const seq = videoSlotSeqRef.current["video-cover"];
+          setVideoToolSlots((prev) => ({
+            ...prev,
+            "video-cover": {
+              ...prev["video-cover"],
+              sourcePath: targetVideo.path,
+              sourceSize: targetVideo.size,
+              extraPaths:
+                droppedImages.length > 0
+                  ? [droppedImages[0].path]
+                  : prev["video-cover"].extraPaths,
+              inspecting: true,
+              info: null,
+              inspectError: "",
+              bakeMetadata: false,
+            },
+          }));
+          try {
+            const reply = await runBriefCommand(["media", "info", targetVideo.path]);
+            if (videoSlotSeqRef.current["video-cover"] !== seq) {
+              return;
+            }
+            const report = reply.exit_code === 0 ? parseMediaInfoReport(reply.data) : null;
+            setVideoToolSlots((prev) =>
+              prev["video-cover"].sourcePath === targetVideo.path
+                ? {
+                    ...prev,
+                    "video-cover": {
+                      ...prev["video-cover"],
+                      inspecting: false,
+                      info: report,
+                      inspectError:
+                        reply.exit_code === 0
+                          ? ""
+                          : reply.error_info?.trim() || "媒体体检暂不可用",
+                    },
+                  }
+                : prev,
+            );
+          } catch (error) {
+            if (videoSlotSeqRef.current["video-cover"] !== seq) {
+              return;
+            }
+            setVideoToolSlots((prev) =>
+              prev["video-cover"].sourcePath === targetVideo.path
+                ? {
+                    ...prev,
+                    "video-cover": {
+                      ...prev["video-cover"],
+                      inspecting: false,
+                      inspectError: String(error),
+                    },
+                  }
+                : prev,
+            );
+          }
+          return;
+        }
+      }
+      if (page === "audio-cover") {
+        const droppedImages = files.filter((item) => isCoverImg(item.path));
+        const droppedAudios = files.filter((item) => !isCoverImg(item.path));
+
+        // 仅拖入图片：已有音频时直接设为专辑封面；尚无音频时暂存封面并提示再拖入音频
+        if (droppedAudios.length === 0 && droppedImages.length > 0) {
+          const coverFile = droppedImages[0].path;
+          setAudioToolSlots((prev) => ({
+            ...prev,
+            "audio-cover": {
+              ...prev["audio-cover"],
+              extraPaths: [coverFile],
+            },
+          }));
+          if (!audioToolSlotsRef.current["audio-cover"].sourcePath) {
+            pushToast(
+              "info",
+              `已暂存封面图片 ${displayLeafName(coverFile)}，再拖入或选择音频即可嵌入`,
+            );
+          }
+          return;
+        }
+
+        if (droppedAudios.length > 0) {
+          const targetAudio = droppedAudios[0];
+          audioSlotSeqRef.current["audio-cover"] += 1;
+          const seq = audioSlotSeqRef.current["audio-cover"];
+          setAudioToolSlots((prev) => ({
+            ...prev,
+            "audio-cover": {
+              ...prev["audio-cover"],
+              sourcePath: targetAudio.path,
+              sourceSize: targetAudio.size,
+              extraPaths:
+                droppedImages.length > 0
+                  ? [droppedImages[0].path]
+                  : prev["audio-cover"].extraPaths,
+              inspecting: true,
+              info: null,
+              inspectError: "",
+            },
+          }));
+          try {
+            const reply = await runBriefCommand(["audio", "info", targetAudio.path]);
+            if (audioSlotSeqRef.current["audio-cover"] !== seq) {
+              return;
+            }
+            const report = reply.exit_code === 0 ? parseMediaInfoReport(reply.data) : null;
+            setAudioToolSlots((prev) =>
+              prev["audio-cover"].sourcePath === targetAudio.path
+                ? {
+                    ...prev,
+                    "audio-cover": {
+                      ...prev["audio-cover"],
+                      inspecting: false,
+                      info: report,
+                      inspectError:
+                        reply.exit_code === 0
+                          ? ""
+                          : reply.error_info?.trim() || "音频体检暂不可用",
+                    },
+                  }
+                : prev,
+            );
+          } catch (error) {
+            if (audioSlotSeqRef.current["audio-cover"] !== seq) {
+              return;
+            }
+            setAudioToolSlots((prev) =>
+              prev["audio-cover"].sourcePath === targetAudio.path
+                ? {
+                    ...prev,
+                    "audio-cover": {
+                      ...prev["audio-cover"],
+                      inspecting: false,
+                      inspectError: String(error),
+                    },
+                  }
+                : prev,
+            );
+          }
+          return;
+        }
       }
       const chosen = files[0];
       const extraPaths = acceptsMulti ? files.slice(1).map((item) => item.path) : [];
       if (page === "media") {
         videoInspectSeqRef.current += 1;
         const seq = videoInspectSeqRef.current;
+        const isHlsPlaylist = extractFileExtension(chosen.path).toLowerCase() === ".m3u8";
+        if (isHlsPlaylist) {
+          setVideoStudioState((prev) => ({
+            ...prev,
+            sourcePath: chosen.path,
+            sourceSize: chosen.size,
+            inspecting: false,
+            info: null,
+            inspectError: "",
+            bakeMetadata: false,
+          }));
+          return;
+        }
         setVideoStudioState((prev) => ({
           ...prev,
           sourcePath: chosen.path,
@@ -2248,6 +2838,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             inspecting: true,
             info: null,
             inspectError: "",
+            bakeMetadata: false,
           },
         }));
         try {
@@ -2292,7 +2883,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const seq = audioInspectSeqRef.current;
         const looksLikeVideo = isLikelyVideoPath(chosen.path);
         const sourceExt = extractFileExtension(chosen.path).toLowerCase();
-        const sourceIsLossless = sourceExt === ".flac" || sourceExt === ".wav";
+        const defaultAudioTarget: AudioOutputChoice = looksLikeVideo
+          ? "keep"
+          : sourceExt === ".mp3"
+            ? ".m4a"
+            : ".mp3";
         setAudioStudioState((prev) => ({
           ...prev,
           sourcePath: chosen.path,
@@ -2300,19 +2895,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           inspecting: true,
           info: null,
           inspectError: "",
-          ...(looksLikeVideo
-            ? {
-                outputChoice: "keep" as const,
-                compressMode: "none" as const,
-                bitrate: "",
-                sampleRate: "",
-                mono: false,
-              }
-            : prev.outputChoice === "keep"
-              ? {
-                  compressMode: sourceIsLossless ? ("none" as const) : ("half" as const),
-                }
-              : {}),
+          outputChoice: defaultAudioTarget,
+          compressMode: "none",
+          bitrate: "",
+          sampleRate: "",
+          mono: false,
         }));
         try {
           const reply = await runBriefCommand(["audio", "info", chosen.path]);
@@ -2325,7 +2912,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               return prev;
             }
             if (report?.video) {
-              // 拖入视频：默认直接无损提取原音轨，再由用户按需改格式或开启压缩
+              // 拖入视频：默认直接无损提取原音轨，再由用户按需改格式或指定码率
               return {
                 ...prev,
                 inspecting: false,
@@ -2339,15 +2926,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
                   reply.exit_code === 0 ? "" : reply.error_info?.trim() || "音频体检暂不可用",
               };
             }
-            const nextCompressMode: AudioCompressMode =
-              prev.outputChoice === "keep" && prev.compressMode === "none" && !sourceIsLossless
-                ? "half"
-                : prev.compressMode;
             return {
               ...prev,
               inspecting: false,
               info: report,
-              compressMode: nextCompressMode,
               inspectError:
                 reply.exit_code === 0 ? "" : reply.error_info?.trim() || "音频体检暂不可用",
             };
@@ -2439,42 +3021,58 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      const currentEntries =
+        tool === "image"
+          ? imageStudioStateRef.current.entries
+          : imageToolSlotsRef.current[tool].entries;
+      const seen = new Set(currentEntries.map((item) => item.path));
       const freshPaths: string[] = [];
-      const appendEntries = (existingEntries: ImageStudioEntry[]): ImageStudioEntry[] => {
-        const seen = new Set(existingEntries.map((item) => item.path));
-        const appended: ImageStudioEntry[] = [];
-        for (const info of files) {
-          if (seen.has(info.path)) {
-            continue;
-          }
-          seen.add(info.path);
-          freshPaths.push(info.path);
-          appended.push({
-            path: info.path,
-            size: info.size,
-            isJpeg: null,
-            format: "",
-            width: null,
-            height: null,
-            colorModel: "",
-            orientation: 0,
-            displayWidth: null,
-            displayHeight: null,
-            isLivePhoto: false,
-            liveVideoPath: "",
-            inspecting: true,
-          });
+      const appended: ImageStudioEntry[] = [];
+      for (const info of files) {
+        if (seen.has(info.path)) {
+          continue;
         }
-        return appended.length > 0 ? [...existingEntries, ...appended] : existingEntries;
-      };
+        seen.add(info.path);
+        freshPaths.push(info.path);
+        appended.push({
+          path: info.path,
+          size: info.size,
+          isJpeg: null,
+          format: "",
+          width: null,
+          height: null,
+          colorModel: "",
+          orientation: 0,
+          displayWidth: null,
+          displayHeight: null,
+          isLivePhoto: false,
+          livePhotoKind: "",
+          liveVideoPath: "",
+          inspecting: true,
+        });
+      }
+      if (appended.length === 0) {
+        return;
+      }
 
       if (tool === "image") {
-        setImageStudioState((prev) => ({ ...prev, entries: appendEntries(prev.entries) }));
+        setImageStudioState((prev) => {
+          const existingSet = new Set(prev.entries.map((item) => item.path));
+          const toAdd = appended.filter((item) => !existingSet.has(item.path));
+          return toAdd.length > 0 ? { ...prev, entries: [...prev.entries, ...toAdd] } : prev;
+        });
       } else {
-        setImageToolSlots((prev) => ({
-          ...prev,
-          [tool]: { ...prev[tool], entries: appendEntries(prev[tool].entries) },
-        }));
+        setImageToolSlots((prev) => {
+          const existingSet = new Set(prev[tool].entries.map((item) => item.path));
+          const toAdd = appended.filter((item) => !existingSet.has(item.path));
+          if (toAdd.length === 0) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [tool]: { ...prev[tool], entries: [...prev[tool].entries, ...toAdd] },
+          };
+        });
       }
 
       const patchEntry = (targetPath: string, patch: Partial<ImageStudioEntry>) => {
@@ -2498,35 +3096,78 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
       };
 
+      const removeInvalidEntry = (targetPath: string) => {
+        if (tool === "image") {
+          setImageStudioState((prev) => ({
+            ...prev,
+            entries: prev.entries.filter((entry) => entry.path !== targetPath),
+          }));
+        } else {
+          setImageToolSlots((prev) => ({
+            ...prev,
+            [tool]: {
+              ...prev[tool],
+              entries: prev[tool].entries.filter((entry) => entry.path !== targetPath),
+            },
+          }));
+        }
+      };
+
       await Promise.all(
         freshPaths.map(async (targetPath) => {
           try {
             const reply = await runBriefCommand(["image", "info", targetPath]);
-            let format = "";
-            let width: number | null = null;
-            let height: number | null = null;
-            let colorModel = "";
-            let orientation = 0;
-            let displayWidth: number | null = null;
-            let displayHeight: number | null = null;
-            let isLivePhoto = false;
-            let liveVideoPath = "";
-            let isJpeg: boolean | null = false;
-            if (reply.exit_code === 0 && reply.data) {
-              const parsed = JSON.parse(reply.data) as Record<string, unknown>;
-              format = typeof parsed.format === "string" ? parsed.format : "";
-              width = typeof parsed.width === "number" ? parsed.width : null;
-              height = typeof parsed.height === "number" ? parsed.height : null;
-              colorModel = typeof parsed.color_model === "string" ? parsed.color_model : "";
-              orientation = typeof parsed.orientation === "number" ? parsed.orientation : 0;
-              displayWidth = typeof parsed.display_width === "number" ? parsed.display_width : null;
-              displayHeight = typeof parsed.display_height === "number" ? parsed.display_height : null;
-              isLivePhoto = parsed.is_livephoto === true;
-              liveVideoPath = typeof parsed.video_path === "string" ? parsed.video_path : "";
-              const lowerFmt = format.toLowerCase();
-              isJpeg = lowerFmt === "jpeg" || lowerFmt === "jpg";
-            } else {
-              isJpeg = null;
+            if (reply.exit_code !== 0 || !reply.data) {
+              removeInvalidEntry(targetPath);
+              pushToast(
+                "error",
+                reply.error_info?.trim() || `无法识别图片「${displayLeafName(targetPath)}」`,
+              );
+              return;
+            }
+            const parsed = JSON.parse(reply.data) as Record<string, unknown>;
+            const format = typeof parsed.format === "string" ? parsed.format : "";
+            const width = typeof parsed.width === "number" ? parsed.width : null;
+            const height = typeof parsed.height === "number" ? parsed.height : null;
+            const colorModel = typeof parsed.color_model === "string" ? parsed.color_model : "";
+            const orientation = typeof parsed.orientation === "number" ? parsed.orientation : 0;
+            const displayWidth =
+              typeof parsed.display_width === "number" ? parsed.display_width : null;
+            const displayHeight =
+              typeof parsed.display_height === "number" ? parsed.display_height : null;
+            let isLivePhoto = parsed.is_livephoto === true;
+            let liveVideoPath = typeof parsed.video_path === "string" ? parsed.video_path : "";
+            let livePhotoKind: "" | "apple-paired" | "android-motion" = isLivePhoto
+              ? "apple-paired"
+              : "";
+            const lowerFmt = format.toLowerCase();
+            const isJpeg = lowerFmt === "jpeg" || lowerFmt === "jpg";
+            if (
+              !isLivePhoto &&
+              (isJpeg || lowerFmt === "heic" || lowerFmt === "heif" || tool === "image-livephoto")
+            ) {
+              try {
+                const liveReply = await runBriefCommand([
+                  "image",
+                  "livephoto",
+                  targetPath,
+                  "--detect-only",
+                ]);
+                if (liveReply.exit_code === 0 && liveReply.data) {
+                  const liveParsed = JSON.parse(liveReply.data) as Record<string, unknown>;
+                  if (liveParsed.has_video === true) {
+                    isLivePhoto = true;
+                    liveVideoPath =
+                      typeof liveParsed.video_path === "string" ? liveParsed.video_path : "";
+                    livePhotoKind =
+                      liveParsed.kind === "android" || liveParsed.kind === "android-motion"
+                        ? "android-motion"
+                        : "apple-paired";
+                  }
+                }
+              } catch {
+                // 静默忽略非实况探测异常
+              }
             }
             patchEntry(targetPath, {
               format,
@@ -2537,12 +3178,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
               displayWidth,
               displayHeight,
               isLivePhoto,
+              livePhotoKind,
               liveVideoPath,
               isJpeg,
               inspecting: false,
             });
-          } catch {
-            patchEntry(targetPath, { isJpeg: null, inspecting: false });
+          } catch (error) {
+            removeInvalidEntry(targetPath);
+            pushToast("error", `无法读取图片「${displayLeafName(targetPath)}」：${String(error)}`);
           }
         }),
       );
@@ -2557,6 +3200,515 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [addImagePathsForTool],
   );
 
+  const selectLivePhotoInput = useCallback(
+    async (incomingPaths: string[]) => {
+      if (incomingPaths.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(incomingPaths, false);
+      const validFiles = infos.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "所选路径不存在或为文件夹");
+        return;
+      }
+      const first = validFiles[0];
+      if (isLikelyVideoPath(first.path)) {
+        setLivePhotoMakeState((prev) => ({
+          ...prev,
+          mode: "make",
+          videoPath: first.path,
+          videoSize: first.size,
+        }));
+        return;
+      }
+      setLivePhotoMakeState((prev) => ({ ...prev, mode: "extract" }));
+      await addImagePathsForTool(
+        "image-livephoto",
+        validFiles.map((item) => item.path),
+      );
+    },
+    [addImagePathsForTool, pushToast],
+  );
+
+  const cleanupUnreferencedClipboardTemp = useCallback(
+    (candidatePath: string, wasClipboard: boolean, peerPath: string) => {
+      if (!wasClipboard || !candidatePath || candidatePath === peerPath) {
+        return;
+      }
+      void cleanupClipboardImageTemp(candidatePath);
+    },
+    [],
+  );
+
+  const selectImageOcrFile = useCallback(
+    async (
+      incomingPaths: string[],
+      options?: { fromClipboard?: boolean; forceSingle?: boolean },
+    ) => {
+      if (incomingPaths.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(incomingPaths, false);
+      const validFiles = infos.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "请选择有效的图片文件");
+        return;
+      }
+      const fromClipboard = options?.fromClipboard === true;
+      const prev = imageOcrStateRef.current;
+
+      // 多张图片或当前处于「批量扫二维码」页签时，自动进入多图批量扫码
+      if (!options?.forceSingle && (validFiles.length > 1 || prev.mode === "batch-qr")) {
+        setQrDecodeState((curr) => {
+          const seen = new Set(curr.items.map((item) => item.path));
+          const additions: QrDecodeEntry[] = validFiles
+            .filter((info) => !seen.has(info.path))
+            .map((info) => ({
+              path: info.path,
+              size: info.size,
+              fromClipboard,
+            }));
+          return {
+            ...curr,
+            items: additions.length > 0 ? [...curr.items, ...additions] : curr.items,
+          };
+        });
+        setImageOcrState((curr) => ({ ...curr, mode: "batch-qr" }));
+        return;
+      }
+
+      const chosen = validFiles[0];
+      if (prev.sourcePath && prev.sourcePath !== chosen.path) {
+        cleanupUnreferencedClipboardTemp(
+          prev.sourcePath,
+          prev.fromClipboard,
+          imageRedactStateRef.current.sourcePath,
+        );
+      }
+      setImageOcrState((curr) => ({
+        ...curr,
+        mode: "single",
+        sourcePath: chosen.path,
+        sourceSize: chosen.size,
+        fromClipboard,
+        recognizedText: "",
+        lineCount: 0,
+        engine: "",
+      }));
+    },
+    [cleanupUnreferencedClipboardTemp, pushToast],
+  );
+
+  const clearImageOcrFile = useCallback(() => {
+    const prev = imageOcrStateRef.current;
+    cleanupUnreferencedClipboardTemp(
+      prev.sourcePath,
+      prev.fromClipboard,
+      imageRedactStateRef.current.sourcePath,
+    );
+    setImageOcrState((curr) => ({
+      ...curr,
+      sourcePath: "",
+      sourceSize: null,
+      fromClipboard: false,
+      recognizedText: "",
+      lineCount: 0,
+      engine: "",
+    }));
+  }, [cleanupUnreferencedClipboardTemp]);
+
+  const selectImageRedactFile = useCallback(
+    async (incomingPaths: string[], options?: { fromClipboard?: boolean }) => {
+      if (incomingPaths.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(incomingPaths, false);
+      const validFiles = infos.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "请选择有效的图片文件");
+        return;
+      }
+      if (validFiles.length > 1) {
+        pushToast("info", "图片打码一次处理单张图片，已载入首个文件");
+      }
+      const chosen = validFiles[0];
+      const prev = imageRedactStateRef.current;
+      if (prev.sourcePath && prev.sourcePath !== chosen.path) {
+        cleanupUnreferencedClipboardTemp(
+          prev.sourcePath,
+          prev.fromClipboard,
+          imageOcrStateRef.current.sourcePath,
+        );
+      }
+      setImageRedactState((curr) => ({
+        ...curr,
+        sourcePath: chosen.path,
+        sourceSize: chosen.size,
+        fromClipboard: options?.fromClipboard === true,
+      }));
+    },
+    [cleanupUnreferencedClipboardTemp, pushToast],
+  );
+
+  const clearImageRedactFile = useCallback(() => {
+    const prev = imageRedactStateRef.current;
+    cleanupUnreferencedClipboardTemp(
+      prev.sourcePath,
+      prev.fromClipboard,
+      imageOcrStateRef.current.sourcePath,
+    );
+    setImageRedactState((curr) => ({
+      ...curr,
+      sourcePath: "",
+      sourceSize: null,
+      fromClipboard: false,
+    }));
+  }, [cleanupUnreferencedClipboardTemp]);
+
+  const addQrDecodeFiles = useCallback(
+    async (incomingPaths: string[], options?: { fromClipboard?: boolean }) => {
+      if (incomingPaths.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(incomingPaths, false);
+      const validFiles = infos.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "请选择有效的图片文件");
+        return;
+      }
+      const fromClipboard = options?.fromClipboard === true;
+      setQrDecodeState((curr) => {
+        const seen = new Set(curr.items.map((item) => item.path));
+        const additions: QrDecodeEntry[] = validFiles
+          .filter((info) => !seen.has(info.path))
+          .map((info) => ({
+            path: info.path,
+            size: info.size,
+            fromClipboard,
+          }));
+        return {
+          ...curr,
+          items: additions.length > 0 ? [...curr.items, ...additions] : curr.items,
+        };
+      });
+    },
+    [pushToast],
+  );
+
+  const removeQrDecodeFile = useCallback((targetPath: string) => {
+    const found = qrDecodeStateRef.current.items.find((item) => item.path === targetPath);
+    if (found?.fromClipboard) {
+      void cleanupClipboardImageTemp(found.path);
+    }
+    setQrDecodeState((curr) => ({
+      ...curr,
+      items: curr.items.filter((item) => item.path !== targetPath),
+    }));
+  }, []);
+
+  const clearQrDecodeFiles = useCallback(() => {
+    for (const item of qrDecodeStateRef.current.items) {
+      if (item.fromClipboard) {
+        void cleanupClipboardImageTemp(item.path);
+      }
+    }
+    setQrDecodeState((curr) => ({ ...curr, items: [] }));
+  }, []);
+
+  const handoffQrTextToStudio = useCallback(
+    (text: string) => {
+      setQrDecodeState((curr) => ({
+        ...curr,
+        activeTab: "studio",
+        seedText: text,
+      }));
+      setActivePage("qr-code");
+      pushToast("info", "已将解码内容填入二维码美化台");
+    },
+    [pushToast],
+  );
+
+  const handoffImageToRedact = useCallback(
+    (sourcePath: string, sourceSize: number | null, fromClipboard: boolean) => {
+      if (!sourcePath) {
+        return;
+      }
+      const prev = imageRedactStateRef.current;
+      if (prev.sourcePath && prev.sourcePath !== sourcePath) {
+        cleanupUnreferencedClipboardTemp(
+          prev.sourcePath,
+          prev.fromClipboard,
+          imageOcrStateRef.current.sourcePath,
+        );
+      }
+      setImageRedactState((curr) => ({
+        ...curr,
+        sourcePath,
+        sourceSize,
+        fromClipboard,
+      }));
+      setActivePage("image-redact");
+    },
+    [cleanupUnreferencedClipboardTemp],
+  );
+
+  const addVideoMergePaths = useCallback(
+    async (incomingPaths: string[]) => {
+      if (incomingPaths.length === 0) {
+        return;
+      }
+      const shallow = await measurePaths(incomingPaths, false);
+      const validFiles = shallow.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "所选路径不存在或为文件夹（视频拼接仅接受视频文件）");
+        return;
+      }
+
+      // 复用已完成体检的同路径缓存，支持同一视频反复添加多遍而无需重复跑 ffprobe
+      const cachedByPath = new Map<string, { info: MediaInfoReport | null; error: string }>();
+      for (const existing of videoMergeItemsRef.current) {
+        if (!existing.inspecting && !cachedByPath.has(existing.path)) {
+          cachedByPath.set(existing.path, {
+            info: existing.info,
+            error: existing.error,
+          });
+        }
+      }
+
+      const freshEntries: VideoMergeItem[] = [];
+      const pathsToProbe = new Map<string, string[]>();
+      for (const fileInfo of validFiles) {
+        videoMergeItemSeqRef.current += 1;
+        const nextId = `vmerge-${videoMergeItemSeqRef.current}`;
+        const cached = cachedByPath.get(fileInfo.path);
+        if (cached) {
+          freshEntries.push({
+            id: nextId,
+            path: fileInfo.path,
+            size: fileInfo.size,
+            inspecting: false,
+            info: cached.info,
+            error: cached.error,
+          });
+        } else {
+          freshEntries.push({
+            id: nextId,
+            path: fileInfo.path,
+            size: fileInfo.size,
+            inspecting: true,
+            info: null,
+            error: "",
+          });
+          const bucket = pathsToProbe.get(fileInfo.path) ?? [];
+          bucket.push(nextId);
+          pathsToProbe.set(fileInfo.path, bucket);
+        }
+      }
+
+      setVideoMergeState((prev) => ({
+        ...prev,
+        items: [...prev.items, ...freshEntries],
+      }));
+
+      await Promise.all(
+        [...pathsToProbe.entries()].map(async ([targetPath, itemIds]) => {
+          const idSet = new Set(itemIds);
+          try {
+            const reply = await runBriefCommand(["media", "info", targetPath]);
+            const report = reply.exit_code === 0 ? parseMediaInfoReport(reply.data) : null;
+            const errorText =
+              reply.exit_code !== 0
+                ? reply.error_info?.trim() || "无法识别的媒体文件，或文件已损坏"
+                : !report?.video
+                  ? "该文件不含视频画面流，无法参与视频拼接"
+                  : "";
+            setVideoMergeState((prev) => ({
+              ...prev,
+              items: prev.items.map((item) =>
+                idSet.has(item.id)
+                  ? {
+                      ...item,
+                      inspecting: false,
+                      info: errorText ? null : report,
+                      error: errorText,
+                    }
+                  : item,
+              ),
+            }));
+          } catch (error) {
+            setVideoMergeState((prev) => ({
+              ...prev,
+              items: prev.items.map((item) =>
+                idSet.has(item.id)
+                  ? {
+                      ...item,
+                      inspecting: false,
+                      info: null,
+                      error: String(error),
+                    }
+                  : item,
+              ),
+            }));
+          }
+        }),
+      );
+    },
+    [pushToast],
+  );
+
+  const duplicateVideoMergeItem = useCallback((targetId: string) => {
+    setVideoMergeState((prev) => {
+      const idx = prev.items.findIndex((item) => item.id === targetId);
+      if (idx < 0) {
+        return prev;
+      }
+      const source = prev.items[idx];
+      videoMergeItemSeqRef.current += 1;
+      const cloned: VideoMergeItem = {
+        ...source,
+        id: `vmerge-${videoMergeItemSeqRef.current}`,
+      };
+      const nextItems = [...prev.items];
+      nextItems.splice(idx + 1, 0, cloned);
+      return { ...prev, items: nextItems };
+    });
+  }, []);
+
+  const addAudioMergePaths = useCallback(
+    async (incomingPaths: string[]) => {
+      if (incomingPaths.length === 0) {
+        return;
+      }
+      const shallow = await measurePaths(incomingPaths, false);
+      const validFiles = shallow.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "所选路径不存在或为文件夹（音频拼接仅接受音频或视频文件）");
+        return;
+      }
+
+      const cachedByPath = new Map<string, { info: MediaInfoReport | null; error: string }>();
+      for (const existing of audioMergeItemsRef.current) {
+        if (!existing.inspecting && !cachedByPath.has(existing.path)) {
+          cachedByPath.set(existing.path, {
+            info: existing.info,
+            error: existing.error,
+          });
+        }
+      }
+
+      const freshEntries: AudioMergeItem[] = [];
+      const pathsToProbe = new Map<string, string[]>();
+      for (const fileInfo of validFiles) {
+        audioMergeItemSeqRef.current += 1;
+        const nextId = `amerge-${audioMergeItemSeqRef.current}`;
+        const cached = cachedByPath.get(fileInfo.path);
+        if (cached) {
+          freshEntries.push({
+            id: nextId,
+            path: fileInfo.path,
+            size: fileInfo.size,
+            inspecting: false,
+            info: cached.info,
+            error: cached.error,
+          });
+        } else {
+          freshEntries.push({
+            id: nextId,
+            path: fileInfo.path,
+            size: fileInfo.size,
+            inspecting: true,
+            info: null,
+            error: "",
+          });
+          const bucket = pathsToProbe.get(fileInfo.path) ?? [];
+          bucket.push(nextId);
+          pathsToProbe.set(fileInfo.path, bucket);
+        }
+      }
+
+      const supportedMergeAudioExts = new Set<AudioFormatExt>(
+        AUDIO_FORMAT_OPTIONS.filter((opt) => opt.value !== ".amr").map((opt) => opt.value),
+      );
+      const firstExt = extractFileExtension(validFiles[0].path).toLowerCase() as AudioFormatExt;
+
+      setAudioMergeState((prev) => {
+        const autoExt =
+          prev.items.length === 0 && !prev.formatTouched
+            ? supportedMergeAudioExts.has(firstExt)
+              ? firstExt
+              : ".mp3"
+            : prev.targetExt;
+        return {
+          ...prev,
+          targetExt: autoExt,
+          items: [...prev.items, ...freshEntries],
+        };
+      });
+
+      await Promise.all(
+        [...pathsToProbe.entries()].map(async ([targetPath, itemIds]) => {
+          const idSet = new Set(itemIds);
+          try {
+            const reply = await runBriefCommand(["audio", "info", targetPath]);
+            const report = reply.exit_code === 0 ? parseMediaInfoReport(reply.data) : null;
+            const errorText =
+              reply.exit_code !== 0
+                ? reply.error_info?.trim() || "无法识别的媒体文件，或文件已损坏"
+                : !report?.audio
+                  ? "该文件不含音轨，无法参与音频拼接"
+                  : "";
+            setAudioMergeState((prev) => ({
+              ...prev,
+              items: prev.items.map((item) =>
+                idSet.has(item.id)
+                  ? {
+                      ...item,
+                      inspecting: false,
+                      info: errorText ? null : report,
+                      error: errorText,
+                    }
+                  : item,
+              ),
+            }));
+          } catch (error) {
+            setAudioMergeState((prev) => ({
+              ...prev,
+              items: prev.items.map((item) =>
+                idSet.has(item.id)
+                  ? {
+                      ...item,
+                      inspecting: false,
+                      info: null,
+                      error: String(error),
+                    }
+                  : item,
+              ),
+            }));
+          }
+        }),
+      );
+    },
+    [pushToast],
+  );
+
+  const duplicateAudioMergeItem = useCallback((targetId: string) => {
+    setAudioMergeState((prev) => {
+      const idx = prev.items.findIndex((item) => item.id === targetId);
+      if (idx < 0) {
+        return prev;
+      }
+      const source = prev.items[idx];
+      audioMergeItemSeqRef.current += 1;
+      const cloned: AudioMergeItem = {
+        ...source,
+        id: `amerge-${audioMergeItemSeqRef.current}`,
+      };
+      const nextItems = [...prev.items];
+      nextItems.splice(idx + 1, 0, cloned);
+      return { ...prev, items: nextItems };
+    });
+  }, []);
+
   const addPdfMergePaths = useCallback(
     async (incomingPaths: string[]) => {
       if (incomingPaths.length === 0) {
@@ -2569,29 +3721,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
 
+      const existingSet = new Set(pdfMergeStateRef.current.items.map((item) => item.path));
       const addedPaths: string[] = [];
-      setPdfMergeState((prev) => {
-        const existingSet = new Set(prev.items.map((item) => item.path));
-        const fresh: PdfMergeItem[] = [];
-        for (const info of validFiles) {
-          if (existingSet.has(info.path)) {
-            continue;
-          }
-          existingSet.add(info.path);
-          addedPaths.push(info.path);
-          fresh.push({
-            path: info.path,
-            size: info.size,
-            pageCount: null,
-            paperLabel: "",
-            inspecting: true,
-            error: "",
-          });
+      const fresh: PdfMergeItem[] = [];
+      for (const info of validFiles) {
+        if (existingSet.has(info.path)) {
+          continue;
         }
-        if (fresh.length === 0) {
+        existingSet.add(info.path);
+        addedPaths.push(info.path);
+        fresh.push({
+          path: info.path,
+          size: info.size,
+          pageCount: null,
+          paperLabel: "",
+          inspecting: true,
+          error: "",
+        });
+      }
+      if (fresh.length === 0) {
+        return;
+      }
+      setPdfMergeState((prev) => {
+        const seen = new Set(prev.items.map((item) => item.path));
+        const toAdd = fresh.filter((item) => !seen.has(item.path));
+        if (toAdd.length === 0) {
           return prev;
         }
-        return { ...prev, items: [...prev.items, ...fresh] };
+        return { ...prev, items: [...prev.items, ...toAdd] };
       });
 
       // 并行体检每份新加入的 PDF（回填页数与纸型）
@@ -2818,17 +3975,204 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const infos = await measurePaths([cleaned[0]], false);
       const info = infos[0];
       if (info?.is_dir) {
-        pushToast("warning", "请选择电子书或文本文档文件");
+        pushToast("warning", "请选择电子书、漫画或文本文档文件");
         return;
       }
       const ext = extractFileExtension(cleaned[0]).toLowerCase();
-      const suggestedTarget = ext === ".epub" ? ".txt" : ".epub";
+      const isComic = [".cbz", ".cbr", ".cb7", ".cbt"].includes(ext);
+      const suggestedTarget: EbookTargetExt = isComic
+        ? ".pdf"
+        : ext === ".epub"
+          ? ".txt"
+          : ".epub";
       setEbookState((prev) => ({
         ...prev,
         sourcePath: cleaned[0],
         sourceSize: info?.size ?? null,
         targetExt: suggestedTarget,
       }));
+    },
+    [pushToast],
+  );
+
+  const selectOfficeDataFile = useCallback(
+    async (incomingPaths: string[]) => {
+      const cleaned = incomingPaths.map((item) => item.trim()).filter(Boolean);
+      if (cleaned.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(cleaned, false);
+      const validFiles = infos.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "请选择有效的表格或办公文档文件");
+        return;
+      }
+      if (validFiles.length > 1) {
+        pushToast("info", "当前功能一次处理单份文档，已载入首个文件");
+      }
+      const chosen = validFiles[0];
+      const ext = extractFileExtension(chosen.path).toLowerCase();
+      const macroExts = new Set([".docm", ".dotm", ".xlsm", ".xltm", ".pptm", ".ppsm", ".potm"]);
+      const sheetExts = new Set([".xlsx", ".xltx", ".xls", ".et", ".ods", ".csv", ".tsv", ".json"]);
+      setOfficeDataState((prev) => {
+        if (ext === ".ofd") {
+          return {
+            ...prev,
+            subMode: "extract",
+            sourcePath: chosen.path,
+            sourceSize: chosen.size,
+            extractTargetExt: ".txt",
+            previewText: "",
+          };
+        }
+        if (macroExts.has(ext)) {
+          return {
+            ...prev,
+            subMode: "clean",
+            sourcePath: chosen.path,
+            sourceSize: chosen.size,
+            previewText: "",
+          };
+        }
+        if (sheetExts.has(ext)) {
+          return {
+            ...prev,
+            subMode: "sheet",
+            sourcePath: chosen.path,
+            sourceSize: chosen.size,
+            sheetTargetExt: ext === ".xlsx" ? ".csv" : ".xlsx",
+            previewText: "",
+          };
+        }
+        return {
+          ...prev,
+          subMode: prev.subMode === "clean" ? "extract" : prev.subMode,
+          sourcePath: chosen.path,
+          sourceSize: chosen.size,
+          previewText: "",
+        };
+      });
+    },
+    [pushToast],
+  );
+
+  const addDocImagesPaths = useCallback(
+    async (incomingPaths: string[]) => {
+      const cleaned = incomingPaths.map((item) => item.trim()).filter(Boolean);
+      if (cleaned.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(cleaned, false);
+      const validFiles = infos.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "请拖入有效的 PDF 或 Office 文档");
+        return;
+      }
+      setDocImagesState((prev) => {
+        const seen = new Set(prev.entries.map((entry) => entry.path));
+        const additions: TrackedEntry[] = validFiles
+          .filter((info) => !seen.has(info.path))
+          .map((info) => ({
+            path: info.path,
+            isDir: false,
+            size: info.size,
+            sizing: false,
+          }));
+        return additions.length > 0 ? { ...prev, entries: [...prev.entries, ...additions] } : prev;
+      });
+    },
+    [pushToast],
+  );
+
+  const addFontToolPaths = useCallback(
+    async (incomingPaths: string[]) => {
+      const cleaned = incomingPaths.map((item) => item.trim()).filter(Boolean);
+      if (cleaned.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(cleaned, false);
+      const validFiles = infos.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "请拖入有效的字体文件（.ttf / .otf / .woff / .woff2 / .ttc / .otc）");
+        return;
+      }
+      setFontToolState((prev) => {
+        const seen = new Set(prev.entries.map((entry) => entry.path));
+        const additions: TrackedEntry[] = validFiles
+          .filter((info) => !seen.has(info.path))
+          .map((info) => ({
+            path: info.path,
+            isDir: false,
+            size: info.size,
+            sizing: false,
+          }));
+        return additions.length > 0 ? { ...prev, entries: [...prev.entries, ...additions] } : prev;
+      });
+    },
+    [pushToast],
+  );
+
+  const selectFontSingleFile = useCallback(
+    async (slot: "subset" | "split", incomingPaths: string[]) => {
+      const cleaned = incomingPaths.map((item) => item.trim()).filter(Boolean);
+      if (cleaned.length === 0) {
+        return;
+      }
+      const infos = await measurePaths([cleaned[0]], false);
+      const picked = infos.find((info) => info.exists && !info.is_dir);
+      if (!picked) {
+        pushToast("warning", "请拖入有效的字体文件（.ttf / .otf / .woff / .woff2 / .ttc / .otc）");
+        return;
+      }
+      setFontToolState((prev) =>
+        slot === "subset"
+          ? { ...prev, subsetPath: picked.path, subsetSize: picked.size }
+          : { ...prev, splitPath: picked.path, splitSize: picked.size },
+      );
+    },
+    [pushToast],
+  );
+
+  const addSubtitleConvertPaths = useCallback(
+    async (incomingPaths: string[]) => {
+      const cleaned = incomingPaths.map((item) => item.trim()).filter(Boolean);
+      if (cleaned.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(cleaned, false);
+      const validFiles = infos.filter((info) => info.exists && !info.is_dir);
+      if (validFiles.length === 0) {
+        pushToast("warning", "请拖入有效的字幕或歌词文件（.srt / .ass / .vtt / .lrc）");
+        return;
+      }
+      setSubtitleConvertState((prev) => {
+        const seen = new Set(prev.entries.map((entry) => entry.path));
+        const additions: TrackedEntry[] = validFiles
+          .filter((info) => !seen.has(info.path))
+          .map((info) => ({
+            path: info.path,
+            isDir: false,
+            size: info.size,
+            sizing: false,
+          }));
+        if (additions.length === 0) {
+          return prev;
+        }
+        let nextTarget = prev.targetExt;
+        if (prev.entries.length === 0) {
+          const firstExt = extractFileExtension(additions[0].path).toLowerCase();
+          if (firstExt === ".srt") {
+            nextTarget = ".ass";
+          } else {
+            nextTarget = ".srt";
+          }
+        }
+        return {
+          ...prev,
+          entries: [...prev.entries, ...additions],
+          targetExt: nextTarget,
+        };
+      });
     },
     [pushToast],
   );
@@ -2852,6 +4196,33 @@ export function AppProvider({ children }: { children: ReactNode }) {
           if (!seen.has(p)) {
             seen.add(p);
             merged.push(p);
+          }
+        }
+        return { ...prev, paths: merged };
+      });
+    },
+    [pushToast],
+  );
+
+  const addFileMetaPaths = useCallback(
+    async (paths: string[]) => {
+      const cleaned = paths.map((item) => item.trim()).filter(Boolean);
+      if (cleaned.length === 0) {
+        return;
+      }
+      const infos = await measurePaths(cleaned, false);
+      const validPaths = infos.filter((info) => info.exists).map((info) => info.path);
+      if (validPaths.length === 0) {
+        pushToast("warning", "所选文件或文件夹不存在");
+        return;
+      }
+      setFileMetaState((prev) => {
+        const seen = new Set(prev.paths);
+        const merged = [...prev.paths];
+        for (const validPath of validPaths) {
+          if (!seen.has(validPath)) {
+            seen.add(validPath);
+            merged.push(validPath);
           }
         }
         return { ...prev, paths: merged };
@@ -3072,28 +4443,34 @@ export function AppProvider({ children }: { children: ReactNode }) {
         pushToast("warning", specificError || "所选路径不存在或无法读取");
         return;
       }
+      const baseEntries = mode === "replace" ? [] : homeEntriesRef.current;
+      const existingSet = new Set(baseEntries.map((entry) => entry.path));
       const addedDirs: string[] = [];
-      setHomeEntries((prev) => {
-        const base = mode === "replace" ? [] : prev;
-        const existingSet = new Set(base.map((entry) => entry.path));
-        const nextEntries: TrackedEntry[] = [];
-        for (const info of valid) {
-          if (existingSet.has(info.path)) {
-            continue;
-          }
-          existingSet.add(info.path);
-          if (info.is_dir) {
-            addedDirs.push(info.path);
-          }
-          nextEntries.push({
-            path: info.path,
-            isDir: info.is_dir,
-            size: info.is_dir ? null : info.size,
-            sizing: info.is_dir,
-          });
+      const nextEntries: TrackedEntry[] = [];
+      for (const info of valid) {
+        if (existingSet.has(info.path)) {
+          continue;
         }
-        return mode === "replace" ? nextEntries : [...base, ...nextEntries];
-      });
+        existingSet.add(info.path);
+        if (info.is_dir) {
+          addedDirs.push(info.path);
+        }
+        nextEntries.push({
+          path: info.path,
+          isDir: info.is_dir,
+          size: info.is_dir ? null : info.size,
+          sizing: info.is_dir,
+        });
+      }
+      if (mode === "replace") {
+        setHomeEntries(nextEntries);
+      } else if (nextEntries.length > 0) {
+        setHomeEntries((prev) => {
+          const seen = new Set(prev.map((entry) => entry.path));
+          const toAdd = nextEntries.filter((entry) => !seen.has(entry.path));
+          return toAdd.length > 0 ? [...prev, ...toAdd] : prev;
+        });
+      }
 
       if (addedDirs.length > 0) {
         const deepInfos = await measurePaths(addedDirs, true);
@@ -3147,6 +4524,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           inspecting: false,
           inspect: null,
         }));
+      } else if (targetPage === "video-merge") {
+        await addVideoMergePaths(paths);
+      } else if (targetPage === "audio-merge") {
+        await addAudioMergePaths(paths);
       } else if (
         targetPage === "media" ||
         targetPage === "audio" ||
@@ -3154,6 +4535,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         isAudioToolKey(targetPage)
       ) {
         await selectSingleFileForPage(targetPage, paths);
+      } else if (targetPage === "subtitle-convert") {
+        await addSubtitleConvertPaths(paths);
+      } else if (targetPage === "image-livephoto") {
+        await selectLivePhotoInput(paths);
+      } else if (targetPage === "image-ocr") {
+        await selectImageOcrFile(paths);
+      } else if (targetPage === "image-redact") {
+        await selectImageRedactFile(paths);
       } else if (targetPage === "image" || isImageToolKey(targetPage)) {
         await addImagePathsForTool(targetPage, paths);
       } else if (targetPage === "pdf-merge") {
@@ -3185,10 +4574,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }));
       } else if (targetPage === "office" || targetPage === "office-upgrade") {
         await selectOfficeFile(targetPage === "office" ? "to-pdf" : "upgrade", paths);
+      } else if (targetPage === "office-data") {
+        await selectOfficeDataFile(paths);
+      } else if (targetPage === "doc-images") {
+        await addDocImagesPaths(paths);
       } else if (targetPage === "ebook") {
         await selectEbookFile(paths);
       } else if (targetPage === "rename") {
         await addRenamePaths(paths);
+      } else if (targetPage === "file-meta") {
+        await addFileMetaPaths(paths);
+      } else if (targetPage === "font-tool") {
+        await addFontToolPaths(paths);
+      } else if (targetPage === "font-subset") {
+        await selectFontSingleFile("subset", paths);
+      } else if (targetPage === "font-split") {
+        await selectFontSingleFile("split", paths);
       } else if (targetPage === "encrypt" || targetPage === "decrypt") {
         await dropPathsForCipher(targetPage, paths);
       } else if (targetPage === "base64") {
@@ -3206,13 +4607,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
       addCompressPaths,
       addBurnPaths,
       selectArchiveBrowsePaths,
+      addVideoMergePaths,
+      addAudioMergePaths,
       selectSingleFileForPage,
       addImagePathsForTool,
+      selectLivePhotoInput,
+      selectImageOcrFile,
+      selectImageRedactFile,
       addPdfMergePaths,
       loadPdfEditSource,
       selectOfficeFile,
+      selectOfficeDataFile,
+      addDocImagesPaths,
       selectEbookFile,
       addRenamePaths,
+      addFileMetaPaths,
+      addFontToolPaths,
+      selectFontSingleFile,
+      addSubtitleConvertPaths,
       dropPathsForCipher,
       selectBase64File,
       selectHashManifest,
@@ -3272,6 +4684,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setVideoStudioState,
       videoToolSlots,
       setVideoToolSlots,
+      videoMergeState,
+      setVideoMergeState,
+      addVideoMergePaths,
+      duplicateVideoMergeItem,
+      audioMergeState,
+      setAudioMergeState,
+      addAudioMergePaths,
+      duplicateAudioMergeItem,
       audioStudioState,
       setAudioStudioState,
       audioToolSlots,
@@ -3280,6 +4700,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setImageStudioState,
       imageToolSlots,
       setImageToolSlots,
+      livePhotoMakeState,
+      setLivePhotoMakeState,
+      selectLivePhotoInput,
+      imageOcrState,
+      setImageOcrState,
+      selectImageOcrFile,
+      clearImageOcrFile,
+      imageRedactState,
+      setImageRedactState,
+      selectImageRedactFile,
+      clearImageRedactFile,
+      handoffImageToRedact,
       imageNewState,
       setImageNewState,
       selectSingleFileForPage,
@@ -3295,6 +4727,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setOfficeState,
       selectOfficeFile,
       detectOfficeEngines,
+      officeDataState,
+      setOfficeDataState,
+      selectOfficeDataFile,
+      docImagesState,
+      setDocImagesState,
+      addDocImagesPaths,
       pdfToolsState,
       setPdfToolsState,
       ebookState,
@@ -3303,6 +4741,22 @@ export function AppProvider({ children }: { children: ReactNode }) {
       renameState,
       setRenameState,
       addRenamePaths,
+      fileMetaState,
+      setFileMetaState,
+      addFileMetaPaths,
+      fontToolState,
+      setFontToolState,
+      addFontToolPaths,
+      selectFontSingleFile,
+      qrDecodeState,
+      setQrDecodeState,
+      addQrDecodeFiles,
+      removeQrDecodeFile,
+      clearQrDecodeFiles,
+      handoffQrTextToStudio,
+      subtitleConvertState,
+      setSubtitleConvertState,
+      addSubtitleConvertPaths,
       keysState,
       setKeysState,
       encryptState,
@@ -3367,10 +4821,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
       addBurnPaths,
       videoStudioState,
       videoToolSlots,
+      videoMergeState,
+      addVideoMergePaths,
+      duplicateVideoMergeItem,
+      audioMergeState,
+      addAudioMergePaths,
+      duplicateAudioMergeItem,
       audioStudioState,
       audioToolSlots,
       imageStudioState,
       imageToolSlots,
+      livePhotoMakeState,
+      selectLivePhotoInput,
+      imageOcrState,
+      selectImageOcrFile,
+      clearImageOcrFile,
+      imageRedactState,
+      selectImageRedactFile,
+      clearImageRedactFile,
+      handoffImageToRedact,
       imageNewState,
       selectSingleFileForPage,
       addImageStudioPaths,
@@ -3382,11 +4851,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
       officeState,
       selectOfficeFile,
       detectOfficeEngines,
+      officeDataState,
+      selectOfficeDataFile,
+      docImagesState,
+      addDocImagesPaths,
       pdfToolsState,
       ebookState,
       selectEbookFile,
       renameState,
       addRenamePaths,
+      fileMetaState,
+      addFileMetaPaths,
+      fontToolState,
+      addFontToolPaths,
+      selectFontSingleFile,
+      qrDecodeState,
+      addQrDecodeFiles,
+      removeQrDecodeFile,
+      clearQrDecodeFiles,
+      handoffQrTextToStudio,
+      subtitleConvertState,
+      addSubtitleConvertPaths,
       keysState,
       encryptState,
       decryptState,

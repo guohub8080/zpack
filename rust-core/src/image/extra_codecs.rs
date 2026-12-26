@@ -22,6 +22,11 @@ pub(crate) enum ExtraInputFormat {
     Ico,
     Tga,
     Pcx,
+    Icns,
+    Qoi,
+    Psd,
+    Svg,
+    PeIcon,
 }
 
 impl ExtraInputFormat {
@@ -30,12 +35,33 @@ impl ExtraInputFormat {
             ExtraInputFormat::Ico => "ico",
             ExtraInputFormat::Tga => "tga",
             ExtraInputFormat::Pcx => "pcx",
+            ExtraInputFormat::Icns => "icns",
+            ExtraInputFormat::Qoi => "qoi",
+            ExtraInputFormat::Psd => "psd",
+            ExtraInputFormat::Svg => "svg",
+            ExtraInputFormat::PeIcon => "pe-icon",
         }
     }
 }
 
-/// 按魔数与路径扩展名识别 ICO / TGA / PCX（不抢占标准六格式）
+/// 按魔数与路径扩展名识别 ICO / TGA / PCX / ICNS / QOI / PSD / SVG / PE(EXE/DLL)（不抢占标准六格式）
 pub(crate) fn sniff_extra(head: &[u8], path: &str) -> Option<ExtraInputFormat> {
+    if head.starts_with(b"icns") && head.len() >= 8 {
+        return Some(ExtraInputFormat::Icns);
+    }
+    if head.starts_with(b"qoif") && head.len() >= 14 {
+        return Some(ExtraInputFormat::Qoi);
+    }
+    if head.starts_with(b"8BPS") && head.len() >= 26 {
+        return Some(ExtraInputFormat::Psd);
+    }
+    let ext = crate::contract::gopath::ext(path).to_ascii_lowercase();
+    if super::svg::looks_like_svg(head, path) {
+        return Some(ExtraInputFormat::Svg);
+    }
+    if head.starts_with(b"MZ") && matches!(ext.as_str(), ".exe" | ".dll" | ".mun" | ".ocx") {
+        return Some(ExtraInputFormat::PeIcon);
+    }
     if head.len() >= 6
         && head[0] == 0
         && head[1] == 0
@@ -53,7 +79,6 @@ pub(crate) fn sniff_extra(head: &[u8], path: &str) -> Option<ExtraInputFormat> {
     {
         return Some(ExtraInputFormat::Pcx);
     }
-    let ext = crate::contract::gopath::ext(path).to_ascii_lowercase();
     if ext == ".tga" && looks_like_tga_header(head) {
         return Some(ExtraInputFormat::Tga);
     }
@@ -62,6 +87,15 @@ pub(crate) fn sniff_extra(head: &[u8], path: &str) -> Option<ExtraInputFormat> {
     }
     if ext == ".pcx" {
         return Some(ExtraInputFormat::Pcx);
+    }
+    if ext == ".icns" {
+        return Some(ExtraInputFormat::Icns);
+    }
+    if ext == ".qoi" {
+        return Some(ExtraInputFormat::Qoi);
+    }
+    if ext == ".psd" || ext == ".psb" {
+        return Some(ExtraInputFormat::Psd);
     }
     None
 }
@@ -91,6 +125,11 @@ pub(crate) fn read_extra_header(
         ExtraInputFormat::Ico => read_ico_header(bytes),
         ExtraInputFormat::Tga => read_tga_header(bytes),
         ExtraInputFormat::Pcx => read_pcx_header(bytes),
+        ExtraInputFormat::Icns => super::design_formats::read_icns_header(bytes),
+        ExtraInputFormat::Qoi => super::design_formats::read_qoi_header(bytes),
+        ExtraInputFormat::Psd => super::design_formats::read_psd_header(bytes),
+        ExtraInputFormat::Svg => super::svg::read_svg_header(bytes),
+        ExtraInputFormat::PeIcon => super::design_formats::read_pe_icon_header(bytes),
     }
 }
 
@@ -103,6 +142,11 @@ pub(crate) fn decode_extra(
         ExtraInputFormat::Ico => decode_ico(bytes),
         ExtraInputFormat::Tga => decode_tga(bytes),
         ExtraInputFormat::Pcx => decode_pcx(bytes),
+        ExtraInputFormat::Icns => super::design_formats::decode_icns(bytes),
+        ExtraInputFormat::Qoi => super::design_formats::decode_qoi(bytes),
+        ExtraInputFormat::Psd => super::design_formats::decode_psd(bytes),
+        ExtraInputFormat::Svg => super::svg::decode_svg(bytes),
+        ExtraInputFormat::PeIcon => super::design_formats::decode_pe_icon(bytes),
     }
 }
 

@@ -328,10 +328,24 @@ Simply type zpack help [path to command] for full details."#,
 pub static EXTRA_COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         path: r#"ebook"#,
-        short: r#"电子书格式互转（内置纯 Rust txt/md/html ↔ epub；装有 Calibre 时支持 mobi/azw3）"#,
+        short: r#"电子书与漫画格式互转（纯内置 txt/md/html/fb2/mobi/azw3/cbz/cbr ↔ epub/pdf）"#,
         long: None,
         usage_line: r#"zpack ebook <convert|detect> [参数] [flags]"#,
         flag_lines: &[r#"  -h, --help   help for ebook"#],
+    },
+    CommandSpec {
+        path: r#"font"#,
+        short: r#"字体互转（TTF/OTF ↔ WOFF/WOFF2）、子集化+自动 CSS、网页分包与 TTC/OTC 拆包"#,
+        long: None,
+        usage_line: r#"zpack font <convert|subset|split|info> [参数] | font <输入> <输出> [flags]"#,
+        flag_lines: &[r#"  -h, --help   help for font"#],
+    },
+    CommandSpec {
+        path: r#"qr"#,
+        short: r#"二维码离线生成、矩阵编码、多图多码解码与 A4 拼版打印 PDF（纯 Rust 零依赖）"#,
+        long: None,
+        usage_line: r#"zpack qr <encode|matrix|decode|sheet> [参数] [flags]"#,
+        flag_lines: &[r#"  -h, --help   help for qr"#],
     },
     CommandSpec {
         path: r#"rename"#,
@@ -339,6 +353,13 @@ pub static EXTRA_COMMANDS: &[CommandSpec] = &[
         long: None,
         usage_line: r#"zpack rename <文件...> [规则旗标] [--dry-run] [flags]"#,
         flag_lines: &[r#"  -h, --help   help for rename"#],
+    },
+    CommandSpec {
+        path: r#"subtitle"#,
+        short: r#"独立字幕与歌词互转（srt/ass/ssa/vtt/lrc/txt 互转、GBK 乱码修复与时间轴平移）"#,
+        long: None,
+        usage_line: r#"zpack subtitle <输入> <输出> [--offset-ms ±毫秒] [flags]"#,
+        flag_lines: &[r#"  -h, --help   help for subtitle"#],
     },
 ];
 

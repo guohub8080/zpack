@@ -116,20 +116,34 @@ pub(crate) fn format_name(format: ImageFormat) -> &'static str {
     }
 }
 
-/// 输出格式的规范名：小写，`jpeg` 归成 `jpg`、`tif` 归成 `tiff`
+/// 输出格式的规范名：小写，`jpeg` 归成 `jpg`、`tif` 归成 `tiff`、`heif` 归成 `heic`
 pub(crate) fn normalize_format(format: &str) -> String {
     match format.to_lowercase().as_str() {
         "jpeg" => "jpg".to_string(),
         "tif" => "tiff".to_string(),
+        "heif" => "heic".to_string(),
         other => other.to_string(),
     }
 }
 
-/// 输出格式认不认（`tif` 是 `tiff` 的别名；含 `ico` / `tga` / `pcx` / `avif`）
+/// 输出格式认不认（`tif` 是 `tiff` 的别名；含 `ico / icns / qoi / tga / pcx / avif / heic / apng`）
 pub(crate) fn is_supported_output(format: &str) -> bool {
     matches!(
         normalize_format(format).as_str(),
-        "jpg" | "png" | "gif" | "bmp" | "tiff" | "webp" | "ico" | "tga" | "pcx" | "avif"
+        "jpg"
+            | "png"
+            | "gif"
+            | "bmp"
+            | "tiff"
+            | "webp"
+            | "ico"
+            | "icns"
+            | "qoi"
+            | "tga"
+            | "pcx"
+            | "avif"
+            | "heic"
+            | "apng"
     )
 }
 
@@ -431,6 +445,18 @@ pub(crate) fn encode_image_for_output(
     if label == "pcx" {
         return extra_codecs::encode_pcx(pixels);
     }
+    if label == "icns" {
+        return super::design_formats::encode_icns(pixels);
+    }
+    if label == "qoi" {
+        return super::design_formats::encode_qoi(pixels);
+    }
+    if label == "apng" {
+        return super::design_formats::encode_apng_single(pixels);
+    }
+    if label == "heic" {
+        return super::heic_write::encode_heic(pixels, quality);
+    }
     if label == "avif" {
         if !super::libav::ffmpeg_available() {
             return Err(EngineError::Message(
@@ -533,7 +559,7 @@ fn encode_ico(pixels: &RgbaImage) -> Result<Vec<u8>, EngineError> {
         .filter(|size| *size <= max_src)
         .collect();
     if target_sizes.is_empty() {
-        target_sizes.push(max_src.min(ICO_MAX_SIDE).max(16));
+        target_sizes.push(max_src.clamp(16, ICO_MAX_SIDE));
     }
 
     let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(target_sizes.len());
@@ -581,8 +607,8 @@ fn encode_ico(pixels: &RgbaImage) -> Result<Vec<u8>, EngineError> {
     Ok(output)
 }
 
-/// 等比居中适配到 `side × side` 透明正方形画布（ICO 帧用）
-fn fit_square_rgba(pixels: &RgbaImage, side: u32) -> RgbaImage {
+/// 等比居中适配到 `side × side` 透明正方形画布（ICO / ICNS 帧用）
+pub(crate) fn fit_square_rgba(pixels: &RgbaImage, side: u32) -> RgbaImage {
     let (src_width, src_height) = pixels.dimensions();
     if src_width == side && src_height == side {
         return pixels.clone();

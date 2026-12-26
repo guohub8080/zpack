@@ -45,25 +45,69 @@ export type ImageFormatExt =
   | ".jpg"
   | ".webp"
   | ".avif"
+  | ".heic"
   | ".bmp"
   | ".tiff"
   | ".gif"
+  | ".apng"
   | ".ico"
+  | ".icns"
+  | ".qoi"
   | ".tga"
   | ".pcx";
 
 /** 视频硬件加速策略（对应 `--hwaccel`） */
-export type VideoHwAccelMode = "off" | "auto" | "nvenc" | "qsv" | "amf" | "videotoolbox" | "mf";
+export type VideoHwAccelMode =
+  | "off"
+  | "auto"
+  | "nvenc"
+  | "qsv"
+  | "amf"
+  | "videotoolbox"
+  | "mf"
+  | "vaapi";
 
-export const VIDEO_HWACCEL_OPTIONS: { value: VideoHwAccelMode; label: string }[] = [
-  { value: "off", label: "CPU 软编（画质最稳）" },
-  { value: "auto", label: "自动探测 GPU 硬编" },
-  { value: "nvenc", label: "NVIDIA NVENC" },
-  { value: "qsv", label: "Intel QSV" },
-  { value: "amf", label: "AMD AMF" },
-  { value: "videotoolbox", label: "Apple VideoToolbox" },
-  { value: "mf", label: "Windows Media Foundation" },
-];
+/** 将引擎 `media hwaccel` 探测出的编码器家族枚举映射为紧凑中文选项名 */
+export function formatHwAccelFamilyLabel(family: string): string {
+  switch (family.trim().toLowerCase()) {
+    case "nvenc":
+      return "NVIDIA 硬编 (NVENC)";
+    case "qsv":
+      return "Intel 硬编 (QSV)";
+    case "amf":
+      return "AMD 硬编 (AMF)";
+    case "videotoolbox":
+      return "Apple 硬编 (VideoToolbox)";
+    case "mf":
+      return "Windows 硬编 (MF)";
+    case "vaapi":
+      return "Linux 硬编 (VA-API)";
+    default:
+      return family.toUpperCase();
+  }
+}
+
+/** 按当前实际选中的硬件加速策略返回单行动态简短提示（随选项即时切换，不堆砌） */
+export function describeHwAccelModeHint(mode: VideoHwAccelMode): string {
+  switch (mode) {
+    case "off":
+      return "同体积画质更细腻";
+    case "auto":
+      return "自动调用显卡提速";
+    case "nvenc":
+      return "NVIDIA 显卡加速";
+    case "qsv":
+      return "Intel 显卡加速";
+    case "amf":
+      return "AMD 显卡加速";
+    case "videotoolbox":
+      return "Apple 媒体引擎加速";
+    case "mf":
+      return "系统媒体引擎加速";
+    case "vaapi":
+      return "VA-API 硬件加速";
+  }
+}
 
 /** 九宫格水印位置（图片与视频共用；图片额外支持平铺 `tile`） */
 export type WatermarkPosition =
@@ -87,8 +131,17 @@ export const WATERMARK_POSITION_OPTIONS: { value: WatermarkPosition; label: stri
   { value: "tile", label: "全图平铺" },
 ];
 
-/** 视频目标体积模式（none = 不压缩尽量无损直拷） */
-export type VideoTargetMode = "none" | "50%" | "100MB" | "25MB" | "custom";
+/** 视频编码与体积控制模式（互斥三选一：自动画质/直拷、恒定画质 CRF、限定目标体积） */
+export type VideoRateControlMode = "auto" | "crf" | "target";
+
+export const VIDEO_RATE_CONTROL_OPTIONS: { value: VideoRateControlMode; label: string }[] = [
+  { value: "auto", label: "自动画质" },
+  { value: "crf", label: "按画质 (CRF)" },
+  { value: "target", label: "限定体积" },
+];
+
+/** 视频限定目标体积档位（仅在 `rateControl === "target"` 时生效） */
+export type VideoTargetMode = "50%" | "25MB" | "100MB" | "custom";
 
 /** 视频分辨率适配档位（对应 `--screen`） */
 export type VideoScreenPreset = "" | "2160p" | "1440p" | "1080p" | "720p" | "480p" | "360p";
@@ -219,24 +272,57 @@ export const VIDEO_SCENE_PRESETS: VideoScenePresetSpec[] = [
   },
 ];
 
-/** 视频体积压缩档位（含不压缩直转） */
+/** 视频限定目标体积快捷档位 */
 export const VIDEO_TARGET_MODE_OPTIONS: { value: VideoTargetMode; label: string }[] = [
-  { value: "none", label: "不压缩" },
-  { value: "50%", label: "50%" },
-  { value: "100MB", label: "100MB" },
-  { value: "25MB", label: "25MB" },
+  { value: "50%", label: "原大小 50%" },
+  { value: "25MB", label: "≤ 25MB" },
+  { value: "100MB", label: "≤ 100MB" },
   { value: "custom", label: "自定义" },
 ];
 
+/** 视频画面尺寸上限框（与引擎 `directives::SCREEN_BOXES` 完全同源） */
+const VIDEO_SCREEN_BOXES: Record<Exclude<VideoScreenPreset, "">, [number, number]> = {
+  "2160p": [3840, 2160],
+  "1440p": [2560, 1440],
+  "1080p": [1920, 1080],
+  "720p": [1280, 720],
+  "480p": [854, 480],
+  "360p": [640, 360],
+};
+
+/** 按引擎同源规则（只缩不放、保持长宽比、偶数像素对齐）预估缩放后的宽高；无需缩放返回 `null` */
+export function fitVideoScreenBox(
+  sourceWidth: number,
+  sourceHeight: number,
+  screen: VideoScreenPreset,
+): { width: number; height: number } | null {
+  if (!screen || sourceWidth <= 0 || sourceHeight <= 0) {
+    return null;
+  }
+  const [boxWidth, boxHeight] = VIDEO_SCREEN_BOXES[screen];
+  if (sourceWidth <= boxWidth && sourceHeight <= boxHeight) {
+    return null;
+  }
+  const ratio = Math.min(boxWidth / sourceWidth, boxHeight / sourceHeight);
+  const rawW = Math.floor(sourceWidth * ratio + 0.5);
+  const rawH = Math.floor(sourceHeight * ratio + 0.5);
+  const evenW = rawW % 2 === 1 ? rawW - 1 : rawW;
+  const evenH = rawH % 2 === 1 ? rawH - 1 : rawH;
+  if (evenW < 2 || evenH < 2) {
+    return null;
+  }
+  return { width: evenW, height: evenH };
+}
+
 /** 视频分辨率选项（对应 `--screen`） */
 export const VIDEO_SCREEN_OPTIONS: { value: VideoScreenPreset; label: string; hint?: string }[] = [
-  { value: "", label: "保持原分辨率" },
+  { value: "", label: "保持原画面尺寸" },
   { value: "2160p", label: "2160p", hint: "4K" },
   { value: "1440p", label: "1440p", hint: "2K" },
   { value: "1080p", label: "1080p", hint: "全高清" },
   { value: "720p", label: "720p", hint: "高清" },
   { value: "480p", label: "480p", hint: "标清" },
-  { value: "360p", label: "360p", hint: "省流量" },
+  { value: "360p", label: "360p", hint: "省流" },
 ];
 
 /** 视频编码器选项（对应 `--codec`） */
@@ -350,6 +436,14 @@ export function formatAudioChannels(channels: number): string {
   }
   return `${channels} 声道`;
 }
+
+export type VideoBakeOptionMode = "metadata" | "pixels";
+
+/** 全站视频工具统一的「烘焙选项」下拉配置（消除静默触发独立烘焙任务的误触入口） */
+export const VIDEO_BAKE_MODE_OPTIONS: { value: VideoBakeOptionMode; label: string }[] = [
+  { value: "metadata", label: "不烘焙，速度快，但旧播放器兼容性一般" },
+  { value: "pixels", label: "烘焙，重编码，兼容所有播放器" },
+];
 
 /** 可烘焙显示元数据种类的人类可读标签 */
 export function describeBakeableKind(kind: string, info?: MediaInfoReport | null): string {
@@ -542,17 +636,21 @@ export const IMAGE_FORMAT_OPTIONS: { value: ImageFormatExt; label: string }[] = 
   { value: ".jpg", label: "JPG" },
   { value: ".webp", label: "WebP" },
   { value: ".avif", label: "AVIF" },
+  { value: ".heic", label: "HEIC" },
+  { value: ".apng", label: "APNG（高清动图）" },
+  { value: ".gif", label: "GIF" },
+  { value: ".ico", label: "ICO（Windows 图标）" },
+  { value: ".icns", label: "ICNS（macOS 图标）" },
+  { value: ".qoi", label: "QOI（极速无损）" },
   { value: ".bmp", label: "BMP" },
   { value: ".tiff", label: "TIFF" },
-  { value: ".gif", label: "GIF" },
-  { value: ".ico", label: "ICO" },
   { value: ".tga", label: "TGA" },
   { value: ".pcx", label: "PCX" },
 ];
 
 /** 判断图片输出格式是否支持按画质滑杆有损压缩 */
 export function imageFormatSupportsQuality(ext: ImageFormatExt): boolean {
-  return ext === ".jpg" || ext === ".webp" || ext === ".avif";
+  return ext === ".jpg" || ext === ".webp" || ext === ".avif" || ext === ".heic";
 }
 
 /** 判断图片输出格式是否支持按目标体积二分压缩 */
@@ -585,22 +683,22 @@ export const IMAGE_STRATEGY_SPECS: {
   {
     value: "size-first",
     label: "先缩尺寸",
-    hint: "画质维持视觉无损档，优先缩小分辨率；仍超标时再降画质兜底",
+    hint: "优先缩分辨率，超标再降画质",
   },
   {
     value: "size-only",
     label: "只缩尺寸",
-    hint: "画质绝不降低，仅缩小分辨率；缩至极限仍装不下则失败",
+    hint: "仅缩分辨率，不降画质",
   },
   {
     value: "quality-first",
     label: "先降画质",
-    hint: "优先保持原分辨率并逐档下调画质；仍超标时再缩小尺寸",
+    hint: "优先降画质，超标再缩分辨率",
   },
   {
     value: "quality-only",
     label: "只降画质",
-    hint: "分辨率绝不缩小，仅下调 JPEG 画质；降至最低仍装不下则失败",
+    hint: "仅降画质，保持原分辨率",
   },
 ];
 
@@ -699,7 +797,7 @@ export const NEW_IMAGE_COLOR_CHIPS: { value: string; label: string; swatch: stri
 ];
 
 /** 不支持透明通道的输出格式（与引擎 `newblank::format_loses_alpha` 一致） */
-const OPAQUE_ONLY_IMAGE_FORMATS = new Set<ImageFormatExt>([".jpg", ".bmp", ".gif", ".pcx"]);
+const OPAQUE_ONLY_IMAGE_FORMATS = new Set<ImageFormatExt>([".jpg", ".heic", ".bmp", ".gif", ".pcx"]);
 
 /** 判断图片输出格式是否支持透明通道 */
 export function imageFormatSupportsAlpha(ext: ImageFormatExt): boolean {
@@ -813,9 +911,9 @@ export function findMatchingCanvasPreset(
 /** 视频文件选择过滤器 */
 export const VIDEO_DIALOG_FILTERS: FileDialogFilter[] = [
   {
-    name: "视频文件",
+    name: "视频与本地分片清单",
     extensions: [
-      "mp4", "mkv", "mov", "webm", "avi", "flv", "m4v", "ts", "m2ts", "wmv", "mpg", "mpeg", "vob", "3gp", "3g2", "ogv", "swf",
+      "mp4", "mkv", "mov", "webm", "avi", "flv", "m4v", "ts", "m2ts", "m3u8", "wmv", "mpg", "mpeg", "vob", "3gp", "3g2", "ogv", "swf",
     ],
   },
 ];
@@ -831,23 +929,49 @@ export const AUDIO_OR_VIDEO_DIALOG_FILTERS: FileDialogFilter[] = [
   },
 ];
 
-/** 外挂字幕文件选择过滤器 */
+/** 外挂字幕与歌词文件选择过滤器 */
 export const SUBTITLE_DIALOG_FILTERS: FileDialogFilter[] = [
-  { name: "字幕文件", extensions: ["srt", "ass", "ssa", "vtt"] },
+  { name: "字幕与歌词文件", extensions: ["srt", "ass", "ssa", "vtt", "lrc"] },
 ];
 
 /** 图片文件选择过滤器 */
 export const IMAGE_DIALOG_FILTERS: FileDialogFilter[] = [
   {
-    name: "图片文件",
-    extensions: ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif", "gif", "ico", "tga", "pcx", "heic", "heif", "avif"],
+    name: "图片与设计文件",
+    extensions: [
+      "png",
+      "jpg",
+      "jpeg",
+      "webp",
+      "avif",
+      "heic",
+      "heif",
+      "svg",
+      "svgz",
+      "psd",
+      "psb",
+      "icns",
+      "qoi",
+      "apng",
+      "bmp",
+      "tiff",
+      "tif",
+      "gif",
+      "ico",
+      "tga",
+      "pcx",
+    ],
+  },
+  {
+    name: "程序内嵌图标 (.exe / .dll)",
+    extensions: ["exe", "dll"],
   },
 ];
 
 export const LIVEPHOTO_DIALOG_FILTERS: FileDialogFilter[] = [
   {
-    name: "HEIC / HEIF 实况照片",
-    extensions: ["heic", "heif"],
+    name: "实况与动态照片 (.heic / .jpg)",
+    extensions: ["heic", "heif", "jpg", "jpeg"],
   },
   {
     name: "全部图片",
@@ -867,6 +991,7 @@ const VIDEO_EXTENSION_SET = new Set<string>([
   ".wmv",
   ".ts",
   ".m2ts",
+  ".m3u8",
   ".mpg",
   ".mpeg",
 ]);
@@ -962,6 +1087,16 @@ export function detectPreviewMime(bytes: Uint8Array): string | null {
   }
   if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
     return "image/bmp";
+  }
+  const headLen = Math.min(bytes.length, 512);
+  if (headLen >= 5) {
+    const headText = new TextDecoder("utf-8", { fatal: false })
+      .decode(bytes.subarray(0, headLen))
+      .trimStart()
+      .toLowerCase();
+    if (headText.startsWith("<svg") || (headText.startsWith("<?xml") && headText.includes("<svg"))) {
+      return "image/svg+xml";
+    }
   }
   return null;
 }

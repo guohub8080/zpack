@@ -337,7 +337,11 @@ export function KeysPage() {
                       size="sm"
                       title="在文件夹中显示"
                       aria-label={`显示${item.badge}位置`}
-                      onClick={() => void revealPathInExplorer(item.path)}
+                      onClick={() =>
+                        void revealPathInExplorer(item.path).catch((error) =>
+                          pushToast("error", String(error)),
+                        )
+                      }
                     >
                       <FolderOpen className="h-3.5 w-3.5" />
                     </Button>
@@ -1065,7 +1069,11 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
                   size="sm"
                   title="在文件夹中显示"
                   aria-label="在文件夹中显示"
-                  onClick={() => void revealPathInExplorer(state.fileResult!.output)}
+                  onClick={() =>
+                    void revealPathInExplorer(state.fileResult!.output).catch((error) =>
+                      pushToast("error", String(error)),
+                    )
+                  }
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                 </Button>

@@ -13,7 +13,7 @@
 - **严禁往系统临时目录写持久文件**：探针、缓存、日志、临时工作树一律放仓库内已忽略的 `dev_temp/`；单元测试临时目录使用测试框架自带机制（如 `tempfile`）。
 - **先读工单再动手**：存在活跃工单时，Worker 只修改当前工单 `writable_paths` 内文件，严禁越界修改本文件与只读规格；多 Worker 并行必须使用 `dev_temp/worktrees/<id>` 独立分支。
 - **验收全绿才算完成**：每个命令或行为必须在 `verify/` 有对应门禁用例（正常路径 + 退化输入 + 退出码），全绿才算交付。
-- **依赖准入**：静态链接优先、单文件裸机可跑、体积预算 ≤500MB，**零新增非系统动态依赖**（macOS `otool -L` 不得挂 `/opt/homebrew` 或系统外路径；Windows import 表仅系统出厂 DLL）；注意静态库许可证合规。
+- **依赖准入与彻底告别外置**：所有发布平台（macOS / Windows / Linux）核心归档与媒体能力（官方 7-Zip / FFmpeg / FFprobe / libav）一律**静态直链内嵌进单文件 `zpack`**，单文件裸机可跑、体积预算 ≤500MB、**零新增非系统动态依赖**（macOS `otool -L` 不得挂 `/opt/homebrew` 或系统外路径；Windows import 表仅系统出厂 DLL）。**正式发布严禁依赖、随包附带或运行时释放外置 `ffmpeg` / `ffprobe` / `7z` 等独立可执行文件**（外置探测回退仅限尚未接通静态链接前的本地开发调试过渡，绝不得作为交付或打包方案）；注意静态库许可证合规。
 - **跨平台 OS 路径纪律**：宿主文件系统路径与 `file://` URI 一律使用标准库 / 成熟路径库（Rust `Path`/`PathBuf`、TS/Node `node:path` / `node:url` / `vite` `normalizePath`、Python `pathlib.Path`），严禁手写 `/` 拼接、`\` 正则替换或 `strip_prefix("file://")`（归档条目名与 HTTP 路由等协议逻辑路径除外）；由 `exdevai` `no-manual-path-concat` 提交前硬拦截。
 - **命名规范**：变量/函数全语义命名，禁单字母（循环下标 `idx` 例外）；常量 `SCREAMING_SNAKE_CASE` + 行上注释；固定应用名引用契约层 `APP_NAME`。
 
@@ -37,7 +37,7 @@
 - **输出契约（所有命令无例外，仅 `zpack ffmpeg` 透明代理除外）**：stdout 有且仅有一条最终输出（信封 `{"is_success":true,"data":{...}}` 或 `{"is_success":false,"error_info":"..."}`；失败路径 stdout 零字节绝不半截 JSON）；stderr 为过程日志；退出码 `0/1` 与 `is_success` 一致（判定类命令 `test` / `hash --expect` 失败亦带完整 `data`）；子命令 `--help`/`-h` 恒可用。
 - **分层铁律**：引擎层（`rust-core/`）不直接写 stdout、不 `process::exit`，错误一律返回、日志经回调注入；UI 与右键菜单通过 CLI 二进制契约驱动。
 - **静态产线与装机**：
-  - 静态 C/C++ 库（官方 7-Zip 与 ffmpeg/ffprobe/libav）统一落在 `build_cli/mac/prefix/lib/`，由 `rust-core/build.rs` 静态直链；完整版发布走 `bash build_cli/mac/build.sh`（产出 `bin/zpack` 并校验零 brew 动态依赖）。
+  - 静态 C/C++ 库（官方 7-Zip 与 ffmpeg/ffprobe/libav）按平台统一落在 `build_cli/<platform>/prefix/lib/`，由 `rust-core/build.rs` 全平台静态直链进单文件引擎，彻底告别外置独立可执行文件；macOS 完整版发布走 `bash build_cli/mac/build.sh`（产出 `bin/zpack` 并校验零 brew 动态依赖），Windows / Linux 正式发布同理须完成 FFmpeg/FFprobe 静态直链并校验零非系统动态库依赖。
   - 桌面壳为 **NSH 0.9（Rust 模式）+ `nsh-longbridge`**，跑 `zpack-gui` 无头测试前须先 `cargo build -p zpack`；macOS 打包安装走 `bash rust-gui/scripts/install-macos.sh`（产出并签名 `/Applications/zpack.app`，内嵌 `bin/zpack`）。
   - **macOS 装机产物禁止手工 `cp`**：已签名包内原地替换文件会破坏签名导致右键失效，刷新引擎必须走 `ui/right-click/macos/refresh-engine.sh`。
 

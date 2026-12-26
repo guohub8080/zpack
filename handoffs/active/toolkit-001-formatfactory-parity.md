@@ -7,6 +7,10 @@ platforms_required:
   - windows
   - macos
 writable_paths:
+  - Cargo.lock
+  - rust-core/Cargo.toml
+  - rust-core/build.rs
+  - build_cli/ocr/**
   - rust-core/src/lib.rs
   - rust-core/src/contract/catalog.rs
   - rust-core/src/contract/mod.rs

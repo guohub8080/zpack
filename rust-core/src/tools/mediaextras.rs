@@ -904,7 +904,7 @@ fn parse_delogo_box(spec: &str) -> Result<DelogoRegion, Outcome> {
     })
 }
 
-/// `media delogo <视频> [输出] (--box x,y,w,h[,from,to]... | --x N --y N --width W --height H [--from S] [--to E]) [--mode delogo|blur]`
+/// `media delogo <视频> [输出] (--box x,y,w,h[,from,to]... | --x N --y N --width W --height H [--from S] [--to E]) [--mode delogo|blur] [--blur-radius PX]`
 pub fn run_delogo(command_args: &[String], hooks: &Hooks) -> Outcome {
     let scanned = match scan(
         command_args,
@@ -915,6 +915,8 @@ pub fn run_delogo(command_args: &[String], hooks: &Hooks) -> Outcome {
             ("--width", "--width 缺少值"),
             ("--height", "--height 缺少值"),
             ("--mode", "--mode 缺少值（delogo|blur）"),
+            ("--blur-radius", "--blur-radius 缺少值（模糊像素半径，如 12）"),
+            ("--radius", "--radius 缺少值（模糊像素半径，如 12）"),
             ("--from", "--from 缺少值（秒）"),
             ("--start", "--start 缺少值（秒）"),
             ("--to", "--to 缺少值（秒）"),
@@ -929,7 +931,7 @@ pub fn run_delogo(command_args: &[String], hooks: &Hooks) -> Outcome {
     };
     if scanned.positional.is_empty() {
         return Outcome::error(
-            "用法: media delogo <视频> [输出] (--box x,y,w,h[,from,to] | --x N --y N --width W --height H) [--mode delogo|blur] [--from S] [--to E]",
+            "用法: media delogo <视频> [输出] (--box x,y,w,h[,from,to] | --x N --y N --width W --height H) [--mode delogo|blur] [--blur-radius PX] [--from S] [--to E]",
         );
     }
     let absolute_input = absolute(&scanned.positional[0]);
@@ -981,6 +983,17 @@ pub fn run_delogo(command_args: &[String], hooks: &Hooks) -> Outcome {
         "blur" | "mosaic" => DelogoMode::Blur,
         _ => DelogoMode::Delogo,
     };
+    let blur_radius = match scanned.last_of(&["--blur-radius", "--radius"]) {
+        Some(raw) => match raw.trim().parse::<u32>() {
+            Ok(px) if (1..=120).contains(&px) => Some(px),
+            _ => {
+                return Outcome::error(format!(
+                    "--blur-radius 需 1-120 的整数像素，收到: {raw}"
+                ));
+            }
+        },
+        None => None,
+    };
     let output_path = scanned
         .last_of(&["--output", "-o"])
         .or_else(|| scanned.positional.get(1).map(String::as_str))
@@ -996,6 +1009,7 @@ pub fn run_delogo(command_args: &[String], hooks: &Hooks) -> Outcome {
         &output_path,
         mode,
         &regions,
+        blur_radius,
         &engine_logger(hooks),
     ) {
         Ok(report) => Outcome::success_json(&report.to_json()),
@@ -1432,7 +1446,7 @@ pub fn run_filter(command_args: &[String], hooks: &Hooks) -> Outcome {
     }
 }
 
-/// `media metadata <媒体> [输出] [--title ...] [--artist ...] [--album ...] [--year ...] [--genre ...] [--comment ...] [--track ...] [--strip-all]`
+/// `media metadata <媒体> [输出] [--title ...] [--artist ...] [--album ...] [--year ...] [--genre ...] [--comment ...] [--track ...] [--encoder ...] [--strip-all]`
 pub fn run_metadata(command_args: &[String], hooks: &Hooks) -> Outcome {
     let scanned = match scan(
         command_args,
@@ -1444,6 +1458,7 @@ pub fn run_metadata(command_args: &[String], hooks: &Hooks) -> Outcome {
             ("--genre", "--genre 缺少值"),
             ("--comment", "--comment 缺少值"),
             ("--track", "--track 缺少值"),
+            ("--encoder", "--encoder 缺少值"),
             ("--output", "--output 缺少值"),
             ("-o", "--output 缺少值"),
         ],
@@ -1454,7 +1469,7 @@ pub fn run_metadata(command_args: &[String], hooks: &Hooks) -> Outcome {
     };
     if scanned.positional.is_empty() {
         return Outcome::error(
-            "用法: media metadata <媒体> [输出] [--title 标题] [--artist 作者] [--album 专辑] [--year 年份] [--genre 流派] [--comment 备注] [--track 曲号] [--strip-all]",
+            "用法: media metadata <媒体> [输出] [--title 标题] [--artist 作者] [--album 专辑] [--year 年份] [--genre 流派] [--comment 备注] [--track 曲号] [--encoder 编码工具] [--strip-all]",
         );
     }
     let absolute_input = absolute(&scanned.positional[0]);
@@ -1469,6 +1484,7 @@ pub fn run_metadata(command_args: &[String], hooks: &Hooks) -> Outcome {
         genre: scanned.last_of(&["--genre"]).map(str::to_string),
         comment: scanned.last_of(&["--comment"]).map(str::to_string),
         track: scanned.last_of(&["--track"]).map(str::to_string),
+        encoder: scanned.last_of(&["--encoder"]).map(str::to_string),
         strip_all: scanned.has("--strip-all"),
     };
     let output_path = scanned

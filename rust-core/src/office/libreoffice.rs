@@ -31,14 +31,14 @@ const PRODUCT_NAME: &str = "LibreOffice";
 
 /// 给了一个目录时，在里面找 soffice 的几个常见位置。
 /// Windows 上 `.com` 是控制台版（转换日志与报错都往标准输出写），排在 `.exe` 前面
-const SOFFICE_IN_DIRECTORY: [&str; 7] = [
-    "program/soffice.com",
-    "program/soffice.exe",
-    "program/soffice",
-    "Contents/MacOS/soffice",
-    "soffice.com",
-    "soffice.exe",
-    "bin/soffice",
+const SOFFICE_IN_DIRECTORY: [&[&str]; 7] = [
+    &["program", "soffice.com"],
+    &["program", "soffice.exe"],
+    &["program", "soffice"],
+    &["Contents", "MacOS", "soffice"],
+    &["soffice.com"],
+    &["soffice.exe"],
+    &["bin", "soffice"],
 ];
 
 /// PATH 上认的几个名字（Windows 的 soffice.com / soffice.exe，类 Unix 的 soffice）
@@ -125,18 +125,18 @@ pub(super) fn convert(
     input: &str,
     output: &str,
     request: &Request,
-    _log: Log<'_>,
+    log: Log<'_>,
 ) -> Result<(), String> {
     content::check_magic(input, request)?;
     let Some((program, soffice_args)) = install.command.split_first() else {
         return Err(missing_reason(None));
     };
-    let mut args: Vec<String> = soffice_args.to_vec();
 
-    // 隔离 profile：一次性的，用完即删
+    // 隔离 profile：一次性的，用完即删；预置只读无宏配置避免转换期间执行内嵌脚本或拉取外部链接
     let profile_dir = make_temp_dir("", "zpack-lo-profile-")
         .map_err(|mkdir_err| format!("无法建 LibreOffice 的临时 profile：{mkdir_err}"))?;
     let _profile_cleanup = RemoveTreeOnDrop::new(profile_dir.clone());
+    let _ = write_isolated_profile_defaults(&profile_dir);
 
     // 产物先落在输出目录下的一个私有目录里（同一个文件系统，改名是原子的）——soffice 给产物起的名字
     // 是 `<输入基名>.<扩展>`，直接往目标目录里写会盖掉源文件旁边已有的同名文件
@@ -145,24 +145,47 @@ pub(super) fn convert(
     let staging_text = path_text(&staging_dir);
     let _staging_cleanup = RemoveTreeOnDrop::new(staging_dir.clone());
 
-    args.extend([
-        "--headless".to_string(),
-        "--norestore".to_string(),
-        format!(
-            "-env:UserInstallation={}",
-            file_url(&path_text(&profile_dir))
-        ),
-        "--convert-to".to_string(),
-        request.target_format(),
-        "--outdir".to_string(),
-        staging_text.clone(),
-        input.to_string(),
-    ]);
-    let run_output = process::run(
-        Command::new(program).args(&args),
-        PRODUCT_NAME,
-        Some(SUITE_TIMEOUT),
-    )?;
+    let run_soffice = |input_arg: &str| {
+        let mut args: Vec<String> = soffice_args.to_vec();
+        args.extend([
+            "--headless".to_string(),
+            "--norestore".to_string(),
+            format!(
+                "-env:UserInstallation={}",
+                file_url(&path_text(&profile_dir))
+            ),
+            "--convert-to".to_string(),
+            request.target_format(),
+            "--outdir".to_string(),
+            staging_text.clone(),
+            input_arg.to_string(),
+        ]);
+        process::run(
+            Command::new(program).args(&args),
+            PRODUCT_NAME,
+            Some(SUITE_TIMEOUT),
+        )
+    };
+
+    let mut run_output = run_soffice(input)?;
+    let mut produced = if run_output.exit_code == 0 {
+        locate_produced(Path::new(&staging_text), input, request)
+    } else {
+        None
+    };
+
+    // 兼容部分在线文档工具导出的带 data-descriptor 未压缩 ZIP 条目的 OOXML/ODF：重打标准 ZIP 自动重试一次
+    if produced.is_none()
+        && let Some(repacked_input) = try_repack_zip_package(input, &profile_dir)
+    {
+        log("检测到 ZIP 包结构不被 LibreOffice 直接接受，正在重打包标准容器后重试".to_string());
+        let repacked_text = path_text(&repacked_input);
+        run_output = run_soffice(&repacked_text)?;
+        if run_output.exit_code == 0 {
+            produced = locate_produced(Path::new(&staging_text), &repacked_text, request);
+        }
+    }
+
     if run_output.exit_code != 0 {
         return Err(format!(
             "LibreOffice 转换失败（退出码 {}）：{}",
@@ -170,15 +193,77 @@ pub(super) fn convert(
             run_output.last_line()
         ));
     }
-    let produced = locate_produced(Path::new(&staging_text), input, request)
-        .ok_or_else(|| format!("LibreOffice 没有产出文件：{}", run_output.last_line()))?;
-    std::fs::rename(&produced, output).map_err(|rename_err| {
+    let final_produced =
+        produced.ok_or_else(|| format!("LibreOffice 没有产出文件：{}", run_output.last_line()))?;
+    std::fs::rename(&final_produced, output).map_err(|rename_err| {
         format!(
             "LibreOffice 产物归位失败: {}",
             gopath::go_path_error("rename", output, &rename_err)
         )
     })?;
     Ok(())
+}
+
+/// 在临时 profile 中写入禁用自动链接刷新的最小偏好配置
+fn write_isolated_profile_defaults(profile_dir: &Path) -> std::io::Result<()> {
+    let user_dir = profile_dir.join("user");
+    std::fs::create_dir_all(&user_dir)?;
+    let config_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema">
+  <item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+  <item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>0</value></prop></item>
+</oor:items>
+"#;
+    std::fs::write(user_dir.join("registrymodifications.xcu"), config_xml)
+}
+
+/// 将带 data-descriptor 的 OOXML / ODF 包重打包为标准 Deflate ZIP 以供 LibreOffice 重试
+fn try_repack_zip_package(input: &str, temp_root: &Path) -> Option<PathBuf> {
+    use std::io::{Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    let source_file = std::fs::File::open(input).ok()?;
+    let mut archive = ZipArchive::new(source_file).ok()?;
+    if archive.is_empty() {
+        return None;
+    }
+    let repack_dir = temp_root.join("repacked");
+    std::fs::create_dir_all(&repack_dir).ok()?;
+    let file_name = Path::new(input)
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("repacked.docx"));
+    let dest_path = repack_dir.join(file_name);
+    let out_file = std::fs::File::create(&dest_path).ok()?;
+    let mut writer = ZipWriter::new(out_file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let mut total_bytes = 0u64;
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx).ok()?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > super::xml_lite::MAX_PACKAGE_ENTRY_BYTES {
+            return None;
+        }
+        let name = String::from_utf8_lossy(entry.name_raw()).into_owned();
+        let mut buf = Vec::new();
+        entry
+            .take(super::xml_lite::MAX_PACKAGE_ENTRY_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        if total_bytes > super::xml_lite::MAX_PACKAGE_TOTAL_BYTES {
+            return None;
+        }
+        let opts = if name == "mimetype" { stored } else { deflated };
+        writer.start_file(&name, opts).ok()?;
+        writer.write_all(&buf).ok()?;
+    }
+    writer.finish().ok()?;
+    Some(dest_path)
 }
 
 /// 探测 LibreOffice 的启动命令（argv）——排最前的那一份；找不到时返回的文案就是对外的 error_info
@@ -231,8 +316,10 @@ fn command_at(text: &str) -> Option<Vec<String>> {
     if !std::fs::metadata(path).ok()?.is_dir() {
         return Some(vec![text.to_string()]);
     }
-    SOFFICE_IN_DIRECTORY.iter().find_map(|candidate| {
-        let binary = path.join(candidate);
+    SOFFICE_IN_DIRECTORY.iter().find_map(|segments| {
+        let binary = segments
+            .iter()
+            .fold(path.to_path_buf(), |acc, seg| acc.join(seg));
         is_file(&binary).then(|| vec![path_text(&binary)])
     })
 }

@@ -1,6 +1,6 @@
 import { useAtom, useAtomValue } from "jotai";
-import { ArrowLeftRight, Image as ImageIcon, Loader2 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeftRight, FolderOpen, Image as ImageIcon, Loader2 } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ImageCropPanel,
   ImageFilterPanel,
@@ -9,11 +9,13 @@ import {
   ImageResizePanel,
   ImageRotatePanel,
   ImageWatermarkPanel,
+  type ImagePreviewEffect,
 } from "@/components/image/ImageToolPanels";
 import { Button } from "@/components/ui/Button";
 import { ColorPicker } from "@/components/ui/ColorPicker";
 import { FileListCard } from "@/components/ui/FileListCard";
 import { FilePickActions } from "@/components/ui/FilePickActions";
+import { NumberField } from "@/components/ui/NumberField";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { Select } from "@/components/ui/Select";
@@ -24,10 +26,15 @@ import {
   SingleFileCard,
 } from "@/components/ui/SettingRow";
 import { Slider } from "@/components/ui/Slider";
-import { useApp, type ImageStudioEntry, type ImageToolKey } from "@/context/AppContext";
+import {
+  useApp,
+  type ImageStudioEntry,
+  type ImageToolKey,
+  type LivePhotoMakeFormat,
+  type LivePhotoWorkMode,
+} from "@/context/AppContext";
 import {
   computeBatchSuffixedOutputs,
-  computeMultiProfileOutputs,
   computeNewImageOutput,
   pickFiles,
   readImagePreviewBytes,
@@ -52,11 +59,13 @@ import {
   NEW_IMAGE_PPI_OPTIONS,
   NEW_IMAGE_PRESET_CATEGORIES,
   NEW_IMAGE_UNIT_OPTIONS,
+  VIDEO_DIALOG_FILTERS,
   buildNewImageSizeArg,
   computeCanvasPixels,
   convertDimensionValue,
   describeImageOrientation,
   detectPreviewMime,
+  extractFileExtension,
   findMatchingCanvasPreset,
   formatDimensionNumber,
   imageCompressExtension,
@@ -74,6 +83,7 @@ import {
   type NewImagePresetCategory,
   type NewImageUnit,
 } from "@/lib/mediaSpec";
+import { computeWatermarkOverlayPlacements } from "@/lib/watermarkCanvas";
 import {
   contentAlignAtom,
   DEFAULT_IMAGE_PREVIEW_HEIGHT,
@@ -118,28 +128,35 @@ interface ImageMeta {
 }
 
 /**
- * 纯内存可拖动缩放的图片预览画框：
+ * 纯内存可拖动缩放的图片预览画框（纯画面展示，框内不叠加角标或胶囊文字）：
  * - 通过原始二进制 IPC 直接在内存构造 Blob ObjectURL，全程不生成任何临时文件；
- * - 同步调用 `zpack image info` 展示真实像素尺寸与魔数格式（HEIC / TIFF 即使无法直绘也能报出精准尺寸）；
+ * - 支持实时旋转 / 镜像与目标尺寸缩放预览（90° 旋转自动重算画框适配，零裁切）；
  * - 支持拖底边调高、拖右边调宽、拖右下角同步调宽高，双击任意拖拽柄复位默认尺寸。
  */
-function ImagePreviewBox({
+export function ImagePreviewBox({
   path,
+  effect,
   onMetaLoaded,
 }: {
   path: string;
+  effect?: ImagePreviewEffect;
   onMetaLoaded?: (meta: ImageMeta | null) => void;
 }) {
   const [storedSize, setStoredSize] = useAtom(imagePreviewSizeAtom);
   const contentAlign = useAtomValue(contentAlignAtom);
+  const rawFilterId = useId();
+  const filterSvgId = `zpack-img-filter-${rawFilterId.replace(/:/g, "")}`;
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [meta, setMeta] = useState<ImageMeta | null>(null);
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number } | null>(null);
   const [draftSize, setDraftSize] = useState<{ width: number | null; height: number } | null>(null);
   const [activeAxis, setActiveAxis] = useState<ResizeAxis | null>(null);
 
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const latestDragSizeRef = useRef<{ width: number | null; height: number } | null>(null);
   const dragOriginRef = useRef<{
     axis: ResizeAxis;
@@ -155,6 +172,7 @@ function ImagePreviewBox({
   const boxHeight = draftSize ? draftSize.height : storedSize.height;
 
   useEffect(() => {
+    setNaturalSize(null);
     if (!path) {
       setObjectUrl(null);
       setMeta(null);
@@ -295,10 +313,296 @@ function ImagePreviewBox({
     setStoredSize({ width: null, height: DEFAULT_IMAGE_PREVIEW_HEIGHT });
   };
 
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) {
+      return;
+    }
+    const updateStage = () => {
+      const style = window.getComputedStyle(stageEl);
+      const padX =
+        (Number.parseFloat(style.paddingLeft) || 0) +
+        (Number.parseFloat(style.paddingRight) || 0);
+      const padY =
+        (Number.parseFloat(style.paddingTop) || 0) +
+        (Number.parseFloat(style.paddingBottom) || 0);
+      const nextW = Math.max(1, stageEl.clientWidth - padX);
+      const nextH = Math.max(1, stageEl.clientHeight - padY);
+      setStageSize((prev) =>
+        prev && Math.abs(prev.width - nextW) < 1 && Math.abs(prev.height - nextH) < 1
+          ? prev
+          : { width: nextW, height: nextH },
+      );
+    };
+    updateStage();
+    const observer = new ResizeObserver(updateStage);
+    observer.observe(stageEl);
+    return () => observer.disconnect();
+  }, []);
+
+  const previewLayout = (() => {
+    if (!effect || !naturalSize || !stageSize) {
+      return null;
+    }
+    const { width: origW, height: origH } = naturalSize;
+    const { width: availW, height: availH } = stageSize;
+    if (origW <= 0 || origH <= 0 || availW <= 0 || availH <= 0) {
+      return null;
+    }
+
+    if (effect.transformOp) {
+      let cssTransform = "";
+      let swapsAxes = false;
+      if (effect.transformOp === "rotate-right") {
+        cssTransform = "rotate(90deg)";
+        swapsAxes = true;
+      } else if (effect.transformOp === "rotate-left") {
+        cssTransform = "rotate(-90deg)";
+        swapsAxes = true;
+      } else if (effect.transformOp === "rotate-180") {
+        cssTransform = "rotate(180deg)";
+      } else if (effect.transformOp === "mirror") {
+        cssTransform = "scaleX(-1)";
+      } else if (effect.transformOp === "flip") {
+        cssTransform = "scaleY(-1)";
+      }
+      const effW = swapsAxes ? origH : origW;
+      const effH = swapsAxes ? origW : origH;
+      const fitScale = Math.min(availW / effW, availH / effH);
+      return {
+        widthPx: Math.max(1, origW * fitScale),
+        heightPx: Math.max(1, origH * fitScale),
+        cssTransform,
+        objectFill: false,
+        ghostBox: null as { widthPx: number; heightPx: number } | null,
+      };
+    }
+
+    if (effect.resize) {
+      const { targetWidthPx, targetHeightPx, fitMode } = effect.resize;
+      if (targetWidthPx <= 0 || targetHeightPx <= 0) {
+        return null;
+      }
+      let outW = origW;
+      let outH = origH;
+      if (fitMode === "exact") {
+        outW = Math.max(1, Math.round(targetWidthPx));
+        outH = Math.max(1, Math.round(targetHeightPx));
+      } else {
+        const scale = Math.min(targetWidthPx / origW, targetHeightPx / origH);
+        if (scale < 1) {
+          outW = Math.max(1, Math.floor(origW * scale));
+          outH = Math.max(1, Math.floor(origH * scale));
+        }
+      }
+      const baseScale = Math.min(availW / origW, availH / origH);
+      const origDisplayW = Math.max(1, origW * baseScale);
+      const origDisplayH = Math.max(1, origH * baseScale);
+      const outFitScale = Math.min(availW / outW, availH / outH);
+
+      let displayW: number;
+      let displayH: number;
+      let ghostBox: { widthPx: number; heightPx: number } | null = null;
+
+      if (outW <= origW && outH <= origH) {
+        displayW = outW * baseScale;
+        displayH = outH * baseScale;
+        // 极小目标尺寸时保持最低可辨识缩略图尺寸，同时维持真实宽高比
+        const minVisibleSide = Math.min(availW, availH) * 0.16;
+        const maxSide = Math.max(displayW, displayH);
+        if (maxSide > 0 && maxSide < minVisibleSide) {
+          const boost = Math.min(minVisibleSide / maxSide, outFitScale / baseScale);
+          displayW *= boost;
+          displayH *= boost;
+        }
+        if (displayW < origDisplayW - 2 || displayH < origDisplayH - 2) {
+          ghostBox = { widthPx: origDisplayW, heightPx: origDisplayH };
+        }
+      } else {
+        displayW = outW * outFitScale;
+        displayH = outH * outFitScale;
+      }
+
+      return {
+        widthPx: Math.max(1, displayW),
+        heightPx: Math.max(1, displayH),
+        cssTransform: "",
+        objectFill: fitMode === "exact",
+        ghostBox,
+      };
+    }
+
+    return null;
+  })();
+
+  const watermarkOverlay = useMemo(() => {
+    const wm = effect?.watermark;
+    if (!wm || !naturalSize || !stageSize) {
+      return null;
+    }
+    const { width: origW, height: origH } = naturalSize;
+    const { width: availW, height: availH } = stageSize;
+    if (origW <= 0 || origH <= 0 || availW <= 0 || availH <= 0) {
+      return null;
+    }
+    const fitScale = Math.min(availW / origW, availH / origH);
+    const placements = computeWatermarkOverlayPlacements({
+      baseW: origW,
+      baseH: origH,
+      overlayW: wm.overlayWidth,
+      overlayH: wm.overlayHeight,
+      position: wm.position,
+      scalePct: wm.scalePct,
+    });
+    return {
+      widthPx: Math.max(1, origW * fitScale),
+      heightPx: Math.max(1, origH * fitScale),
+      overlayUrl: wm.overlayUrl,
+      opacity: wm.opacityPct / 100,
+      placements,
+    };
+  }, [effect?.watermark, naturalSize, stageSize]);
+
+  const filterSpec = effect?.filter ?? null;
+  const hasActiveFilter = Boolean(
+    filterSpec &&
+      (filterSpec.grayscale ||
+        filterSpec.sepia ||
+        filterSpec.invert ||
+        filterSpec.brightness !== 0 ||
+        filterSpec.contrast !== 0 ||
+        filterSpec.saturation !== 0 ||
+        filterSpec.hue !== 0 ||
+        filterSpec.blur > 0 ||
+        filterSpec.sharpen > 0),
+  );
+  const previewDisplayScale =
+    naturalSize && stageSize && naturalSize.width > 0 && naturalSize.height > 0
+      ? Math.min(1, Math.min(stageSize.width / naturalSize.width, stageSize.height / naturalSize.height))
+      : 0.5;
+  const filterBrightIntercept = filterSpec
+    ? Number(((filterSpec.brightness * 1.28) / 255).toFixed(4))
+    : 0;
+  const filterContrastSlope = filterSpec
+    ? Number(Math.pow((100 + filterSpec.contrast) / 100, 2).toFixed(4))
+    : 1;
+  const filterContrastIntercept = Number((0.5 * (1 - filterContrastSlope)).toFixed(4));
+  const filterSatFactor = filterSpec
+    ? Number(Math.max(0, 1 + filterSpec.saturation / 100).toFixed(4))
+    : 1;
+  const filterBlurStdDev =
+    filterSpec && filterSpec.blur > 0
+      ? Number(Math.max(0.35, filterSpec.blur * previewDisplayScale).toFixed(2))
+      : 0;
+  const filterSharpenStdDev =
+    filterSpec && filterSpec.sharpen > 0
+      ? Number(Math.max(0.5, filterSpec.sharpen * Math.max(0.25, previewDisplayScale)).toFixed(2))
+      : 0;
+  const filterSharpenAmount =
+    filterSpec && filterSpec.sharpen > 0
+      ? Number((0.45 + filterSpec.sharpen * 0.22).toFixed(3))
+      : 0;
+
   const effectiveWidth = boxWidth ?? PREVIEW_DEFAULT_WIDTH;
 
   return (
     <div ref={wrapperRef} className="w-full">
+      {hasActiveFilter && filterSpec && (
+        <svg
+          aria-hidden="true"
+          width="0"
+          height="0"
+          className="pointer-events-none absolute overflow-hidden"
+        >
+          <defs>
+            <filter
+              id={filterSvgId}
+              colorInterpolationFilters="sRGB"
+              x="0%"
+              y="0%"
+              width="100%"
+              height="100%"
+            >
+              {filterSpec.brightness !== 0 && (
+                <feComponentTransfer>
+                  <feFuncR type="linear" slope="1" intercept={filterBrightIntercept} />
+                  <feFuncG type="linear" slope="1" intercept={filterBrightIntercept} />
+                  <feFuncB type="linear" slope="1" intercept={filterBrightIntercept} />
+                </feComponentTransfer>
+              )}
+              {filterSpec.contrast !== 0 && (
+                <feComponentTransfer>
+                  <feFuncR
+                    type="linear"
+                    slope={filterContrastSlope}
+                    intercept={filterContrastIntercept}
+                  />
+                  <feFuncG
+                    type="linear"
+                    slope={filterContrastSlope}
+                    intercept={filterContrastIntercept}
+                  />
+                  <feFuncB
+                    type="linear"
+                    slope={filterContrastSlope}
+                    intercept={filterContrastIntercept}
+                  />
+                </feComponentTransfer>
+              )}
+              {filterSpec.saturation !== 0 && (
+                <feColorMatrix type="saturate" values={String(filterSatFactor)} />
+              )}
+              {filterSpec.hue !== 0 && (
+                <feColorMatrix type="hueRotate" values={String(filterSpec.hue)} />
+              )}
+              {filterSpec.grayscale && (
+                <feColorMatrix
+                  type="matrix"
+                  values="0.2126 0.7152 0.0722 0 0  0.2126 0.7152 0.0722 0 0  0.2126 0.7152 0.0722 0 0  0 0 0 1 0"
+                />
+              )}
+              {filterSpec.sepia && (
+                <feColorMatrix
+                  type="matrix"
+                  values="0.393 0.769 0.189 0 0  0.349 0.686 0.168 0 0  0.272 0.534 0.131 0 0  0 0 0 1 0"
+                />
+              )}
+              {filterSpec.invert && (
+                <feComponentTransfer>
+                  <feFuncR type="table" tableValues="1 0" />
+                  <feFuncG type="table" tableValues="1 0" />
+                  <feFuncB type="table" tableValues="1 0" />
+                </feComponentTransfer>
+              )}
+              {filterBlurStdDev > 0 && (
+                <feGaussianBlur stdDeviation={filterBlurStdDev} edgeMode="duplicate" />
+              )}
+              {filterSharpenStdDev > 0 && (
+                <>
+                  <feOffset dx="0" dy="0" result="preSharpen" />
+                  <feGaussianBlur
+                    in="preSharpen"
+                    stdDeviation={filterSharpenStdDev}
+                    edgeMode="duplicate"
+                    result="sharpBlurred"
+                  />
+                  <feComposite
+                    in="preSharpen"
+                    in2="sharpBlurred"
+                    operator="arithmetic"
+                    k1="0"
+                    k2={Number((1 + filterSharpenAmount).toFixed(3))}
+                    k3={Number((-filterSharpenAmount).toFixed(3))}
+                    k4="0"
+                    result="sharpenedRgb"
+                  />
+                  <feComposite in="sharpenedRgb" in2="preSharpen" operator="in" />
+                </>
+              )}
+            </filter>
+          </defs>
+        </svg>
+      )}
       <div
         ref={boxRef}
         style={{
@@ -316,14 +620,101 @@ function ImagePreviewBox({
       >
         <div className="pointer-events-none absolute inset-0" style={CHECKERBOARD_STYLE} />
 
-        <div className="relative z-10 flex h-full w-full items-center justify-center p-3.5 pb-5">
+        <div
+          ref={stageRef}
+          className="relative z-10 flex h-full w-full items-center justify-center p-3.5 pb-5"
+        >
           {objectUrl ? (
-            <img
-              src={objectUrl}
-              alt={displayLeafName(path)}
-              draggable={false}
-              className="h-full w-full select-none rounded object-contain drop-shadow-[0_2px_8px_rgba(15,23,42,0.16)]"
-            />
+            watermarkOverlay ? (
+              <div
+                style={{
+                  width: `${watermarkOverlay.widthPx}px`,
+                  height: `${watermarkOverlay.heightPx}px`,
+                }}
+                className="relative shrink-0 overflow-hidden rounded drop-shadow-[0_2px_8px_rgba(15,23,42,0.16)]"
+              >
+                <img
+                  src={objectUrl}
+                  alt={displayLeafName(path)}
+                  draggable={false}
+                  onLoad={(event) => {
+                    const img = event.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      setNaturalSize((prev) =>
+                        prev && prev.width === img.naturalWidth && prev.height === img.naturalHeight
+                          ? prev
+                          : { width: img.naturalWidth, height: img.naturalHeight },
+                      );
+                    }
+                  }}
+                  className="pointer-events-none block h-full w-full object-fill select-none"
+                />
+                {watermarkOverlay.placements.map((placement, idx) => (
+                  <img
+                    key={`${idx}-${placement.leftPct.toFixed(2)}-${placement.topPct.toFixed(2)}`}
+                    src={watermarkOverlay.overlayUrl}
+                    alt=""
+                    aria-hidden="true"
+                    draggable={false}
+                    style={{
+                      left: `${placement.leftPct}%`,
+                      top: `${placement.topPct}%`,
+                      width: `${placement.widthPct}%`,
+                      height: `${placement.heightPct}%`,
+                      opacity: watermarkOverlay.opacity,
+                    }}
+                    className="pointer-events-none absolute block object-contain select-none"
+                  />
+                ))}
+              </div>
+            ) : (
+              <>
+                {previewLayout?.ghostBox && (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      width: `${previewLayout.ghostBox.widthPx}px`,
+                      height: `${previewLayout.ghostBox.heightPx}px`,
+                    }}
+                    className="pointer-events-none absolute rounded border border-dashed border-[var(--border-strong)]/70 transition-[width,height] duration-150"
+                  />
+                )}
+                <img
+                  src={objectUrl}
+                  alt={displayLeafName(path)}
+                  draggable={false}
+                  onLoad={(event) => {
+                    const img = event.currentTarget;
+                    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                      setNaturalSize((prev) =>
+                        prev && prev.width === img.naturalWidth && prev.height === img.naturalHeight
+                          ? prev
+                          : { width: img.naturalWidth, height: img.naturalHeight },
+                      );
+                    }
+                  }}
+                  style={{
+                    ...(previewLayout
+                      ? {
+                          width: `${previewLayout.widthPx}px`,
+                          height: `${previewLayout.heightPx}px`,
+                          transform: previewLayout.cssTransform || undefined,
+                        }
+                      : undefined),
+                    filter: hasActiveFilter ? `url(#${filterSvgId})` : undefined,
+                  }}
+                  className={cn(
+                    "select-none rounded drop-shadow-[0_2px_8px_rgba(15,23,42,0.16)]",
+                    previewLayout
+                      ? cn(
+                          "shrink-0 transition-[width,height,transform] duration-200 ease-out",
+                          previewLayout.objectFill ? "object-fill" : "object-contain",
+                        )
+                      : "h-full w-full object-contain",
+                  )}
+                />
+              </>
+            )
           ) : loading ? (
             <div className="flex items-center gap-2 text-[12.5px] text-[var(--muted-foreground)]">
               <Loader2 className="h-4 w-4 animate-spin text-[var(--primary)]" />
@@ -338,21 +729,6 @@ function ImagePreviewBox({
             </div>
           )}
         </div>
-
-        {/* 图片真实像素尺寸角标（右上角，避开底部与右下拖拽柄） */}
-        {meta && (
-          <div className="pointer-events-none absolute top-2.5 right-2.5 z-20 rounded-md border border-[var(--border)] bg-[var(--surface)]/92 px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--foreground)] shadow-sm backdrop-blur-sm tabular-nums">
-            {meta.width} × {meta.height}
-            {meta.format ? ` · ${meta.format.toUpperCase()}` : ""}
-          </div>
-        )}
-
-        {/* 拖拽缩放中显示的实时预览框尺寸提示 */}
-        {activeAxis && (
-          <div className="pointer-events-none absolute top-2.5 left-2.5 z-20 rounded-md bg-[var(--foreground)]/82 px-2 py-0.5 font-mono text-[11px] text-[var(--surface)] shadow-sm tabular-nums">
-            {Math.round(boxRef.current?.getBoundingClientRect().width ?? effectiveWidth)} × {boxHeight}
-          </div>
-        )}
 
         {/* 底部拖拽条：上下调整高度，双击复位 */}
         <div
@@ -459,7 +835,11 @@ function buildImageMetaBadge(entry: ImageStudioEntry): string | undefined {
     parts.push(orientText ? `EXIF ${orientText}（导出自动正向烘焙）` : `EXIF #${entry.orientation}`);
   }
   if (entry.isLivePhoto) {
-    parts.push("实况 · 含配对视频");
+    parts.push(
+      entry.livePhotoKind === "android-motion"
+        ? "安卓动态照片 · 内嵌视频"
+        : "苹果实况 · 含配对视频",
+    );
   }
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }
@@ -477,19 +857,28 @@ export function ImageStudioPage() {
     setImageStudioState,
     addImageStudioPaths,
     launchTask,
-    launchTaskPipeline,
     pushToast,
   } = useApp();
   const [defaultParentDir, setDefaultParentDir] = useState("");
   const [customError, setCustomError] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [keepExif, setKeepExif] = useState(false);
-  const [extraImageExts, setExtraImageExts] = useState<ImageFormatExt[]>([]);
+  const [svgToPdf, setSvgToPdf] = useState(false);
 
   const firstPath = imageStudioState.entries[0]?.path ?? "";
-  const isJpgOutput = imageStudioState.format === ".jpg";
-  const supportsQuality = imageFormatSupportsQuality(imageStudioState.format);
-  const supportsTargetSize = imageFormatSupportsTargetSize(imageStudioState.format);
+  const allSvgSources = useMemo(
+    () =>
+      imageStudioState.entries.length > 0 &&
+      imageStudioState.entries.every((item) =>
+        [".svg", ".svgz"].includes(extractFileExtension(item.path).toLowerCase()),
+      ),
+    [imageStudioState.entries],
+  );
+  const exportingSvgPdf = allSvgSources && svgToPdf;
+  const isJpgOutput = !exportingSvgPdf && imageStudioState.format === ".jpg";
+  const supportsQuality = !exportingSvgPdf && imageFormatSupportsQuality(imageStudioState.format);
+  const supportsTargetSize =
+    !exportingSvgPdf && imageFormatSupportsTargetSize(imageStudioState.format);
   const effectiveCompressMode: ImageCompressMode =
     imageStudioState.compressMode === "quality"
       ? supportsQuality
@@ -604,10 +993,6 @@ export function ImageStudioPage() {
     !customMissing &&
     !customError;
 
-  const activeStrategySpec =
-    IMAGE_STRATEGY_SPECS.find((item) => item.value === imageStudioState.strategy) ??
-    IMAGE_STRATEGY_SPECS[0];
-
   const handleStart = async () => {
     if (!canStart) {
       return;
@@ -616,7 +1001,9 @@ export function ImageStudioPage() {
     try {
       const entries = imageStudioState.entries;
       const sources = entries.map((item) => item.path);
-      const targetFormatExt = imageStudioState.format;
+      const targetFormatExt: ImageFormatExt | ".pdf" = exportingSvgPdf
+        ? ".pdf"
+        : imageStudioState.format;
       const suffixes = entries.map((entry) => {
         if (effectiveCompressMode === "none") {
           return targetFormatExt;
@@ -681,30 +1068,25 @@ export function ImageStudioPage() {
             (targetFormatExt === ".jpg" && entry.isJpeg === true) ||
             (targetFormatExt === ".webp" && entry.format.toLowerCase() === "webp");
           if (!sameFormatForCompress) {
-            // 源与目标格式不同时自动串联「先转目标格式 → 再二分压至目标体积」
-            await launchTaskPipeline({
+            // 源与目标格式不同时直接走单步 `image convert --target-size`，零中间 JPEG 二次劣化并保留真实源图体积
+            await launchTask({
               title: displayLeafName(entry.path),
               verb: "转换并压缩",
               summarizeKind: "image-compress",
-              steps: [
-                ["image", "convert", entry.path, outputPath, "--quality", "95", ...exifFlags],
-                [
-                  "image",
-                  "compress",
-                  outputPath,
-                  "--target-size",
-                  targetArg,
-                  "--priority",
-                  imageStudioState.strategy,
-                  "--output",
-                  outputPath,
-                  ...exifFlags,
-                ],
+              args: [
+                "image",
+                "convert",
+                entry.path,
+                outputPath,
+                "--target-size",
+                targetArg,
+                "--priority",
+                imageStudioState.strategy,
+                ...exifFlags,
               ],
               workingDir: folder,
               folder,
               product: outputPath,
-              partialOutput: outputPath,
             });
           } else {
             await launchTask({
@@ -729,31 +1111,6 @@ export function ImageStudioPage() {
             });
           }
         }
-
-        // 一源多格式同步导出
-        if (extraImageExts.length > 0) {
-          const extraOutputs = await computeMultiProfileOutputs(
-            entry.path,
-            extraImageExts,
-            imageStudioState.outDirOverride,
-          );
-          for (let extIdx = 0; extIdx < extraImageExts.length; extIdx += 1) {
-            const extraOut = extraOutputs[extIdx];
-            if (!extraOut) continue;
-            const extraFolder = await resolveParentDir(extraOut);
-            const extraExif = extraImageExts[extIdx] === ".jpg" && keepExif ? ["--keep-exif"] : [];
-            await launchTask({
-              title: `${displayLeafName(entry.path)} (${extraImageExts[extIdx].slice(1).toUpperCase()})`,
-              verb: "多格式导出",
-              summarizeKind: "image-convert",
-              args: ["image", "convert", entry.path, extraOut, ...extraExif],
-              workingDir: extraFolder,
-              folder: extraFolder,
-              product: extraOut,
-              navigateToTasks: false,
-            });
-          }
-        }
       }
     } finally {
       setSubmitting(false);
@@ -764,7 +1121,7 @@ export function ImageStudioPage() {
     return (
       <EmptyDropHero
         title="拖入图片转换格式或压缩体积"
-        description="支持单张/批量互转 PNG / JPG / WebP / AVIF / BMP / TIFF / GIF / ICO / TGA / PCX（可读 HEIC），支持动画 GIF 保留、有损 WebP/AVIF、EXIF 保留与一源多格式导出"
+        description="互转常见图片与图标格式，支持按画质或目标体积压缩"
         fileLabel="选择图片…"
         onPickFiles={handleBrowse}
       />
@@ -776,7 +1133,7 @@ export function ImageStudioPage() {
   const singleMetaBadge = singleEntry ? buildImageMetaBadge(singleEntry) : undefined;
   const rotatedBatchCount = imageStudioState.entries.filter((item) => item.orientation > 1).length;
   const count = imageStudioState.entries.length;
-  const formatUpper = imageStudioState.format.slice(1).toUpperCase();
+  const formatUpper = exportingSvgPdf ? "矢量 PDF" : imageStudioState.format.slice(1).toUpperCase();
 
   const ctaLabel = (() => {
     if (inspectingCount > 0) {
@@ -827,7 +1184,7 @@ export function ImageStudioPage() {
             <FileListCard entries={trackedEntries} onRemove={handleRemove} />
             {rotatedBatchCount > 0 && (
               <p className="mt-1.5 text-[11.5px] text-[var(--muted-foreground)]">
-                检测到 {rotatedBatchCount} 张图片带有 EXIF 方向旋转标记，导出时将自动烘焙为观看态正向像素
+                含 {rotatedBatchCount} 张旋转图，导出时自动正向烘焙
               </p>
             )}
           </div>
@@ -835,12 +1192,40 @@ export function ImageStudioPage() {
       </div>
 
       <div className={cn(columnClass, "mt-5 space-y-1")}>
-        <OpenSettingRow label="输出格式" hint="目标图片格式">
-          <SegmentedControl<ImageFormatExt>
+        <OpenSettingRow label="输出格式">
+          <Select<ImageFormatExt | ".pdf">
             ariaLabel="输出图片格式"
-            value={imageStudioState.format}
-            options={IMAGE_FORMAT_OPTIONS}
-            onChange={(format) => setImageStudioState((prev) => ({ ...prev, format }))}
+            value={exportingSvgPdf ? ".pdf" : imageStudioState.format}
+            options={[
+              ...IMAGE_FORMAT_OPTIONS.map((item) => {
+                const cap = imageFormatSupportsTargetSize(item.value)
+                  ? "可控画质/体积"
+                  : imageFormatSupportsQuality(item.value)
+                    ? "仅控画质"
+                    : "不支持压缩";
+                const label =
+                  item.label.includes("（") && item.label.endsWith("）")
+                    ? `${item.label.slice(0, -1)}，${cap}）`
+                    : `${item.label}（${cap}）`;
+                return {
+                  value: item.value as ImageFormatExt | ".pdf",
+                  label,
+                };
+              }),
+              ...(allSvgSources
+                ? [{ value: ".pdf" as const, label: "PDF（SVG 矢量直出）" }]
+                : []),
+            ]}
+            minMenuWidth={276}
+            className="w-[260px] max-w-full"
+            onChange={(nextFmt) => {
+              if (nextFmt === ".pdf") {
+                setSvgToPdf(true);
+              } else {
+                setSvgToPdf(false);
+                setImageStudioState((prev) => ({ ...prev, format: nextFmt }));
+              }
+            }}
           />
         </OpenSettingRow>
 
@@ -848,10 +1233,10 @@ export function ImageStudioPage() {
           label="压缩方式"
           hint={
             supportsTargetSize
-              ? `${formatUpper} 支持原画转换、控画质或控目标体积`
+              ? undefined
               : supportsQuality
-                ? `${formatUpper} 支持按画质调节压缩比`
-                : `${formatUpper} 为无损格式`
+                ? "仅控画质"
+                : "不支持压缩"
           }
         >
           <SegmentedControl<ImageCompressMode>
@@ -868,7 +1253,7 @@ export function ImageStudioPage() {
         </OpenSettingRow>
 
         {effectiveCompressMode === "quality" && (
-          <OpenSettingRow label="导出画质" hint="数值越高越清晰" alignTop>
+          <OpenSettingRow label="导出画质" hint="越高越清晰" alignTop>
             <div className="space-y-2">
               <div className="flex items-center gap-3">
                 <Slider
@@ -912,7 +1297,7 @@ export function ImageStudioPage() {
 
         {effectiveCompressMode === "target-size" && (
           <>
-            <OpenSettingRow label="目标体积" hint="压到多大以内" alignTop>
+            <OpenSettingRow label="目标体积" hint="体积上限" alignTop>
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <SegmentedControl<ImageTargetPreset>
@@ -941,65 +1326,35 @@ export function ImageStudioPage() {
               </div>
             </OpenSettingRow>
 
-            <OpenSettingRow label="压缩策略" hint="先权衡哪一项" alignTop>
-              <div className="space-y-1.5">
-                <SegmentedControl<ImageCompressStrategy>
-                  ariaLabel="压缩策略"
-                  value={imageStudioState.strategy}
-                  options={IMAGE_STRATEGY_SPECS.map((item) => ({
-                    value: item.value,
-                    label: item.label,
-                  }))}
-                  onChange={(strategy) => setImageStudioState((prev) => ({ ...prev, strategy }))}
-                />
-                <p className="text-[11.5px] leading-snug text-[var(--muted-foreground)]">
-                  {activeStrategySpec.hint}
-                </p>
-              </div>
+            <OpenSettingRow label="压缩策略" hint="优先取舍">
+              <Select<ImageCompressStrategy>
+                ariaLabel="压缩策略"
+                value={imageStudioState.strategy}
+                options={IMAGE_STRATEGY_SPECS.map((item) => ({
+                  value: item.value,
+                  label: item.hint,
+                }))}
+                minMenuWidth={280}
+                className="w-[280px] max-w-full"
+                onChange={(strategy) => setImageStudioState((prev) => ({ ...prev, strategy }))}
+              />
             </OpenSettingRow>
           </>
         )}
 
         {isJpgOutput && (
-          <OpenSettingRow label="拍摄元数据" hint="保留相机/时间/GPS EXIF，并自动校正方向防二次旋转">
+          <OpenSettingRow label="拍摄元数据" hint="相机与定位信息">
             <SegmentedControl<"strip" | "keep">
               ariaLabel="EXIF 保留策略"
               value={keepExif ? "keep" : "strip"}
               options={[
-                { value: "strip", label: "清除 EXIF（更隐私轻巧）" },
+                { value: "strip", label: "清除 EXIF" },
                 { value: "keep", label: "保留 EXIF" },
               ]}
               onChange={(mode) => setKeepExif(mode === "keep")}
             />
           </OpenSettingRow>
         )}
-
-        <OpenSettingRow label="一源多格式" hint="同步额外导出多种图片格式" alignTop>
-          <div className="flex flex-wrap gap-1.5">
-            {([".png", ".jpg", ".webp", ".avif", ".ico"] as ImageFormatExt[]).map((ext) => {
-              const active = extraImageExts.includes(ext);
-              return (
-                <button
-                  key={ext}
-                  type="button"
-                  onClick={() =>
-                    setExtraImageExts((prev) =>
-                      active ? prev.filter((item) => item !== ext) : [...prev, ext],
-                    )
-                  }
-                  className={cn(
-                    "h-7 cursor-pointer rounded-md border px-2.5 font-mono text-[11.5px] transition-colors",
-                    active
-                      ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_11%,var(--surface))] font-medium text-[var(--primary)]"
-                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:text-[var(--foreground)]",
-                  )}
-                >
-                  + {ext.slice(1).toUpperCase()}
-                </button>
-              );
-            })}
-          </div>
-        </OpenSettingRow>
 
         <OpenSettingRow label="输出位置" hint="默认源文件旁" alignTop>
           <OutputDirField
@@ -1018,7 +1373,7 @@ export function ImageStudioPage() {
           清空
         </Button>
         <Button variant="primary" size="lg" disabled={!canStart} onClick={() => void handleStart()}>
-          {extraImageExts.length > 0 ? `${ctaLabel} + ${extraImageExts.length} 格式` : ctaLabel}
+          {ctaLabel}
         </Button>
       </div>
     </div>
@@ -1047,13 +1402,21 @@ function StandaloneImageToolPage({
     defaultParentDir: string;
     onChangeOutDir: (dir: string) => void;
     onPickOutDir: () => void;
+    onChangePreviewEffect: (effect: ImagePreviewEffect | null) => void;
+    onRemoveEntry: (path: string) => void;
+    onMoveEntry: (fromIdx: number, toIdx: number) => void;
   }) => React.ReactNode;
 }) {
   const contentAlign = useAtomValue(contentAlignAtom);
   const { imageToolSlots, setImageToolSlots, addImagePathsForTool } = useApp();
   const slot = imageToolSlots[toolKey];
   const [defaultParentDir, setDefaultParentDir] = useState("");
+  const [previewEffect, setPreviewEffect] = useState<ImagePreviewEffect | null>(null);
   const firstPath = slot.entries[0]?.path ?? "";
+
+  useEffect(() => {
+    setPreviewEffect(null);
+  }, [toolKey]);
 
   useEffect(() => {
     if (!firstPath) {
@@ -1179,36 +1542,49 @@ function StandaloneImageToolPage({
         </div>
       </div>
 
-      <div className="mt-3 space-y-2.5">
-        {singleEntry ? (
-          <>
-            <ImagePreviewBox path={singleEntry.path} />
-            <div className={columnClass}>
-              <SingleFileCard
-                path={singleEntry.path}
-                sizeBytes={singleEntry.size}
-                metaBadge={singleMetaBadge}
-                onClear={handleClear}
-              />
-            </div>
-          </>
-        ) : (
-          <div className={columnClass}>
-            <FileListCard
-              entries={trackedEntries}
-              onRemove={handleRemove}
-              onMove={toolKey === "image-merge" ? handleMove : undefined}
-            />
-            {rotatedBatchCount > 0 && (
-              <p className="mt-1.5 text-[11.5px] text-[var(--muted-foreground)]">
-                检测到 {rotatedBatchCount} 张图片带有 EXIF 方向旋转标记，处理时将自动按观看态正向展开
-              </p>
-            )}
-          </div>
-        )}
-      </div>
+      {toolKey !== "image-merge" && (
+        <div className="mt-3 space-y-2.5">
+          {singleEntry ? (
+            <>
+              {toolKey !== "image-crop" && (
+                <ImagePreviewBox path={singleEntry.path} effect={previewEffect ?? undefined} />
+              )}
+              <div className={columnClass}>
+                <SingleFileCard
+                  path={singleEntry.path}
+                  sizeBytes={singleEntry.size}
+                  metaBadge={singleMetaBadge}
+                  onClear={handleClear}
+                />
+              </div>
+            </>
+          ) : (
+            <>
+              {(toolKey === "image-resize" ||
+                toolKey === "image-rotate" ||
+                toolKey === "image-watermark" ||
+                toolKey === "image-filter") &&
+                firstPath && (
+                  <ImagePreviewBox path={firstPath} effect={previewEffect ?? undefined} />
+                )}
+              <div className={columnClass}>
+                <FileListCard
+                  entries={trackedEntries}
+                  onRemove={handleRemove}
+                  onMove={undefined}
+                />
+                {rotatedBatchCount > 0 && (
+                  <p className="mt-1.5 text-[11.5px] text-[var(--muted-foreground)]">
+                    检测到 {rotatedBatchCount} 张图片带有 EXIF 方向旋转标记，处理时将自动按观看态正向展开
+                  </p>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
-      <div className={cn(columnClass, "mt-5")}>
+      <div className={cn(columnClass, toolKey === "image-merge" ? "mt-3" : "mt-5")}>
         {renderPanel({
           entries: slot.entries,
           outDirOverride: slot.outDirOverride,
@@ -1219,6 +1595,9 @@ function StandaloneImageToolPage({
               [toolKey]: { ...prev[toolKey], outDirOverride },
             })),
           onPickOutDir: handlePickOutDir,
+          onChangePreviewEffect: setPreviewEffect,
+          onRemoveEntry: handleRemove,
+          onMoveEntry: handleMove,
         })}
       </div>
     </div>
@@ -1231,7 +1610,7 @@ export function ImageResizePage() {
     <StandaloneImageToolPage
       toolKey="image-resize"
       emptyTitle="拖入图片调整尺寸"
-      emptyDescription="支持按像素或物理印刷单位（mm / cm / in + PPI）等比或强制精确缩放，自动保留动画 GIF"
+      emptyDescription="按像素或物理单位（mm / cm / in）批量缩放"
       renderPanel={(props) => <ImageResizePanel {...props} />}
     />
   );
@@ -1243,7 +1622,7 @@ export function ImageRotatePage() {
     <StandaloneImageToolPage
       toolKey="image-rotate"
       emptyTitle="拖入图片旋转或镜像翻转"
-      emptyDescription="支持批量左转 90°、右转 90°、倒置 180°、左右镜像与上下翻转"
+      emptyDescription="批量旋转 90° / 180° 或镜像翻转"
       renderPanel={(props) => <ImageRotatePanel {...props} />}
     />
   );
@@ -1255,7 +1634,7 @@ export function ImageCropPage() {
     <StandaloneImageToolPage
       toolKey="image-crop"
       emptyTitle="拖入图片裁切画面"
-      emptyDescription="按像素起点坐标与宽高批量精确裁剪图片区域"
+      emptyDescription="按起点与宽高批量精确裁剪"
       renderPanel={(props) => <ImageCropPanel {...props} />}
     />
   );
@@ -1267,7 +1646,7 @@ export function ImageWatermarkPage() {
     <StandaloneImageToolPage
       toolKey="image-watermark"
       emptyTitle="拖入图片添加文字或 Logo 水印"
-      emptyDescription="支持抗锯齿中文文字与透明 PNG 图片水印，提供九宫格定位、斜角全图平铺、透明度与比例调节"
+      emptyDescription="批量添加中文文字或图片水印"
       renderPanel={(props) => <ImageWatermarkPanel {...props} />}
     />
   );
@@ -1279,7 +1658,7 @@ export function ImageFilterPage() {
     <StandaloneImageToolPage
       toolKey="image-filter"
       emptyTitle="拖入图片应用滤镜与调色"
-      emptyDescription="支持黑白灰度、怀旧棕褐、反色底片以及亮度、对比度、饱和度、色相、高斯模糊与锐化批量调色"
+      emptyDescription="批量应用预设风格与色彩、模糊、锐化调节"
       renderPanel={(props) => <ImageFilterPanel {...props} />}
     />
   );
@@ -1291,24 +1670,277 @@ export function ImageMergePage() {
     <StandaloneImageToolPage
       toolKey="image-merge"
       emptyTitle="拖入多张图片拼接长图"
-      emptyDescription="支持纵向长图与横向拼接，可自由设置像素间距，导出 PNG / JPG / WebP"
+      emptyDescription="多张图片纵向或横向拼接长图"
       renderPanel={(props) => <ImageMergePanel {...props} />}
     />
   );
 }
 
-/** 5. 实况照片页 */
+/** 5. 双向实况照片与安卓动态照片工作台（提取动态视频 + 短视频转实况照片） */
 export function ImageLivePhotoPage() {
+  const {
+    livePhotoMakeState,
+    setLivePhotoMakeState,
+    launchTask,
+    pushToast,
+  } = useApp();
+  const [makeDefaultDir, setMakeDefaultDir] = useState("");
+  const [submittingMake, setSubmittingMake] = useState(false);
+
+  useEffect(() => {
+    if (!livePhotoMakeState.videoPath) {
+      setMakeDefaultDir("");
+      return;
+    }
+    let cancelled = false;
+    void resolveParentDir(livePhotoMakeState.videoPath).then((dir) => {
+      if (!cancelled) {
+        setMakeDefaultDir(dir ?? "");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [livePhotoMakeState.videoPath]);
+
+  const handlePickMakeVideo = async () => {
+    const picked = await pickFiles({
+      title: "选择要合成为实况照片的短视频",
+      multiple: false,
+      directory: false,
+      filters: VIDEO_DIALOG_FILTERS,
+    });
+    if (picked[0]) {
+      setLivePhotoMakeState((prev) => ({
+        ...prev,
+        videoPath: picked[0],
+        videoSize: null,
+      }));
+    }
+  };
+
+  const handlePickCover = async () => {
+    const picked = await pickFiles({
+      title: "选择自定义封面图片（可选）",
+      multiple: false,
+      directory: false,
+      filters: IMAGE_DIALOG_FILTERS,
+    });
+    if (picked[0]) {
+      setLivePhotoMakeState((prev) => ({ ...prev, coverPath: picked[0] }));
+    }
+  };
+
+  const handlePickMakeOutDir = async () => {
+    const picked = await pickFiles({ title: "选择输出目录", directory: true });
+    if (picked[0]) {
+      setLivePhotoMakeState((prev) => ({ ...prev, outDirOverride: picked[0] }));
+    }
+  };
+
+  const handleRunMake = async () => {
+    if (!livePhotoMakeState.videoPath) return;
+    setSubmittingMake(true);
+    try {
+      const targetOutDir =
+        livePhotoMakeState.outDirOverride.trim() ||
+        (await resolveParentDir(livePhotoMakeState.videoPath)) ||
+        makeDefaultDir;
+      const args = [
+        "image",
+        "livephoto-make",
+        livePhotoMakeState.videoPath,
+        "--format",
+        livePhotoMakeState.targetFormat,
+      ];
+      if (livePhotoMakeState.coverPath) {
+        args.push("--cover", livePhotoMakeState.coverPath);
+      } else if (livePhotoMakeState.timeSec > 0) {
+        args.push("--time", String(livePhotoMakeState.timeSec));
+      }
+      if (targetOutDir) {
+        args.push("--output-dir", targetOutDir);
+      }
+      await launchTask({
+        title: displayLeafName(livePhotoMakeState.videoPath),
+        verb: "合成实况照片",
+        summarizeKind: "image-studio",
+        args,
+        workingDir: targetOutDir,
+        folder: targetOutDir,
+        product: targetOutDir,
+      });
+    } catch (error) {
+      pushToast("error", String(error));
+    } finally {
+      setSubmittingMake(false);
+    }
+  };
+
   return (
-    <StandaloneImageToolPage
-      toolKey="image-livephoto"
-      emptyTitle="拖入实况照片提取动态视频"
-      emptyDescription="自动识别 HEIC 实况照片同目录配对的 .MOV / .mp4 动态短片，支持批量提取保存为 video_ 前缀副本"
-      fileLabel="选择实况照片…"
-      dialogTitle="选择 HEIC 实况照片（支持多选）"
-      dialogFilters={LIVEPHOTO_DIALOG_FILTERS}
-      renderPanel={(props) => <ImageLivePhotoPanel {...props} />}
-    />
+    <PageContainer size="lg" className="flex flex-col gap-4 pb-10">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <SegmentedControl<LivePhotoWorkMode>
+          ariaLabel="实况照片功能切换"
+          value={livePhotoMakeState.mode}
+          options={[
+            { value: "extract", label: "提取实况视频" },
+            { value: "make", label: "视频转实况照片" },
+          ]}
+          onChange={(mode) => setLivePhotoMakeState((prev) => ({ ...prev, mode }))}
+        />
+
+        {livePhotoMakeState.mode === "make" && livePhotoMakeState.videoPath && (
+          <Button variant="outline" size="sm" onClick={() => void handlePickMakeVideo()}>
+            <FolderOpen className="h-3.5 w-3.5" />
+            更换视频…
+          </Button>
+        )}
+      </div>
+
+      {livePhotoMakeState.mode === "extract" ? (
+        <StandaloneImageToolPage
+          toolKey="image-livephoto"
+          emptyTitle="拖入苹果实况照片或安卓动态照片提取视频"
+          emptyDescription="同时支持苹果同目录配对 .MOV / .mp4 实况照片，以及小米、华为、OPPO、三星、Google 单张 JPG 内嵌动态照片"
+          fileLabel="选择实况照片…"
+          dialogTitle="选择实况或动态照片（支持多选）"
+          dialogFilters={LIVEPHOTO_DIALOG_FILTERS}
+          renderPanel={(props) => <ImageLivePhotoPanel {...props} />}
+        />
+      ) : !livePhotoMakeState.videoPath ? (
+        <EmptyDropHero
+          title="拖入短视频合成为实况照片"
+          description="支持生成安卓单文件内嵌动态照片（GCamera / MotionPhoto 标准 JPG）与苹果配对实况照片（JPG + MOV）"
+          fileLabel="选择视频…"
+          onPickFiles={handlePickMakeVideo}
+        />
+      ) : (
+        <>
+          <SingleFileCard
+            path={livePhotoMakeState.videoPath}
+            sizeBytes={livePhotoMakeState.videoSize}
+            onClear={() =>
+              setLivePhotoMakeState((prev) => ({
+                ...prev,
+                videoPath: "",
+                videoSize: null,
+              }))
+            }
+          />
+
+          <div className="space-y-1">
+            <OpenSettingRow label="导出规格">
+              <Select<LivePhotoMakeFormat>
+                ariaLabel="实况照片目标规格"
+                value={livePhotoMakeState.targetFormat}
+                options={[
+                  {
+                    value: "android",
+                    label: "安卓动态照片，单张 JPG 内嵌视频，主流安卓相册直认",
+                  },
+                  {
+                    value: "apple",
+                    label: "苹果实况照片，输出配对 JPG + MOV，AirDrop / macOS 照片导入",
+                  },
+                  {
+                    value: "both",
+                    label: "同时生成安卓动态照片与苹果配对实况双格式",
+                  },
+                ]}
+                minMenuWidth={336}
+                className="w-[336px] max-w-full"
+                onChange={(targetFormat) =>
+                  setLivePhotoMakeState((prev) => ({ ...prev, targetFormat }))
+                }
+              />
+            </OpenSettingRow>
+
+            <OpenSettingRow label="封面图片" hint="留空直接从原视频抽取静帧">
+              <div className="flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px]">
+                  {livePhotoMakeState.coverPath
+                    ? displayLeafName(livePhotoMakeState.coverPath)
+                    : "自动从视频截取高清封面帧"}
+                </span>
+                {livePhotoMakeState.coverPath && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() =>
+                      setLivePhotoMakeState((prev) => ({ ...prev, coverPath: "" }))
+                    }
+                  >
+                    重置
+                  </Button>
+                )}
+                <Button variant="outline" size="sm" onClick={() => void handlePickCover()}>
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  选择封面…
+                </Button>
+              </div>
+            </OpenSettingRow>
+
+            {!livePhotoMakeState.coverPath && (
+              <OpenSettingRow label="抽帧时刻" hint="单位秒，0 为首帧">
+                <NumberField
+                  ariaLabel="封面抽帧秒数"
+                  value={livePhotoMakeState.timeSec}
+                  min={0}
+                  max={3600}
+                  step={0.5}
+                  smallStep={0.1}
+                  largeStep={1}
+                  format={{ maximumFractionDigits: 2 }}
+                  onValueChange={(val) =>
+                    setLivePhotoMakeState((prev) => ({
+                      ...prev,
+                      timeSec: Math.max(0, Number((val ?? 0).toFixed(2))),
+                    }))
+                  }
+                  className="w-[116px]"
+                />
+              </OpenSettingRow>
+            )}
+
+            <OpenSettingRow label="输出位置" hint="默认原视频同目录" alignTop>
+              <OutputDirField
+                value={livePhotoMakeState.outDirOverride}
+                onChange={(outDirOverride) =>
+                  setLivePhotoMakeState((prev) => ({ ...prev, outDirOverride }))
+                }
+                onPickDir={handlePickMakeOutDir}
+                defaultDir={makeDefaultDir}
+              />
+            </OpenSettingRow>
+          </div>
+
+          <div className="flex items-center gap-2.5 pt-2">
+            <Button
+              variant="danger-outline"
+              size="lg"
+              onClick={() =>
+                setLivePhotoMakeState((prev) => ({
+                  ...prev,
+                  videoPath: "",
+                  videoSize: null,
+                }))
+              }
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="lg"
+              disabled={submittingMake}
+              onClick={() => void handleRunMake()}
+            >
+              生成实况照片
+            </Button>
+          </div>
+        </>
+      )}
+    </PageContainer>
   );
 }
 
@@ -1317,7 +1949,24 @@ function buildFinalBlankImageName(rawStem: string, format: ImageFormatExt): stri
   const cleaned = rawStem.replace(/[\r\n]/g, "").trim();
   const base = cleaned || "空白图";
   const lower = base.toLowerCase();
-  const knownExts = [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff", ".tif", ".gif", ".ico", ".tga"];
+  const knownExts = [
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".avif",
+    ".heic",
+    ".apng",
+    ".icns",
+    ".qoi",
+    ".bmp",
+    ".tiff",
+    ".tif",
+    ".gif",
+    ".ico",
+    ".tga",
+    ".pcx",
+  ];
   const matchedExt = knownExts.find((ext) => lower.endsWith(ext) && base.length > ext.length);
   const stem = matchedExt ? base.slice(0, base.length - matchedExt.length) : base;
   return `${stem}${format}`;
@@ -1912,11 +2561,13 @@ export function ImageNewPage() {
           </div>
         </OpenSettingRow>
 
-        <OpenSettingRow label="输出格式" hint="目标图片格式">
-          <SegmentedControl<ImageFormatExt>
+        <OpenSettingRow label="输出格式">
+          <Select<ImageFormatExt>
             ariaLabel="输出图片格式"
             value={imageNewState.format}
             options={IMAGE_FORMAT_OPTIONS}
+            minMenuWidth={208}
+            className="w-[208px]"
             onChange={handleChangeFormat}
           />
         </OpenSettingRow>

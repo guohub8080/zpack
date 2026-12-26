@@ -86,7 +86,7 @@ struct Landing {
     degraded: bool,
 }
 
-/// 目标体积压缩。`logf` 是过程日志的出口（支持 JPEG，以及 FFmpeg 可用时的有损 WebP）
+/// 目标体积压缩（保持源文件格式；仅 JPEG 与 FFmpeg 可用时的有损 WebP）。
 pub(crate) fn compress_target_size(
     input: &str,
     output: &str,
@@ -94,24 +94,79 @@ pub(crate) fn compress_target_size(
     priority: Priority,
     logf: &dyn Fn(String),
 ) -> Result<ImageResult, EngineError> {
+    compress_target_size_with_exif(input, output, target_bytes, priority, false, logf)
+}
+
+/// 目标体积压缩（保持源文件格式，可选保留 JPEG EXIF）。
+pub(crate) fn compress_target_size_with_exif(
+    input: &str,
+    output: &str,
+    target_bytes: i64,
+    priority: Priority,
+    keep_exif: bool,
+    logf: &dyn Fn(String),
+) -> Result<ImageResult, EngineError> {
+    run_target_size(input, output, None, target_bytes, priority, keep_exif, logf)
+}
+
+/// 单步格式转换并按目标体积压缩（如 PNG / PSD / TIFF / HEIC → JPG / 有损 WebP，零中间 JPEG 二次劣化）。
+pub(crate) fn convert_target_size_with_exif(
+    input: &str,
+    output: &str,
+    target_bytes: i64,
+    priority: Priority,
+    keep_exif: bool,
+    logf: &dyn Fn(String),
+) -> Result<ImageResult, EngineError> {
+    let out_ext = normalize_format(gopath::ext(output).trim_start_matches('.'));
+    run_target_size(
+        input,
+        output,
+        Some(out_ext.as_str()),
+        target_bytes,
+        priority,
+        keep_exif,
+        logf,
+    )
+}
+
+fn run_target_size(
+    input: &str,
+    output: &str,
+    target_format_override: Option<&str>,
+    target_bytes: i64,
+    priority: Priority,
+    keep_exif: bool,
+    logf: &dyn Fn(String),
+) -> Result<ImageResult, EngineError> {
     let decoded = codec::read_oriented(input)?;
     let source_format = normalize_format(decoded.format);
-    let webp_lossy_ready = source_format == "webp" && super::libav::ffmpeg_available();
-    if source_format != "jpg" && !webp_lossy_ready {
-        let reason = if super::libav::handles(input) {
+    let output_format = match target_format_override {
+        Some(explicit) if !explicit.is_empty() => explicit.to_string(),
+        _ => source_format.clone(),
+    };
+    let webp_lossy_ready = output_format == "webp" && super::libav::ffmpeg_available();
+    if output_format != "jpg" && !webp_lossy_ready {
+        let reason = if target_format_override.is_none() && super::libav::handles(input) {
             format!("{} 图片不重编码（没有可写的编码器）", decoded.format)
         } else {
             format!(
                 "{} 无质量维度（png / gif / bmp / tiff 都是无损编码，有损 WebP 需 FFmpeg）",
-                decoded.format
+                if target_format_override.is_some() {
+                    output_format.as_str()
+                } else {
+                    decoded.format
+                }
             )
         };
         return Err(EngineError::Message(format!(
             "{reason}——目标体积请先转 jpg（image convert）或缩尺寸（image resize）"
         )));
     }
-    let output_format = source_format;
     let input_size = file_size(input)?;
+    let exif_payload = (keep_exif && output_format == "jpg")
+        .then(|| super::exif::extract_normalized_jpeg_exif(input))
+        .flatten();
     let plan = TargetPlan {
         input,
         output,
@@ -120,10 +175,11 @@ pub(crate) fn compress_target_size(
         target_format: &output_format,
         input_size,
         pixels: &decoded.pixels,
+        exif_payload: exif_payload.as_deref(),
         logf,
     };
     // 源已达标且同格式：直拷贝（零画质损失）
-    if input_size <= target_bytes && normalize_format(decoded.format) == output_format {
+    if input_size <= target_bytes && source_format == output_format {
         let source_bytes = gopath::read_file(input)?;
         codec::write_file(output, &source_bytes, TARGET_FILE_MODE)?;
         let (width, height) = decoded.pixels.dimensions();
@@ -154,10 +210,21 @@ struct TargetPlan<'a> {
     target_format: &'a str,
     input_size: i64,
     pixels: &'a RgbaImage,
+    exif_payload: Option<&'a [u8]>,
     logf: &'a dyn Fn(String),
 }
 
 impl TargetPlan<'_> {
+    fn encode(&self, pixels: &RgbaImage, quality: i64) -> Result<Vec<u8>, EngineError> {
+        codec::encode_image_for_output(
+            pixels,
+            self.target_format,
+            quality_byte(quality),
+            Some(self.output),
+            self.exif_payload,
+        )
+    }
+
     /// ≤ 目标的最高质量；`None` = q=1 仍超出
     fn search_quality(&self, pixels: &RgbaImage) -> Result<SearchHit<Vec<u8>>, EngineError> {
         let mut best: SearchHit<Vec<u8>> = None;
@@ -169,7 +236,7 @@ impl TargetPlan<'_> {
         };
         while low <= high {
             let mid = low + (high - low) / 2;
-            let encoded = codec::encode_image(pixels, self.target_format, quality_byte(mid))?;
+            let encoded = self.encode(pixels, mid)?;
             if byte_count(&encoded) <= self.target_bytes {
                 best = Some((mid, encoded));
                 low = mid + 1;
@@ -181,17 +248,16 @@ impl TargetPlan<'_> {
     }
 
     /// 质量钉死时 ≤ 目标的最大缩放百分比（每次都从原图缩放——不累积重复采样）；`None` = 缩到 5% 仍超出
-    fn search_scale(&self, quality: i64) -> Result<SearchHit<RgbaImage>, EngineError> {
-        let mut best: SearchHit<RgbaImage> = None;
+    fn search_scale(&self, quality: i64) -> Result<SearchHit<(RgbaImage, Vec<u8>)>, EngineError> {
+        let mut best: SearchHit<(RgbaImage, Vec<u8>)> = None;
         let mut low = SMART_MIN_SCALE_PERCENT;
         let mut high = SMART_MAX_SCALE_PERCENT;
         while low <= high {
             let mid = low + (high - low) / 2;
             let scaled = geometry::scale_percent(self.pixels, mid)?;
-            let encoded =
-                codec::encode_image(&scaled, self.target_format, quality_byte(quality))?;
+            let encoded = self.encode(&scaled, quality)?;
             if byte_count(&encoded) <= self.target_bytes {
-                best = Some((mid, scaled));
+                best = Some((mid, (scaled, encoded)));
                 low = mid + 1;
             } else {
                 high = mid - 1;
@@ -204,14 +270,11 @@ impl TargetPlan<'_> {
         (self.logf)(format!(
             "size 优先：质量钉 q={SIZE_PRIORITY_QUALITY}，缩尺寸换体积"
         ));
-        let Some((scale_percent, scaled)) = self.search_scale(SIZE_PRIORITY_QUALITY)? else {
+        let Some((scale_percent, (scaled, encoded))) =
+            self.search_scale(SIZE_PRIORITY_QUALITY)?
+        else {
             return self.last_resort(SIZE_PRIORITY_QUALITY);
         };
-        let encoded = codec::encode_image(
-            &scaled,
-            self.target_format,
-            quality_byte(SIZE_PRIORITY_QUALITY),
-        )?;
         self.finish(
             &scaled,
             encoded,
@@ -228,17 +291,14 @@ impl TargetPlan<'_> {
         (self.logf)(format!(
             "size-only：质量钉 q={SIZE_PRIORITY_QUALITY} 只缩尺寸，绝不降画质"
         ));
-        let Some((scale_percent, scaled)) = self.search_scale(SIZE_PRIORITY_QUALITY)? else {
+        let Some((scale_percent, (scaled, encoded))) =
+            self.search_scale(SIZE_PRIORITY_QUALITY)?
+        else {
             return Err(EngineError::Message(format!(
                 "缩至 {SMART_MIN_SCALE_PERCENT}% @q{SIZE_PRIORITY_QUALITY} 仍超出目标 {} 字节——「只缩尺寸」不降画质：放宽目标体积或改用「先缩尺寸」",
                 self.target_bytes
             )));
         };
-        let encoded = codec::encode_image(
-            &scaled,
-            self.target_format,
-            quality_byte(SIZE_PRIORITY_QUALITY),
-        )?;
         self.finish(
             &scaled,
             encoded,
@@ -295,20 +355,15 @@ impl TargetPlan<'_> {
         (self.logf)(format!(
             "全尺寸最高只到 q={full_res_quality}（<{SMART_QUALITY_FLOOR} 画质下限）——缩尺寸优先保画质"
         ));
-        let Some((scale_percent, scaled)) = self.search_scale(SMART_QUALITY_FLOOR)? else {
+        let Some((scale_percent, (scaled, floor_encoded))) =
+            self.search_scale(SMART_QUALITY_FLOOR)?
+        else {
             return self.last_resort(SMART_QUALITY_FLOOR);
         };
         // ③ 缩放定位后回拉质量（同尺寸下最高 q；不足下限时钉回 q=50——这一档缩放下必装得下）
         let (quality, encoded) = match self.search_quality(&scaled)? {
             Some((quality, encoded)) if quality >= SMART_QUALITY_FLOOR => (quality, encoded),
-            _ => (
-                SMART_QUALITY_FLOOR,
-                codec::encode_image(
-                    &scaled,
-                    self.target_format,
-                    quality_byte(SMART_QUALITY_FLOOR),
-                )?,
-            ),
+            _ => (SMART_QUALITY_FLOOR, floor_encoded),
         };
         self.finish(
             &scaled,
@@ -547,6 +602,42 @@ mod tests {
         .unwrap_err();
         assert!(refused.to_string().contains("无质量维度"));
         let _ = std::fs::remove_file(&source);
+    }
+
+    /// 无损源图走单步 convert_target_size 直接压成目标体积 JPEG（零中间 JPEG 二次劣化，保留源图真实体积）
+    #[test]
+    fn convert_target_size_encodes_png_directly_to_jpeg() {
+        let source = scratch_path("single-pass.png");
+        let output = scratch_path("single-pass.jpg");
+        let mut state = 0xCAFE_BABEu32;
+        let pixels: RgbaImage = ImageBuffer::from_fn(400, 400, |_, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            Rgba([
+                (state >> 24) as u8,
+                (state >> 16) as u8,
+                (state >> 8) as u8,
+                255,
+            ])
+        });
+        let png_bytes = codec::encode_image(&pixels, "png", 90).unwrap();
+        std::fs::write(&source, &png_bytes).unwrap();
+        let target = 24_000;
+        let result = convert_target_size_with_exif(
+            &source,
+            &output,
+            target,
+            Priority::SizeFirst,
+            false,
+            &silent,
+        )
+        .unwrap();
+        assert_eq!(result.source_format, "png");
+        assert_eq!(result.target_format, "jpg");
+        assert_eq!(result.original_size, byte_count(&png_bytes));
+        assert!(result.output_size <= target);
+        assert!(result.scale_percent < 100);
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&output);
     }
 
     #[test]

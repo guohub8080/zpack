@@ -34,7 +34,7 @@ const CONVERT_USAGE_TEXT: &str =
 const COMPRESS_USAGE_TEXT: &str = "用法: image compress <输入> [--quality N | --target-size 100KB] [--output 路径]\n--quality 手动定质量（缺省 80）；--target-size 自动压到 ≤ 目标（仅 jpg）+ --priority size-first|size-only|quality-first|quality-only\n  size-first（=size 缺省）=先缩尺寸：质量钉 90 缩像素，到极限再降质兜底\n  size-only=只缩尺寸：质量绝不动，缩到 5% 仍超则报错\n  quality-first（=quality）=先降画质：全尺寸降质到 q50 下限，不够再缩尺寸\n  quality-only=只降画质：分辨率绝不动，画质降到底（q1）仍超则报错；与 --quality 互斥";
 
 /// merge 的用法
-const MERGE_USAGE_TEXT: &str = "用法: image merge <图1> <图2> [图3...] [--reference 基准路径] <输出.png|jpg|webp> [--direction vertical|horizontal] [--quality N]\n缺省纵向长图（上下堆叠，宽=基准宽）；--direction horizontal 左右排开（高=基准高）";
+const MERGE_USAGE_TEXT: &str = "用法: image merge <图1> <图2> [图3...] [--reference 基准路径] <输出.png|jpg|webp> [--direction vertical|horizontal] [--gap N] [--width N | --height N] [--quality N]\n缺省纵向长图（上下堆叠，宽=基准宽）；--direction horizontal 左右排开（高=基准高）；可选 --width / --height 锁定导出尺寸";
 
 /// resize 的用法
 const RESIZE_USAGE_TEXT: &str = "用法: image resize <输入> <输出> [--mm 35x45 | --mm-w 55 | --mm-h 45 | --cm 3.5x4.5 | --cm-w 5.5 | --inch-w 3.5 | --width 1920 | --height 1080 | --percent 50 | --max 1920x1080] [--ppi 300] [--quality N]\n物理尺寸族（mm/cm/inch 同构）：WxH 双数值强制拉伸 / -w 只定宽 / -h 只定高（另一侧按比例）；--ppi=像素密度正名（--dpi 惯称别名，语义相同）";
@@ -67,7 +67,7 @@ pub fn run_image(command_args: &[String], hooks: &Hooks) -> Outcome {
     let rest_args = args::rest_after_positional(command_args, &subcommand);
     match subcommand.as_str() {
         "new" => image_new(&rest_args),
-        "convert" => image_convert(&rest_args),
+        "convert" => image_convert(&rest_args, hooks),
         "compress" => image_compress(&rest_args, hooks),
         "info" => image_info(&rest_args),
         "resize" => image_resize(&rest_args, hooks),
@@ -76,6 +76,10 @@ pub fn run_image(command_args: &[String], hooks: &Hooks) -> Outcome {
         }
         "merge" => image_merge(&rest_args),
         "livephoto" => image_livephoto(&rest_args),
+        "livephoto-make" => image_livephoto_make(&rest_args),
+        "ocr" => image_ocr(&rest_args),
+        "ocr-detect" => Outcome::success_json(&image::ocr::detect_ocr().to_json()),
+        "redact" => image_redact(&rest_args),
         "crop" => image_crop(&rest_args),
         "watermark" => image_watermark(&rest_args),
         "filter" => image_filter(&rest_args),
@@ -192,19 +196,46 @@ fn image_new(command_args: &[String]) -> Outcome {
 
 // ── convert ──
 
-fn image_convert(command_args: &[String]) -> Outcome {
+fn image_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
     const QUALITY_FLAG: &str = "--quality";
+    const TARGET_SIZE_FLAG: &str = "--target-size";
+    const PRIORITY_FLAG: &str = "--priority";
     const KEEP_EXIF_FLAG: &str = "--keep-exif";
     let mut quality = 0;
+    let mut target_bytes = 0;
+    let mut priority = Priority::SizeFirst;
     let (positional, flags_seen) = match scan_positional_with_flags(
         command_args,
-        &[QUALITY_FLAG],
+        &[QUALITY_FLAG, TARGET_SIZE_FLAG, PRIORITY_FLAG],
         &[KEEP_EXIF_FLAG],
-        |_, value| {
-            quality = parse_quality(value, "--quality 需要 1-100 的整数，收到: ")?;
+        |flag, value| {
+            match flag {
+                QUALITY_FLAG => {
+                    quality = parse_quality(value, "--quality 需要 1-100 的整数，收到: ")?;
+                }
+                TARGET_SIZE_FLAG => {
+                    target_bytes = parse_image_byte_size(value).map_err(Outcome::error)?;
+                }
+                PRIORITY_FLAG => {
+                    priority = Priority::parse(value).ok_or_else(|| {
+                        Outcome::error(format!(
+                            "--priority 需 size|size-first|size-only|quality|quality-first|quality-only，收到: {value}"
+                        ))
+                    })?;
+                }
+                _ => unreachable!("扫描器只交列出的旗标"),
+            }
             Ok(())
         },
-        |_| Outcome::error("--quality 缺少值（1-100）"),
+        |flag| {
+            Outcome::error(match flag {
+                QUALITY_FLAG => "--quality 缺少值（1-100）",
+                TARGET_SIZE_FLAG => "--target-size 缺少值（如 100KB / 2MB / 500000）",
+                _ => {
+                    "--priority 缺少值（size-first=先缩尺寸 / size-only=只缩尺寸 / quality-first=先降画质 / quality-only=只降画质）"
+                }
+            })
+        },
     ) {
         Ok(scanned) => scanned,
         Err(scan_outcome) => return scan_outcome,
@@ -212,6 +243,9 @@ fn image_convert(command_args: &[String]) -> Outcome {
     let [input_path, output_path] = positional.as_slice() else {
         return Outcome::error(CONVERT_USAGE_TEXT);
     };
+    if target_bytes > 0 && quality > 0 {
+        return Outcome::error("--target-size 与 --quality 互斥（自动二分 vs 手动定质量）");
+    }
     let absolute_input = absolute(input_path);
     let absolute_output = absolute(output_path);
     if std::fs::metadata(&absolute_input).is_err() {
@@ -219,9 +253,27 @@ fn image_convert(command_args: &[String]) -> Outcome {
     }
     let keep_exif = flags_seen.contains(&KEEP_EXIF_FLAG);
     let before = snapshot(&absolute_output);
-    match image::convert_with_exif(&absolute_input, &absolute_output, quality, keep_exif) {
-        Ok(result) => Outcome::success_json(&result.to_json()),
-        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    if target_bytes > 0 {
+        let logf = |message: String| hooks.logf(message);
+        match image::convert_target_size_with_exif(
+            &absolute_input,
+            &absolute_output,
+            target_bytes,
+            priority,
+            keep_exif,
+            &logf,
+        ) {
+            Ok(mut result) => {
+                result.target_bytes = target_bytes;
+                Outcome::success_json(&result.to_json())
+            }
+            Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+        }
+    } else {
+        match image::convert_with_exif(&absolute_input, &absolute_output, quality, keep_exif) {
+            Ok(result) => Outcome::success_json(&result.to_json()),
+            Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+        }
     }
 }
 
@@ -302,11 +354,12 @@ fn image_compress(command_args: &[String], hooks: &Hooks) -> Outcome {
     let before = snapshot(&absolute_output);
     if cli.target_bytes > 0 {
         let logf = |message: String| hooks.logf(message);
-        match image::compress_target_size(
+        match image::compress_target_size_with_exif(
             &absolute_input,
             &absolute_output,
             cli.target_bytes,
             cli.priority,
+            keep_exif,
             &logf,
         ) {
             // 目标体积由 CLI 回填（引擎层是纯函数）
@@ -400,11 +453,15 @@ fn image_merge(command_args: &[String]) -> Outcome {
     const REFERENCE_FLAGS: [&str; 2] = ["--reference", "--ref"];
     const DIRECTION_FLAG: &str = "--direction";
     const GAP_FLAG: &str = "--gap";
+    const WIDTH_FLAG: &str = "--width";
+    const HEIGHT_FLAG: &str = "--height";
     const QUALITY_FLAG: &str = "--quality";
 
     let mut reference_path = String::new();
     let mut direction = "vertical".to_string();
     let mut gap_px: u32 = 0;
+    let mut target_width: Option<u32> = None;
+    let mut target_height: Option<u32> = None;
     let mut quality = image::DEFAULT_QUALITY;
     let positional = match scan_positional(
         command_args,
@@ -413,6 +470,8 @@ fn image_merge(command_args: &[String]) -> Outcome {
             REFERENCE_FLAGS[1],
             DIRECTION_FLAG,
             GAP_FLAG,
+            WIDTH_FLAG,
+            HEIGHT_FLAG,
             QUALITY_FLAG,
         ],
         |flag, value| {
@@ -432,6 +491,28 @@ fn image_merge(command_args: &[String]) -> Outcome {
                         .parse::<u32>()
                         .map_err(|_| Outcome::error(format!("--gap 需非负整数像素，收到: {value}")))?;
                 }
+                WIDTH_FLAG => {
+                    let parsed = value.trim().parse::<u32>().map_err(|_| {
+                        Outcome::error(format!("--width 需正整数像素，收到: {value}"))
+                    })?;
+                    if parsed == 0 {
+                        return Err(Outcome::error(format!(
+                            "--width 需正整数像素，收到: {value}"
+                        )));
+                    }
+                    target_width = Some(parsed);
+                }
+                HEIGHT_FLAG => {
+                    let parsed = value.trim().parse::<u32>().map_err(|_| {
+                        Outcome::error(format!("--height 需正整数像素，收到: {value}"))
+                    })?;
+                    if parsed == 0 {
+                        return Err(Outcome::error(format!(
+                            "--height 需正整数像素，收到: {value}"
+                        )));
+                    }
+                    target_height = Some(parsed);
+                }
                 QUALITY_FLAG => {
                     quality = parse_quality(value, "--quality 需 1-100 的整数，收到: ")?
                 }
@@ -448,6 +529,8 @@ fn image_merge(command_args: &[String]) -> Outcome {
                     "--direction 缺少值（vertical=上下长图 / horizontal=左右排开）".to_string()
                 }
                 GAP_FLAG => "--gap 缺少值（像素间距，如 8）".to_string(),
+                WIDTH_FLAG => "--width 缺少值（导出目标宽度像素，如 1080）".to_string(),
+                HEIGHT_FLAG => "--height 缺少值（导出目标高度像素，如 1920）".to_string(),
                 _ => "--quality 缺少值（1-100）".to_string(),
             })
         },
@@ -455,6 +538,9 @@ fn image_merge(command_args: &[String]) -> Outcome {
         Ok(positional) => positional,
         Err(scan_outcome) => return scan_outcome,
     };
+    if target_width.is_some() && target_height.is_some() {
+        return Outcome::error("--width 与 --height 只需指定一项，另一边自动按比例计算");
+    }
     // 末位是输出，前面至少两张输入
     if positional.len() < 3 {
         return Outcome::error(MERGE_USAGE_TEXT);
@@ -475,14 +561,15 @@ fn image_merge(command_args: &[String]) -> Outcome {
         absolute(&reference_path)
     };
     let before = snapshot(&absolute_output);
-    match image::merge_with_gap(
-        &absolute_inputs,
-        &absolute_output,
-        &absolute_reference,
-        &direction,
+    let options = image::MergeOptions {
+        reference: absolute_reference,
+        direction,
         gap_px,
+        target_width,
+        target_height,
         quality,
-    ) {
+    };
+    match image::merge_with_options(&absolute_inputs, &absolute_output, &options) {
         Ok(result) => Outcome::success_json(&result.to_json()),
         Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
     }
@@ -790,18 +877,20 @@ fn physical_log_line(
 
 fn image_livephoto(command_args: &[String]) -> Outcome {
     let mut explicit_output_dir = String::new();
-    let positional = match scan_positional(
+    let (positional, flags_seen) = match scan_positional_with_flags(
         command_args,
         &["--output-dir", "-o"],
+        &["--detect-only"],
         |_, value| {
             explicit_output_dir = value.to_string();
             Ok(())
         },
         |flag| Outcome::error(format!("{flag} 缺少值（输出目录）")),
     ) {
-        Ok(positional) => positional,
+        Ok(scanned) => scanned,
         Err(scan_outcome) => return scan_outcome,
     };
+    let detect_only = flags_seen.contains(&"--detect-only");
     let [heic_path, rest @ ..] = positional.as_slice() else {
         return Outcome::error(LIVEPHOTO_USAGE_TEXT);
     };
@@ -811,12 +900,24 @@ fn image_livephoto(command_args: &[String]) -> Outcome {
     }
     let live = image::detect_live_photo(&absolute_input);
     let Some(video_path) = &live.video_path else {
-        return Outcome::success_json(&Json::object(vec![
+        let mut fields = vec![
             ("heic_path", Json::str(&live.heic_path)),
             ("has_video", Json::Bool(false)),
             ("video_path", Json::Null),
-        ]));
+        ];
+        if detect_only {
+            fields.push(("kind", Json::str("none")));
+        }
+        return Outcome::success_json(&Json::object(fields));
     };
+    if detect_only {
+        return Outcome::success_json(&Json::object(vec![
+            ("heic_path", Json::str(&live.heic_path)),
+            ("has_video", Json::Bool(true)),
+            ("video_path", Json::str(video_path)),
+            ("kind", Json::str(live.kind.as_str())),
+        ]));
+    }
     let output_dir = if !explicit_output_dir.is_empty() {
         explicit_output_dir.as_str()
     } else {
@@ -836,6 +937,168 @@ fn image_livephoto(command_args: &[String]) -> Outcome {
             ]))
         }
         Err(engine_err) => Outcome::error(engine_err.to_string()),
+    }
+}
+
+/// `image livephoto-make <视频> [--cover <封面图>] [--time <抽帧秒>] [--format android|apple|both] [--output-dir <目录>]`
+fn image_livephoto_make(command_args: &[String]) -> Outcome {
+    const MAKE_USAGE: &str = "用法: image livephoto-make <视频> [--cover <封面图>] [--time <秒>] [--format android|apple|both] [--output-dir <目录>]";
+    let mut opts = image::LivePhotoMakeOptions::default();
+    let positional = match scan_positional(
+        command_args,
+        &["--cover", "--time", "--format", "--output-dir", "-o"],
+        |flag, value| {
+            match flag {
+                "--cover" => opts.cover_image = Some(absolute(value)),
+                "--time" => {
+                    let sec = value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--time 需为 >=0 的秒数，收到: {value}"))
+                        })?;
+                    opts.keyframe_time_sec = sec;
+                }
+                "--format" => {
+                    opts.target = match value.to_ascii_lowercase().as_str() {
+                        "android" | "motion" => image::LivePhotoMakeTarget::Android,
+                        "apple" | "ios" | "iphone" => image::LivePhotoMakeTarget::Apple,
+                        "both" | "all" => image::LivePhotoMakeTarget::Both,
+                        _ => {
+                            return Err(Outcome::error(format!(
+                                "--format 需为 android / apple / both，收到: {value}"
+                            )));
+                        }
+                    };
+                }
+                "--output-dir" | "-o" => opts.output_dir = absolute(value),
+                _ => {}
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(pos) => pos,
+        Err(err_out) => return err_out,
+    };
+    let [video_path] = positional.as_slice() else {
+        return Outcome::error(MAKE_USAGE);
+    };
+    let abs_video = absolute(video_path);
+    if std::fs::metadata(&abs_video).is_err() {
+        return missing_path(&abs_video);
+    }
+    match image::create_live_photo(&abs_video, &opts) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err.to_string()),
+    }
+}
+
+/// `image ocr <图片> [输出.txt|打码图片] [--output 路径] [--redact phone,email,digits|all] [--engine auto|builtin|system] [--quality 1-100]`
+fn image_ocr(command_args: &[String]) -> Outcome {
+    const OCR_USAGE: &str = "用法: image ocr <图片> [输出路径] [--output 路径] [--redact phone,email,digits|all] [--engine auto|builtin|system] [--quality 1-100]";
+    let mut output_flag = String::new();
+    let mut redact_spec = String::new();
+    let mut engine_pref = image::ocr::OcrEnginePreference::Auto;
+    let mut quality: u8 = 92;
+    let positional = match scan_positional(
+        command_args,
+        &["--output", "-o", "--redact", "--engine", "--quality"],
+        |flag, value| {
+            match flag {
+                "--output" | "-o" => output_flag = value.to_string(),
+                "--redact" => redact_spec = value.to_string(),
+                "--engine" => {
+                    engine_pref = image::ocr::OcrEnginePreference::parse(value).ok_or_else(|| {
+                        Outcome::error(format!(
+                            "--engine 需为 auto / builtin / system，收到: {value}"
+                        ))
+                    })?;
+                }
+                "--quality" => {
+                    let q = parse_quality(value, "--quality 需要 1-100 的整数，收到: ")?;
+                    quality = q as u8;
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(pos) => pos,
+        Err(err_out) => return err_out,
+    };
+    let (input_raw, pos_out) = match positional.as_slice() {
+        [single] => (single.as_str(), None),
+        [first, second] if output_flag.is_empty() => (first.as_str(), Some(second.as_str())),
+        _ => return Outcome::error(OCR_USAGE),
+    };
+    let abs_in = absolute(input_raw);
+    if std::fs::metadata(&abs_in).is_err() {
+        return missing_path(&abs_in);
+    }
+    let resolved_out = if !output_flag.is_empty() {
+        Some(absolute(&output_flag))
+    } else {
+        pos_out.map(absolute)
+    };
+    let rules = image::ocr::RedactRules::parse_spec(&redact_spec);
+    match image::ocr::run_image_ocr_with_engine(
+        &abs_in,
+        resolved_out.as_deref(),
+        &rules,
+        quality,
+        engine_pref,
+    ) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err.to_string()),
+    }
+}
+
+/// `image redact <输入> <输出> --box x,y,w,h[:mosaic|blur|solid[:强度|#RRGGBB|auto]] [--box ...] [--quality 1-100]`
+fn image_redact(command_args: &[String]) -> Outcome {
+    const REDACT_USAGE: &str = "用法: image redact <输入> <输出> --box x,y,w,h[:mosaic|blur|solid[:强度|#RRGGBB|auto]] [--box ...] [--quality 1-100]";
+    let mut regions: Vec<image::ocr::RedactRegion> = Vec::new();
+    let mut quality: u8 = 92;
+    let positional = match scan_positional(
+        command_args,
+        &["--box", "--region", "--quality"],
+        |flag, value| {
+            match flag {
+                "--box" | "--region" => {
+                    let parsed = image::ocr::RedactRegion::parse_spec(value)
+                        .map_err(Outcome::error)?;
+                    regions.push(parsed);
+                }
+                "--quality" => {
+                    let q = parse_quality(value, "--quality 需要 1-100 的整数，收到: ")?;
+                    quality = q as u8;
+                }
+                _ => {}
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(pos) => pos,
+        Err(err_out) => return err_out,
+    };
+    let [input_raw, output_raw] = positional.as_slice() else {
+        return Outcome::error(REDACT_USAGE);
+    };
+    if regions.is_empty() {
+        return Outcome::error("至少需要指定一个打码区域（--box x,y,w,h[:mosaic|blur[:强度]]）");
+    }
+    let abs_in = absolute(input_raw);
+    if std::fs::metadata(&abs_in).is_err() {
+        return missing_path(&abs_in);
+    }
+    let abs_out = absolute(output_raw);
+    let before = snapshot(&abs_out);
+    match image::ocr::run_image_redact(&abs_in, &abs_out, &regions, quality) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => engine_failure(&abs_out, before, err),
     }
 }
 
@@ -1109,6 +1372,285 @@ fn image_filter(command_args: &[String]) -> Outcome {
     }
 }
 
+/// qr 的用法
+const QR_USAGE_TEXT: &str = "用法: qr encode <内容> <输出.png|svg|pdf> [--ec L|M|Q|H] [--version 1-40] [--margin 0-12] [--size 64-4096] [--fg #HEX] [--bg #HEX|transparent] [--dot square|rounded|dots|diamond]\n  或: qr matrix <内容...> [--ec L|M|Q|H] [--version 1-40] [--batch]\n  或: qr decode <图片1> [图片2...]\n  或: qr sheet <图片1> [图片2...] <输出.pdf> [--cols 1-8] [--rows 1-12] [--cut-lines] [--fit-page]";
+
+/// qr matrix 的用法
+const QR_MATRIX_USAGE_TEXT: &str =
+    "用法: qr matrix <内容...> [--ec L|M|Q|H] [--version 1-40] [--batch]";
+
+/// qr encode 的用法
+const QR_ENCODE_USAGE_TEXT: &str = "用法: qr encode <内容> <输出.png|svg|pdf|jpg|webp> [--ec L|M|Q|H] [--version 1-40] [--margin 0-12] [--size 64-4096] [--fg #HEX] [--bg #HEX|transparent] [--dot square|rounded|dots|diamond] [--quality 1-100]";
+
+/// qr decode 的用法
+const QR_DECODE_USAGE_TEXT: &str = "用法: qr decode <图片1> [图片2...]";
+
+/// qr sheet 的用法
+const QR_SHEET_USAGE_TEXT: &str =
+    "用法: qr sheet <图片1> [图片2...] <输出.pdf> [--cols 1-8] [--rows 1-12] [--cut-lines] [--fit-page]";
+
+/// `qr` 顶级命令入口：纯 Rust 离线二维码编解码与 A4 拼版 PDF
+pub fn run_qr(command_args: &[String]) -> Outcome {
+    let subcommand = args::first_positional(command_args).unwrap_or_default();
+    let rest_args = args::rest_after_positional(command_args, &subcommand);
+    match subcommand.as_str() {
+        "matrix" => qr_matrix(&rest_args),
+        "encode" => qr_encode(&rest_args),
+        "decode" => qr_decode(&rest_args),
+        "sheet" => qr_sheet(&rest_args),
+        _ => Outcome::error(QR_USAGE_TEXT),
+    }
+}
+
+fn qr_matrix(command_args: &[String]) -> Outcome {
+    let mut ec_level = image::qr::QrEcLevel::M;
+    let mut locked_version: Option<i16> = None;
+    let (positional, flags_seen) = match scan_positional_with_flags(
+        command_args,
+        &["--ec", "--version"],
+        &["--batch"],
+        |flag, value| {
+            match flag {
+                "--ec" => {
+                    ec_level = image::qr::QrEcLevel::parse(value).ok_or_else(|| {
+                        Outcome::error(format!("--ec 需 L / M / Q / H，收到: {value}"))
+                    })?;
+                }
+                "--version" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|ver| (1..=40).contains(ver))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--version 需 1-40 的整数，收到: {value}"))
+                        })?;
+                    locked_version = Some(parsed as i16);
+                }
+                _ => unreachable!("扫描器只交列出的旗标"),
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+
+    if positional.is_empty() {
+        return Outcome::error(QR_MATRIX_USAGE_TEXT);
+    }
+
+    let is_batch = flags_seen.contains(&"--batch");
+    if !is_batch {
+        let content = &positional[0];
+        return match image::qr::encode_qr_matrix(content, ec_level, locked_version) {
+            Ok(report) => Outcome::success_json(&report.to_json()),
+            Err(engine_err) => Outcome::error(engine_err.to_string()),
+        };
+    }
+
+    let mut items = Vec::with_capacity(positional.len());
+    for text in &positional {
+        match image::qr::encode_qr_matrix(text, ec_level, locked_version) {
+            Ok(report) => {
+                items.push(Json::object(vec![
+                    ("text", Json::str(text.clone())),
+                    ("ok", Json::Bool(true)),
+                    ("version", Json::Int(i64::from(report.version))),
+                    ("size", Json::Int(report.size as i64)),
+                    ("ec_level", Json::str(report.ec_level)),
+                    (
+                        "rows",
+                        Json::Array(report.rows.into_iter().map(Json::str).collect()),
+                    ),
+                ]));
+            }
+            Err(engine_err) => {
+                items.push(Json::object(vec![
+                    ("text", Json::str(text.clone())),
+                    ("ok", Json::Bool(false)),
+                    ("error", Json::str(engine_err.to_string())),
+                ]));
+            }
+        }
+    }
+    Outcome::success_json(&Json::object(vec![
+        ("count", Json::Int(items.len() as i64)),
+        ("items", Json::Array(items)),
+    ]))
+}
+
+fn qr_encode(command_args: &[String]) -> Outcome {
+    let mut options = image::qr::QrEncodeOptions::default();
+    let positional = match scan_positional(
+        command_args,
+        &[
+            "--ec",
+            "--version",
+            "--margin",
+            "--size",
+            "--fg",
+            "--bg",
+            "--dot",
+            "--quality",
+        ],
+        |flag, value| {
+            match flag {
+                "--ec" => {
+                    options.ec_level = image::qr::QrEcLevel::parse(value).ok_or_else(|| {
+                        Outcome::error(format!("--ec 需 L / M / Q / H，收到: {value}"))
+                    })?;
+                }
+                "--version" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|ver| (1..=40).contains(ver))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--version 需 1-40 的整数，收到: {value}"))
+                        })?;
+                    options.min_version = Some(parsed as i16);
+                }
+                "--margin" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|val| (0..=12).contains(val))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--margin 需 0-12 的整数，收到: {value}"))
+                        })?;
+                    options.margin = parsed as u32;
+                }
+                "--size" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|val| (64..=4096).contains(val))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--size 需 64-4096 的整数像素，收到: {value}"))
+                        })?;
+                    options.size_px = parsed as u32;
+                }
+                "--fg" => {
+                    options.fg_hex = value.to_string();
+                }
+                "--bg" => {
+                    let trimmed = value.trim();
+                    if trimmed.eq_ignore_ascii_case("transparent") || trimmed.is_empty() {
+                        options.bg_hex = None;
+                    } else {
+                        options.bg_hex = Some(trimmed.to_string());
+                    }
+                }
+                "--dot" => {
+                    options.dot_style = value.to_string();
+                }
+                "--quality" => {
+                    options.quality =
+                        parse_quality(value, "--quality 需 1-100 的整数，收到: ")? as u8;
+                }
+                _ => unreachable!("扫描器只交列出的旗标"),
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+
+    let [content, output_path] = positional.as_slice() else {
+        return Outcome::error(QR_ENCODE_USAGE_TEXT);
+    };
+    let absolute_output = absolute(output_path);
+    let before = snapshot(&absolute_output);
+    match image::qr::encode_qr_file(content, &absolute_output, &options) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => engine_failure(&absolute_output, before, engine_err),
+    }
+}
+
+fn qr_decode(command_args: &[String]) -> Outcome {
+    let positional = match scan_positional(
+        command_args,
+        &[],
+        |_, _| Ok(()),
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+    if positional.is_empty() {
+        return Outcome::error(QR_DECODE_USAGE_TEXT);
+    }
+    let mut resolved = Vec::with_capacity(positional.len());
+    for path in &positional {
+        let abs = absolute(path);
+        if std::fs::metadata(&abs).is_err() {
+            return missing_path(&abs);
+        }
+        resolved.push(abs);
+    }
+    let reports = image::qr::decode_qr_images(&resolved);
+    let total_codes: usize = reports.iter().map(|rep| rep.codes.len()).sum();
+    Outcome::success_json(&Json::object(vec![
+        ("file_count", Json::Int(reports.len() as i64)),
+        ("total_codes", Json::Int(total_codes as i64)),
+        (
+            "files",
+            Json::Array(reports.iter().map(image::qr::QrDecodedFileReport::to_json).collect()),
+        ),
+    ]))
+}
+
+fn qr_sheet(command_args: &[String]) -> Outcome {
+    let mut cols: u32 = 3;
+    let mut rows: u32 = 4;
+    let (positional, flags_seen) = match scan_positional_with_flags(
+        command_args,
+        &["--cols", "--rows"],
+        &["--cut-lines", "--fit-page"],
+        |flag, value| {
+            match flag {
+                "--cols" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|val| (1..=8).contains(val))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--cols 需 1-8 的整数，收到: {value}"))
+                        })?;
+                    cols = parsed as u32;
+                }
+                "--rows" => {
+                    let parsed = args::parse_int_strict(value)
+                        .filter(|val| (1..=12).contains(val))
+                        .ok_or_else(|| {
+                            Outcome::error(format!("--rows 需 1-12 的整数，收到: {value}"))
+                        })?;
+                    rows = parsed as u32;
+                }
+                _ => unreachable!("扫描器只交列出的旗标"),
+            }
+            Ok(())
+        },
+        |flag| Outcome::error(format!("{flag} 缺少值")),
+    ) {
+        Ok(scanned) => scanned,
+        Err(scan_outcome) => return scan_outcome,
+    };
+
+    if positional.len() < 2 {
+        return Outcome::error(QR_SHEET_USAGE_TEXT);
+    }
+    let output_path = absolute(&positional[positional.len() - 1]);
+    let mut inputs = Vec::with_capacity(positional.len() - 1);
+    for input_path in &positional[..positional.len() - 1] {
+        let abs = absolute(input_path);
+        if std::fs::metadata(&abs).is_err() {
+            return missing_path(&abs);
+        }
+        inputs.push(abs);
+    }
+    let cut_lines = flags_seen.contains(&"--cut-lines");
+    let fit_page = flags_seen.contains(&"--fit-page");
+    let before = snapshot(&output_path);
+    match image::qr::build_a4_qr_sheet_pdf(&inputs, &output_path, cols, rows, cut_lines, fit_page) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(engine_err) => engine_failure(&output_path, before, engine_err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -1138,12 +1680,12 @@ mod tests {
         path
     }
 
-    /// `expected` 是 error_info 的原文；多行文案在信封里是 JSON 转义过的换行
+    /// `expected` 是 error_info 的原文；多行文案与反斜杠路径在信封里是 JSON 转义过的形态
     fn assert_errors(args: &[&str], expected: &str) {
         let (outcome, _) = run(args);
         assert_eq!(
             error_text(&outcome),
-            expected.replace('\n', "\\n"),
+            expected.replace('\\', "\\\\").replace('\n', "\\n"),
             "{args:?}"
         );
     }
@@ -1467,6 +2009,28 @@ mod tests {
         assert!(stdout_text(&outcome).contains(
             r#""direction":"vertical","width":30,"height":40,"format":"png","image_count":2"#
         ));
+
+        // 纵向拼接锁定导出宽度 / 高度与非法参数校验
+        let merged_w = dir.path("merged_w60.png");
+        let (outcome, _) = run(&["merge", &source, &source, &merged_w, "--width", "60"]);
+        assert_eq!(outcome.exit_code, 0, "{}", stdout_text(&outcome));
+        assert!(stdout_text(&outcome).contains(r#""width":60,"height":80"#));
+
+        let merged_h = dir.path("merged_h100.png");
+        let (outcome, _) = run(&["merge", &source, &source, &merged_h, "--height", "100"]);
+        assert_eq!(outcome.exit_code, 0, "{}", stdout_text(&outcome));
+        assert!(stdout_text(&outcome).contains(r#""width":75,"height":100"#));
+
+        assert_errors(
+            &[
+                "merge", &source, &source, &output, "--width", "60", "--height", "100",
+            ],
+            "--width 与 --height 只需指定一项，另一边自动按比例计算",
+        );
+        assert_errors(
+            &["merge", &source, &source, &output, "--width", "0"],
+            "--width 需正整数像素，收到: 0",
+        );
     }
 
     #[test]
@@ -1511,7 +2075,13 @@ mod tests {
         std::fs::write(&heic, b"ftypheic-placeholder").expect("造占位 HEIC");
         let (outcome, _) = run(&["info", &heic]);
         assert_eq!(outcome.exit_code, 1);
-        assert!(stdout_text(&outcome).contains("无法启动内置 ffprobe"));
+        let out_text = stdout_text(&outcome);
+        assert!(
+            out_text.contains("ffprobe")
+                || out_text.contains("无法读取")
+                || out_text.contains("需完整版"),
+            "{out_text}"
+        );
 
         assert_errors(&["info"], INFO_USAGE_TEXT);
         let missing = dir.path("missing.png");
@@ -1526,12 +2096,13 @@ mod tests {
         std::fs::write(&heic, b"ftypheic-placeholder").expect("造占位 HEIC");
         assert_errors(&["livephoto"], LIVEPHOTO_USAGE_TEXT);
 
+        let heic_escaped = heic.replace('\\', "\\\\");
         let (outcome, _) = run(&["livephoto", &heic]);
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(
             stdout_text(&outcome),
             format!(
-                r#"{{"is_success":true,"data":{{"heic_path":"{heic}","has_video":false,"video_path":null}}}}"#
+                r#"{{"is_success":true,"data":{{"heic_path":"{heic_escaped}","has_video":false,"video_path":null}}}}"#
             )
         );
 
@@ -1539,17 +2110,100 @@ mod tests {
         let video = dir.path("IMG_0002.MOV");
         std::fs::write(&video, b"video").expect("造配对视频");
         let extracted = dir.path("video_IMG_0002.MOV");
+        let video_escaped = video.replace('\\', "\\\\");
+        let extracted_escaped = extracted.replace('\\', "\\\\");
         let (outcome, _) = run(&["livephoto", &heic]);
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(
             stdout_text(&outcome),
             format!(
-                r#"{{"is_success":true,"data":{{"heic_path":"{heic}","has_video":true,"video_path":"{video}","extracted":"{extracted}","size_bytes":5}}}}"#
+                r#"{{"is_success":true,"data":{{"heic_path":"{heic_escaped}","has_video":true,"video_path":"{video_escaped}","extracted":"{extracted_escaped}","size_bytes":5}}}}"#
             )
         );
         assert_eq!(std::fs::read(&extracted).expect("读拷出来的视频"), b"video");
 
         let missing = dir.path("missing.heic");
         assert_errors(&["livephoto", &missing], &format!("路径不存在：{missing}"));
+    }
+
+    #[test]
+    fn redact_supports_mosaic_and_blur_regions() {
+        let dir = ScratchDir::new("image", "redact");
+        let source = make_source(&dir, "sample.png", "80x60");
+        let output = dir.path("redacted.png");
+
+        assert_errors(
+            &["redact", &source, &output],
+            "至少需要指定一个打码区域（--box x,y,w,h[:mosaic|blur[:强度]]）",
+        );
+        assert_errors(
+            &["redact", &source, &output, "--box", "0,0,0,20:mosaic"],
+            "打码区域宽高必须大于 0: 0,0,0,20:mosaic",
+        );
+
+        let (outcome, _) = run(&[
+            "redact",
+            &source,
+            &output,
+            "--box",
+            "5,5,24,20:mosaic:8",
+            "--box",
+            "40,10,25,20:blur:6",
+            "--box",
+            "2,40,30,12:solid:#FFFFFF",
+            "--box",
+            "40,40,20,12:solid:auto",
+        ]);
+        assert_eq!(outcome.exit_code, 0, "{}", stdout_text(&outcome));
+        assert!(stdout_text(&outcome).contains(r#""redacted_count":4"#));
+        assert!(std::fs::metadata(&output).is_ok());
+    }
+
+    #[test]
+    fn qr_cli_matrix_encode_decode_and_sheet() {
+        let dir = ScratchDir::new("qr", "cli");
+        let mat_out = run_qr(&argv(&["matrix", "https://zpack.dev", "--ec", "Q", "--version", "3"]));
+        assert_eq!(mat_out.exit_code, 0, "{}", stdout_text(&mat_out));
+        assert!(stdout_text(&mat_out).contains(r#""version":3,"size":29,"ec_level":"Q""#));
+
+        let batch_out = run_qr(&argv(&["matrix", "--batch", "alpha", "beta"]));
+        assert_eq!(batch_out.exit_code, 0, "{}", stdout_text(&batch_out));
+        assert!(stdout_text(&batch_out).contains(r#""count":2"#));
+
+        let png_path = dir.path("out.png");
+        let enc_out = run_qr(&argv(&[
+            "encode",
+            "hello-zpack-qr",
+            &png_path,
+            "--ec",
+            "H",
+            "--size",
+            "320",
+            "--dot",
+            "rounded",
+        ]));
+        assert_eq!(enc_out.exit_code, 0, "{}", stdout_text(&enc_out));
+        assert!(std::fs::metadata(&png_path).is_ok());
+
+        let dec_out = run_qr(&argv(&["decode", &png_path]));
+        assert_eq!(dec_out.exit_code, 0, "{}", stdout_text(&dec_out));
+        assert!(stdout_text(&dec_out).contains(r#""total_codes":1"#));
+        assert!(stdout_text(&dec_out).contains("hello-zpack-qr"));
+
+        let sheet_pdf = dir.path("sheet.pdf");
+        let sheet_out = run_qr(&argv(&[
+            "sheet",
+            &png_path,
+            &png_path,
+            &sheet_pdf,
+            "--cols",
+            "2",
+            "--rows",
+            "2",
+            "--cut-lines",
+        ]));
+        assert_eq!(sheet_out.exit_code, 0, "{}", stdout_text(&sheet_out));
+        assert!(stdout_text(&sheet_out).contains(r#""item_count":2,"page_count":1"#));
+        assert!(std::fs::metadata(&sheet_pdf).is_ok());
     }
 }

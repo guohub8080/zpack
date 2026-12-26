@@ -495,17 +495,19 @@ pub fn delogo_video(
             from_sec,
             to_sec,
         }],
+        None,
         log,
     )
 }
 
-/// 单遍支持多区域去水印或区域马赛克（对标格式工厂多框去台标）
+/// 单遍支持多区域去水印或区域马赛克（对标格式工厂多框去台标，`blur_radius` 为可选自定义模糊像素半径）
 pub fn delogo_video_regions(
     runner: &ToolRunner,
     input: &str,
     output: &str,
     mode: DelogoMode,
     regions: &[DelogoRegion],
+    blur_radius: Option<u32>,
     log: LogFn<'_>,
 ) -> Result<MediaActionReport, EngineError> {
     if regions.is_empty() {
@@ -517,9 +519,20 @@ pub fn delogo_video_regions(
         }
     }
     let info = probe::probe(runner, input)?;
-    if info.video.is_none() {
+    let Some(video_stream) = &info.video else {
         return Err(EngineError::Message("输入文件没有视频流".to_string()));
-    }
+    };
+    let (frame_w, frame_h) = if info.rotation.abs() % 180 == 90 {
+        (
+            video_stream.height.max(1) as u32,
+            video_stream.width.max(1) as u32,
+        )
+    } else {
+        (
+            video_stream.width.max(1) as u32,
+            video_stream.height.max(1) as u32,
+        )
+    };
     let mut args = plain_args();
     args.extend(["-i".to_string(), input.to_string()]);
     match mode {
@@ -527,10 +540,15 @@ pub fn delogo_video_regions(
             let filters: Vec<String> = regions
                 .iter()
                 .map(|region| {
+                    let max_w = frame_w.saturating_sub(2).max(4);
+                    let max_h = frame_h.saturating_sub(2).max(4);
+                    let safe_w = region.width.min(max_w);
+                    let safe_h = region.height.min(max_h);
+                    let safe_x = region.x.clamp(1, frame_w.saturating_sub(1 + safe_w).max(1));
+                    let safe_y = region.y.clamp(1, frame_h.saturating_sub(1 + safe_h).max(1));
                     let enable_expr = time_enable_clause(region.from_sec, region.to_sec);
                     format!(
-                        "delogo=x={}:y={}:w={}:h={}{enable_expr}",
-                        region.x, region.y, region.width, region.height
+                        "delogo=x={safe_x}:y={safe_y}:w={safe_w}:h={safe_h}{enable_expr}",
                     )
                 })
                 .collect();
@@ -549,11 +567,21 @@ pub fn delogo_video_regions(
                 } else {
                     format!("[stage{}]", idx + 1)
                 };
-                let radius = (region.width.min(region.height) / 6).clamp(2, 20);
+                let safe_x = region.x.min(frame_w.saturating_sub(4));
+                let safe_y = region.y.min(frame_h.saturating_sub(4));
+                let safe_w = region.width.min(frame_w.saturating_sub(safe_x)).max(4);
+                let safe_h = region.height.min(frame_h.saturating_sub(safe_y)).max(4);
+                let desired_radius = blur_radius
+                    .unwrap_or_else(|| (safe_w.min(safe_h) / 6).clamp(2, 20))
+                    .clamp(1, 120);
+                // yuv420p 色度平面宽高减半，boxblur 要求 luma_r <= min(w,h)/2 且 chroma_r <= min(w,h)/4
+                let max_luma = (safe_w.min(safe_h) / 2).saturating_sub(1).max(1);
+                let max_chroma = (safe_w.min(safe_h) / 4).saturating_sub(1).max(1);
+                let luma_radius = desired_radius.min(max_luma);
+                let chroma_radius = desired_radius.min(max_chroma);
                 let enable_expr = time_enable_clause(region.from_sec, region.to_sec);
                 chains.push(format!(
-                    "{in_label}split[base{idx}][roi{idx}];[roi{idx}]crop={}:{}:{}:{},boxblur={radius}:1[blur{idx}];[base{idx}][blur{idx}]overlay={}:{}{enable_expr}{out_label}",
-                    region.width, region.height, region.x, region.y, region.x, region.y
+                    "{in_label}split[base{idx}][roi{idx}];[roi{idx}]crop={safe_w}:{safe_h}:{safe_x}:{safe_y},boxblur={luma_radius}:1:{chroma_radius}:1[blur{idx}];[base{idx}][blur{idx}]overlay={safe_x}:{safe_y}{enable_expr}{out_label}",
                 ));
             }
             args.extend([
@@ -607,24 +635,36 @@ pub fn watermark_video(
         return Err(EngineError::Message("输入文件没有视频流".to_string()));
     };
     let alpha = f64::from(opacity.clamp(1, 100)) / 100.0;
+    let disp_w = if info.rotation.abs() % 180 == 90 {
+        video.height.max(1)
+    } else {
+        video.width.max(1)
+    };
     let wm_scale = if scale_percent > 0 {
-        let target_w = ((video.width.max(1) as f64) * f64::from(scale_percent.min(100)) / 100.0)
+        let target_w = ((disp_w as f64) * f64::from(scale_percent.min(100)) / 100.0)
             .round()
             .max(16.0) as i64;
         format!("scale={target_w}:-1,")
     } else {
         String::new()
     };
-    let overlay_pos = match position.trim().to_ascii_lowercase().as_str() {
-        "top-left" | "tl" => format!("{margin}:{margin}"),
-        "top-center" | "tc" => format!("(W-w)/2:{margin}"),
-        "top-right" | "tr" => format!("W-w-{margin}:{margin}"),
-        "center-left" | "cl" => format!("{margin}:(H-h)/2"),
-        "center" | "c" => "(W-w)/2:(H-h)/2".to_string(),
-        "center-right" | "cr" => format!("W-w-{margin}:(H-h)/2"),
-        "bottom-left" | "bl" => format!("{margin}:H-h-{margin}"),
-        "bottom-center" | "bc" => format!("(W-w)/2:H-h-{margin}"),
-        _ => format!("W-w-{margin}:H-h-{margin}"),
+    let custom_xy: Option<(i64, i64)> = position
+        .split_once(',')
+        .and_then(|(lx, ly)| Some((lx.trim().parse().ok()?, ly.trim().parse().ok()?)));
+    let overlay_pos = if let Some((cx, cy)) = custom_xy {
+        format!("{cx}:{cy}")
+    } else {
+        match position.trim().to_ascii_lowercase().as_str() {
+            "top-left" | "tl" => format!("{margin}:{margin}"),
+            "top-center" | "tc" => format!("(W-w)/2:{margin}"),
+            "top-right" | "tr" => format!("W-w-{margin}:{margin}"),
+            "center-left" | "cl" => format!("{margin}:(H-h)/2"),
+            "center" | "c" => "(W-w)/2:(H-h)/2".to_string(),
+            "center-right" | "cr" => format!("W-w-{margin}:(H-h)/2"),
+            "bottom-left" | "bl" => format!("{margin}:H-h-{margin}"),
+            "bottom-center" | "bc" => format!("(W-w)/2:H-h-{margin}"),
+            _ => format!("W-w-{margin}:H-h-{margin}"),
+        }
     };
     let enable_expr = time_enable_clause(from_sec, to_sec);
     let fc = format!(
@@ -1528,6 +1568,7 @@ pub struct MetadataOptions {
     pub genre: Option<String>,
     pub comment: Option<String>,
     pub track: Option<String>,
+    pub encoder: Option<String>,
     pub strip_all: bool,
 }
 
@@ -1541,6 +1582,48 @@ impl MetadataOptions {
             && self.genre.is_none()
             && self.comment.is_none()
             && self.track.is_none()
+            && self.encoder.is_none()
+    }
+}
+
+/// 写入或清除容器的「编码工具」标签。
+///
+/// FFmpeg `avformat_write_header` 在未加 `-fflags +bitexact` 时会无条件把 `encoder` 覆写成
+/// `LavfXX.X.XXX`，加了 `+bitexact` 又会删掉通用 `encoder` 键；因此必须配 `-fflags +bitexact`
+/// 并写入目标容器的原生软件标签键（MP3=`TSSE`、MP4/M4A=`encoding_tool`、WAV/AVI=`ISFT`、
+/// FLAC/OGG/MKV 等=`encoded_by`），清空时则同时抹除所有别名键。
+fn push_encoder_metadata_args(container_ext: &str, encoder: &str, args: &mut Vec<String>) {
+    let trimmed = encoder.trim();
+    if trimmed.is_empty() {
+        for key in ["encoder", "encoded_by", "encoding_tool", "TSSE", "ISFT"] {
+            args.extend(["-metadata".to_string(), format!("{key}=")]);
+        }
+        if matches!(container_ext, "ogg" | "opus") {
+            args.extend(["-metadata:s:a:0".to_string(), "encoded_by=".to_string()]);
+        }
+        return;
+    }
+    match container_ext {
+        "mp3" => {
+            args.extend(["-metadata".to_string(), format!("TSSE={trimmed}")]);
+        }
+        "mp4" | "m4a" | "m4v" | "m4r" | "3gp" | "3g2" => {
+            args.extend(["-metadata".to_string(), format!("encoding_tool={trimmed}")]);
+        }
+        "wav" | "avi" => {
+            args.extend(["-metadata".to_string(), format!("ISFT={trimmed}")]);
+        }
+        "ogg" | "opus" => {
+            args.extend([
+                "-metadata".to_string(),
+                format!("encoded_by={trimmed}"),
+                "-metadata:s:a:0".to_string(),
+                format!("encoded_by={trimmed}"),
+            ]);
+        }
+        _ => {
+            args.extend(["-metadata".to_string(), format!("encoded_by={trimmed}")]);
+        }
     }
 }
 
@@ -1553,10 +1636,11 @@ pub fn edit_metadata(
 ) -> Result<MediaActionReport, EngineError> {
     if opts.is_noop() {
         return Err(EngineError::Message(
-            "至少指定一项元数据操作（--title / --artist / --album / --year / --genre / --comment / --track / --strip-all）"
+            "至少指定一项元数据操作（--title / --artist / --album / --year / --genre / --comment / --track / --encoder / --strip-all）"
                 .to_string(),
         ));
     }
+    let output_ext = container_ext_of(output);
     let mut args = plain_args();
     args.extend([
         "-i".to_string(),
@@ -1568,6 +1652,9 @@ pub fn edit_metadata(
     ]);
     if opts.strip_all {
         args.extend(["-map_metadata".to_string(), "-1".to_string()]);
+    }
+    if opts.strip_all || opts.encoder.is_some() {
+        args.extend(["-fflags".to_string(), "+bitexact".to_string()]);
     }
     let pairs: [(&str, Option<&String>); 7] = [
         ("title", opts.title.as_ref()),
@@ -1585,7 +1672,11 @@ pub fn edit_metadata(
             written.push(key);
         }
     }
-    if container_ext_of(output) == "mp3" {
+    if let Some(encoder) = opts.encoder.as_ref() {
+        push_encoder_metadata_args(output_ext, encoder, &mut args);
+        written.push("encoder");
+    }
+    if output_ext == "mp3" {
         args.extend(["-id3v2_version".to_string(), "3".to_string()]);
     }
     let detail = if opts.strip_all && written.is_empty() {
@@ -1626,6 +1717,9 @@ pub fn merge_audio(
         }
     }
     let has_gap = gap_sec > 0.0;
+    if has_gap && inputs.len() > 1 {
+        total_duration += gap_sec * ((inputs.len() - 1) as f64);
+    }
     let mut args = plain_args();
     for path in inputs {
         args.extend(["-i".to_string(), path.clone()]);
@@ -1690,12 +1784,28 @@ pub fn mix_audio(
         "first" => "first",
         _ => "longest",
     };
-    let mut max_duration = 0.0_f64;
+    let mut probed_durations: Vec<f64> = Vec::with_capacity(inputs.len());
     for path in inputs {
-        if let Ok(info) = probe::probe(runner, path) {
-            max_duration = max_duration.max(info.duration_seconds);
+        if let Ok(info) = probe::probe(runner, path)
+            && info.duration_seconds.is_finite()
+            && info.duration_seconds > 0.0
+        {
+            probed_durations.push(info.duration_seconds);
         }
     }
+    let expected_duration = match mode {
+        "first" => probed_durations.first().copied().unwrap_or(0.0),
+        "shortest" => probed_durations
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min),
+        _ => probed_durations.iter().copied().fold(0.0_f64, f64::max),
+    };
+    let expected_duration = if expected_duration.is_finite() && expected_duration > 0.0 {
+        expected_duration
+    } else {
+        1.0
+    };
     let mut args = plain_args();
     let mut refs = String::new();
     for (idx, path) in inputs.iter().enumerate() {
@@ -1711,7 +1821,7 @@ pub fn mix_audio(
     ]);
     push_audio_container_args(output, &mut args);
     log(format!("混音 {} 条音轨（时长模式 {mode}）", inputs.len()));
-    let size_bytes = run_to_output(runner, &args, output, max_duration.max(1.0), log)?;
+    let size_bytes = run_to_output(runner, &args, output, expected_duration, log)?;
     Ok(MediaActionReport {
         action: "audio-mix".to_string(),
         input: inputs[0].clone(),
@@ -1927,5 +2037,35 @@ mod tests {
         assert_eq!(parse_pad_spec("9:16:white", 1080, 1080).unwrap(), (1080, 1920, "white".to_string()));
         assert_eq!(parse_pad_spec("1920x1080:#111111", 640, 480).unwrap(), (1920, 1080, "#111111".to_string()));
         assert!(parse_pad_spec("bad", 640, 480).is_err());
+    }
+
+    #[test]
+    fn encoder_metadata_maps_native_keys_per_container() {
+        let mut mp3_args = Vec::new();
+        push_encoder_metadata_args("mp3", "zpack Studio", &mut mp3_args);
+        assert_eq!(mp3_args, vec!["-metadata", "TSSE=zpack Studio"]);
+
+        let mut m4a_args = Vec::new();
+        push_encoder_metadata_args("m4a", "zpack Studio", &mut m4a_args);
+        assert_eq!(m4a_args, vec!["-metadata", "encoding_tool=zpack Studio"]);
+
+        let mut wav_args = Vec::new();
+        push_encoder_metadata_args("wav", "zpack Studio", &mut wav_args);
+        assert_eq!(wav_args, vec!["-metadata", "ISFT=zpack Studio"]);
+
+        let mut flac_args = Vec::new();
+        push_encoder_metadata_args("flac", "zpack Studio", &mut flac_args);
+        assert_eq!(flac_args, vec!["-metadata", "encoded_by=zpack Studio"]);
+
+        let mut clear_args = Vec::new();
+        push_encoder_metadata_args("mp3", "  ", &mut clear_args);
+        assert!(clear_args.contains(&"TSSE=".to_string()));
+        assert!(clear_args.contains(&"encoder=".to_string()));
+
+        let only_encoder = MetadataOptions {
+            encoder: Some("MyTool".to_string()),
+            ..MetadataOptions::default()
+        };
+        assert!(!only_encoder.is_noop());
     }
 }

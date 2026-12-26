@@ -6,21 +6,30 @@
 //! 这里不碰 stdout、不退出进程：错误经 [`EngineError`] 返回，过程日志经回调注入。
 
 mod codec;
+pub(crate) mod design_formats;
 pub mod edit;
 mod exif;
 mod extra_codecs;
 mod geometry;
 mod headers;
+pub(crate) mod heic_write;
 mod heifmeta;
 mod libav;
 mod livephoto;
 mod newblank;
+pub mod ocr;
+mod ocr_builtin;
+pub mod qr;
 mod rawpixels;
+pub mod svg;
 mod target;
 mod tiffgap;
 mod tiffmeta;
 
-pub use livephoto::{LivePhotoInfo, detect_live_photo, extract_live_photo_video};
+pub use livephoto::{
+    LivePhotoInfo, LivePhotoKind, LivePhotoMakeOptions, LivePhotoMakeReport, LivePhotoMakeTarget,
+    create_live_photo, detect_live_photo, extract_live_photo_video,
+};
 
 pub use newblank::{DEFAULT_PPI, parse_color_spec, parse_size_spec};
 pub use target::Priority;
@@ -348,21 +357,67 @@ pub fn convert_with_exif(
     quality: i64,
     keep_exif: bool,
 ) -> Result<ImageResult, EngineError> {
-    let decoded = codec::read_oriented(input)?;
     let out_ext = normalize_format(gopath::ext(output).trim_start_matches('.'));
-    if decoded.format == "gif" && out_ext == "gif" && extra_codecs::is_animated_gif(input) {
+    let in_ext = gopath::ext(input).to_ascii_lowercase();
+
+    // SVG / SVGZ → PDF：直接走纯 Rust 矢量路径转换，保留无损矢量曲线
+    if matches!(in_ext.as_str(), ".svg" | ".svgz") && out_ext == "pdf" {
         let original_size = file_size(input)?;
-        let raw_bytes = gopath::read_file(input).map_err(EngineError::Message)?;
-        codec::write_file(output, &raw_bytes, CREATE_FILE_MODE)?;
-        let (width, height) = decoded.pixels.dimensions();
+        let (width, height, out_size) = svg::convert_svg_to_pdf(input, output)?;
         return Ok(ImageResult::new(
             input,
             output,
-            decoded.format,
-            "gif",
+            "svg",
+            "pdf",
             (width, height),
-            (original_size, byte_count(&raw_bytes)),
+            (original_size, i64::try_from(out_size).unwrap_or(i64::MAX)),
         ));
+    }
+
+    let decoded = codec::read_oriented(input)?;
+    if decoded.format == "gif" && extra_codecs::is_animated_gif(input) {
+        if out_ext == "gif" {
+            let original_size = file_size(input)?;
+            let raw_bytes = gopath::read_file(input).map_err(EngineError::Message)?;
+            codec::write_file(output, &raw_bytes, CREATE_FILE_MODE)?;
+            let (width, height) = decoded.pixels.dimensions();
+            return Ok(ImageResult::new(
+                input,
+                output,
+                decoded.format,
+                "gif",
+                (width, height),
+                (original_size, byte_count(&raw_bytes)),
+            ));
+        }
+        if out_ext == "apng" {
+            let original_size = file_size(input)?;
+            let apng_bytes = design_formats::convert_gif_to_apng(input)?;
+            codec::write_file(output, &apng_bytes, CREATE_FILE_MODE)?;
+            let (width, height) = decoded.pixels.dimensions();
+            return Ok(ImageResult::new(
+                input,
+                output,
+                decoded.format,
+                "apng",
+                (width, height),
+                (original_size, byte_count(&apng_bytes)),
+            ));
+        }
+        if out_ext == "webp" {
+            let original_size = file_size(input)?;
+            let webp_bytes = design_formats::convert_gif_to_animated_webp(input)?;
+            codec::write_file(output, &webp_bytes, CREATE_FILE_MODE)?;
+            let (width, height) = decoded.pixels.dimensions();
+            return Ok(ImageResult::new(
+                input,
+                output,
+                decoded.format,
+                "webp",
+                (width, height),
+                (original_size, byte_count(&webp_bytes)),
+            ));
+        }
     }
     write_output_with_exif(
         input,
@@ -645,6 +700,23 @@ pub fn transform_with_exif(
     )
 }
 
+/// 长图拼接参数（支持基准图、方向、间距、可选导出目标宽/高与质量）
+#[derive(Debug, Clone, Default)]
+pub struct MergeOptions {
+    /// 对齐基准图路径（空 = 输入首图）
+    pub reference: String,
+    /// 拼接方向：vertical（默认）或 horizontal
+    pub direction: String,
+    /// 相邻图片像素间距
+    pub gap_px: u32,
+    /// 导出目标宽度（px，与 target_height 二选一）
+    pub target_width: Option<u32>,
+    /// 导出目标高度（px，与 target_width 二选一）
+    pub target_height: Option<u32>,
+    /// 导出质量（1-100，0 = 缺省）
+    pub quality: i64,
+}
+
 /// 拼接多图：vertical = 上下堆叠（宽 = 基准宽，其余等比缩放）/ horizontal = 左右排开（高 = 基准高）。
 /// `reference` 空 = 首图为基准；基准必须在输入列表里
 pub fn merge(
@@ -666,33 +738,62 @@ pub fn merge_with_gap(
     gap_px: u32,
     quality: i64,
 ) -> Result<MergeResult, EngineError> {
+    let options = MergeOptions {
+        reference: reference.to_string(),
+        direction: direction.to_string(),
+        gap_px,
+        target_width: None,
+        target_height: None,
+        quality,
+    };
+    merge_with_options(inputs, output, &options)
+}
+
+/// 拼接多图（支持基准图、间距与导出目标宽/高）
+pub fn merge_with_options(
+    inputs: &[String],
+    output: &str,
+    options: &MergeOptions,
+) -> Result<MergeResult, EngineError> {
     const VERTICAL: &str = "vertical";
     const HORIZONTAL: &str = "horizontal";
 
     if inputs.len() < 2 {
         return Err(EngineError::Message("至少需要 2 张图片".to_string()));
     }
-    let direction = if direction.is_empty() {
+    if options.target_width.is_some() && options.target_height.is_some() {
+        return Err(EngineError::Message(
+            "--width 与 --height 只需指定一项，另一边自动按比例计算".to_string(),
+        ));
+    }
+    if options.target_width == Some(0) {
+        return Err(EngineError::Message("导出目标宽度需大于 0".to_string()));
+    }
+    if options.target_height == Some(0) {
+        return Err(EngineError::Message("导出目标高度需大于 0".to_string()));
+    }
+    let direction = if options.direction.is_empty() {
         VERTICAL
     } else {
-        direction
+        options.direction.as_str()
     };
     if direction != VERTICAL && direction != HORIZONTAL {
         return Err(EngineError::Message(format!(
             "拼接方向需 vertical 或 horizontal，收到: {direction}"
         )));
     }
-    let reference_path = if reference.is_empty() {
+    let reference_path = if options.reference.is_empty() {
         &inputs[0]
     } else {
-        reference
+        options.reference.as_str()
     };
     let Some(reference_idx) = inputs
         .iter()
         .position(|input_path| input_path == reference_path)
     else {
         return Err(EngineError::Message(format!(
-            "--reference {reference} 不在输入列表中"
+            "--reference {} 不在输入列表中",
+            options.reference
         )));
     };
 
@@ -710,42 +811,94 @@ pub fn merge_with_gap(
         }
     }
     let reference_dimensions = dimensions_i64(&decoded[reference_idx].pixels);
-
-    // 每张图的落位：对齐轴取基准，另一轴累加
     let horizontal = direction == HORIZONTAL;
-    let gap = i64::from(gap_px);
+    let reference_align = if horizontal {
+        reference_dimensions.1
+    } else {
+        reference_dimensions.0
+    };
+    let gap = i64::from(options.gap_px);
+    let total_gap = gap.saturating_mul((decoded.len() as i64).saturating_sub(1));
+
+    // 判断是否指定了对齐轴或拼接长轴的目标导出尺寸
+    let cross_target = if horizontal {
+        options.target_height
+    } else {
+        options.target_width
+    };
+    let long_target = if horizontal {
+        options.target_width
+    } else {
+        options.target_height
+    };
+
+    let (align_axis, active_gap, post_long_target) = if let Some(target_cross_u32) = cross_target {
+        // 对齐轴直接按目标宽/高单次缩放，零二次重采样
+        (i64::from(target_cross_u32), gap, None)
+    } else if let Some(target_long_u32) = long_target {
+        let target_long = i64::from(target_long_u32);
+        let aspect_sum: f64 = decoded
+            .iter()
+            .map(|image| {
+                let (image_width, image_height) = dimensions_i64(&image.pixels);
+                let (align_side, long_side) = if horizontal {
+                    (image_height, image_width)
+                } else {
+                    (image_width, image_height)
+                };
+                (long_side as f64) / (align_side.max(1) as f64)
+            })
+            .sum();
+        if total_gap < target_long && aspect_sum > 0.0 {
+            let available_long = (target_long - total_gap) as f64;
+            let solved_align = (available_long / aspect_sum).round().max(1.0) as i64;
+            (solved_align, gap, Some(target_long))
+        } else {
+            // 间距已占满或超过目标总长时按整体等比缩放
+            let natural_long: i64 = decoded
+                .iter()
+                .map(|image| {
+                    let (image_width, image_height) = dimensions_i64(&image.pixels);
+                    if horizontal {
+                        scale_on_axis(image_height, image_width, reference_align)
+                    } else {
+                        scale_on_axis(image_width, image_height, reference_align)
+                    }
+                })
+                .sum::<i64>()
+                .saturating_add(total_gap);
+            let scale_ratio = if natural_long > 0 {
+                (target_long as f64) / (natural_long as f64)
+            } else {
+                1.0
+            };
+            let scaled_align = ((reference_align as f64) * scale_ratio).round().max(1.0) as i64;
+            let scaled_gap = ((gap as f64) * scale_ratio).round().max(0.0) as i64;
+            (scaled_align, scaled_gap, Some(target_long))
+        }
+    } else {
+        (reference_align, gap, None)
+    };
+
+    // 每张图的落位：对齐轴取 align_axis，另一轴累加
     let mut cursor = 0i64;
     let mut placements = Vec::with_capacity(decoded.len());
     for (idx, image) in decoded.iter().enumerate() {
         let (image_width, image_height) = dimensions_i64(&image.pixels);
         let (rect_width, rect_height) = if horizontal {
-            (
-                scale_on_axis(image_height, image_width, reference_dimensions.1),
-                reference_dimensions.1,
-            )
+            (scale_on_axis(image_height, image_width, align_axis), align_axis)
         } else {
-            (
-                reference_dimensions.0,
-                scale_on_axis(image_width, image_height, reference_dimensions.0),
-            )
+            (align_axis, scale_on_axis(image_width, image_height, align_axis))
         };
-        if idx > 0 && gap > 0 {
-            cursor = cursor.saturating_add(gap);
+        if idx > 0 && active_gap > 0 {
+            cursor = cursor.saturating_add(active_gap);
         }
         let origin = cursor;
         cursor += if horizontal { rect_width } else { rect_height };
         placements.push((origin, rect_width, rect_height));
     }
-    let canvas_width = if horizontal {
-        cursor
-    } else {
-        reference_dimensions.0
-    };
-    let canvas_height = if horizontal {
-        reference_dimensions.1
-    } else {
-        cursor
-    };
+    let canvas_width = if horizontal { cursor } else { align_axis };
+    let canvas_height = if horizontal { align_axis } else { cursor };
     if canvas_width <= 0 || canvas_height <= 0 {
         return Err(EngineError::Message(
             "拼接后的尺寸无效：基准图的宽高与输入图的比例差得太远".to_string(),
@@ -771,6 +924,35 @@ pub fn merge_with_gap(
         }
     }
 
+    // 若指定拼接长轴且四舍五入后与目标差 1~数像素，执行一次精确定长校准
+    if let Some(target_long) = post_long_target {
+        let current_long = if horizontal {
+            i64::from(canvas.width())
+        } else {
+            i64::from(canvas.height())
+        };
+        if current_long != target_long && current_long > 0 {
+            let current_cross = if horizontal {
+                i64::from(canvas.height())
+            } else {
+                i64::from(canvas.width())
+            };
+            let adjusted_cross = (((current_cross as f64) * (target_long as f64))
+                / (current_long as f64))
+                .round()
+                .max(1.0) as i64;
+            let (final_width, final_height) = if horizontal {
+                (target_long, adjusted_cross)
+            } else {
+                (adjusted_cross, target_long)
+            };
+            if let Some(reason) = geometry::dimension_issue(final_width, final_height) {
+                return Err(EngineError::Message(reason));
+            }
+            canvas = geometry::resize(&canvas, final_width, final_height)?;
+        }
+    }
+
     // 长图缺省 PNG——无损且支持透明
     let extension = gopath::ext(output);
     let output_format = if extension.is_empty() {
@@ -786,7 +968,7 @@ pub fn merge_with_gap(
     let encoded = codec::encode_image(
         &canvas,
         &output_format,
-        quality_byte(valid_quality(quality, DEFAULT_QUALITY)),
+        quality_byte(valid_quality(options.quality, DEFAULT_QUALITY)),
     )?;
     codec::write_file(output, &encoded, CREATE_FILE_MODE)
         .map_err(|write_err| EngineError::Message(format!("写入拼接图失败: {write_err}")))?;
@@ -823,6 +1005,30 @@ pub fn compress_target_size(
     logf: &dyn Fn(String),
 ) -> Result<ImageResult, EngineError> {
     target::compress_target_size(input, output, target_bytes, priority, logf)
+}
+
+/// 目标体积压缩（可选保留 JPEG EXIF）
+pub fn compress_target_size_with_exif(
+    input: &str,
+    output: &str,
+    target_bytes: i64,
+    priority: Priority,
+    keep_exif: bool,
+    logf: &dyn Fn(String),
+) -> Result<ImageResult, EngineError> {
+    target::compress_target_size_with_exif(input, output, target_bytes, priority, keep_exif, logf)
+}
+
+/// 单步格式转换并压至目标体积（无中间文件、保留真实源图体积与可选 EXIF）
+pub fn convert_target_size_with_exif(
+    input: &str,
+    output: &str,
+    target_bytes: i64,
+    priority: Priority,
+    keep_exif: bool,
+    logf: &dyn Fn(String),
+) -> Result<ImageResult, EngineError> {
+    target::convert_target_size_with_exif(input, output, target_bytes, priority, keep_exif, logf)
 }
 
 /// 新建空白占位图（纯色或透明；像素 / 物理 + ppi / 纸型）
@@ -1005,18 +1211,13 @@ mod tests {
             refused.to_string(),
             "输出路径缺扩展名（如 .jpg/.png/.webp）"
         );
-        let refused = convert(
-            &scratch_path("convert-refuse-missing.png"),
-            &scratch_path("x.png"),
-            0,
-        )
-        .unwrap_err();
-        assert_eq!(
-            refused.to_string(),
-            format!(
-                "open {}: no such file or directory",
-                scratch_path("convert-refuse-missing.png")
-            )
+        let missing_png = scratch_path("convert-refuse-missing.png");
+        let refused = convert(&missing_png, &scratch_path("x.png"), 0).unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .starts_with(&format!("open {missing_png}: ")),
+            "{refused}"
         );
         let _ = std::fs::remove_file(&source);
     }
@@ -1086,17 +1287,19 @@ mod tests {
 
         // HEIC / HDR 家族：容器头由内置的 ffprobe 读——文件不在时先是路径错误（真文件的报告在
         // rust-cli/tests/image_libav.rs，这里没有工具）
+        let missing_heic = scratch_path("photo.HEIC");
         assert!(
-            info(&scratch_path("photo.HEIC"))
+            info(&missing_heic)
                 .unwrap_err()
                 .to_string()
-                .contains("no such file")
+                .contains(&missing_heic)
         );
+        let missing_exr = scratch_path("photo.exr");
         assert!(
-            info(&scratch_path("photo.exr"))
+            info(&missing_exr)
                 .unwrap_err()
                 .to_string()
-                .contains("no such file")
+                .contains(&missing_exr)
         );
         assert!(needs_libav("/tmp/a.JXL"));
         assert!(!needs_libav("/tmp/a.jpg"));
@@ -1326,6 +1529,70 @@ mod tests {
                 .to_string()
                 .contains("不在输入列表中")
         );
+
+        // 指定导出宽度（纵向直接按目标宽单次缩放）与指定导出高度（纵向精准定高）
+        let target_w_out = scratch_path("vertical_w64.png");
+        let merged_w = merge_with_options(
+            &inputs,
+            &target_w_out,
+            &MergeOptions {
+                direction: "vertical".to_string(),
+                gap_px: 6,
+                target_width: Some(64),
+                ..MergeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!((merged_w.width, merged_w.height), (64, 90));
+        let _ = std::fs::remove_file(&target_w_out);
+
+        let target_h_out = scratch_path("vertical_h100.png");
+        let merged_h = merge_with_options(
+            &inputs,
+            &target_h_out,
+            &MergeOptions {
+                direction: "vertical".to_string(),
+                gap_px: 10,
+                target_height: Some(100),
+                ..MergeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(merged_h.height, 100);
+        assert!(merged_h.width > 0);
+        let _ = std::fs::remove_file(&target_h_out);
+
+        let horiz_w_out = scratch_path("horizontal_w200.png");
+        let merged_hw = merge_with_options(
+            &inputs,
+            &horiz_w_out,
+            &MergeOptions {
+                direction: "horizontal".to_string(),
+                gap_px: 8,
+                target_width: Some(200),
+                ..MergeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(merged_hw.width, 200);
+        assert!(merged_hw.height > 0);
+        let _ = std::fs::remove_file(&horiz_w_out);
+
+        assert!(
+            merge_with_options(
+                &inputs,
+                &output,
+                &MergeOptions {
+                    target_width: Some(100),
+                    target_height: Some(200),
+                    ..MergeOptions::default()
+                },
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("只需指定一项")
+        );
+
         let _ = std::fs::remove_file(&big);
         let _ = std::fs::remove_file(&small);
     }

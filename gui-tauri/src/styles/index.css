@@ -4,13 +4,12 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /*
- * 覆盖 Tailwind v4 字体变量（@layer utilities 的 .font-sans / .font-mono 直接读取此处）：
- * --font-mono 在 JetBrains Mono Z 之后紧接 MiSans Z 与 Microsoft YaHei UI，且不留泛用 monospace 尾项，
- * 避免 Windows Chromium 遇中文回落到新宋体（NSimSun / SimSun）。
+ * 全应用统一使用单一字体 MiSans Z（--font-sans 与 --font-mono 同源，数值对齐由 tabular-nums 保证），
+ * 消除中英文/数字混排时的双字体割裂感，也不再打包加载 JetBrains Mono。
  */
 @theme {
   --font-sans: "MiSans Z", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: "JetBrains Mono Z", "MiSans Z", "Microsoft YaHei UI", "PingFang SC", ui-monospace, Consolas, sans-serif;
+  --font-mono: "MiSans Z", "Microsoft YaHei UI", "PingFang SC", -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
 :root {
@@ -28,6 +27,7 @@
   --primary-hover: #2b568c;
   --primary-pressed: #24486f;
   --primary-foreground: #ffffff;
+  --ring: color-mix(in srgb, var(--primary) 22%, transparent);
   --pill: #376db5;
   --pill-hover: #497cc0;
   --brand-green: #72c3a0;
@@ -37,6 +37,10 @@
   --danger-hover: rgba(220, 38, 38, 0.08);
   --remove-badge: #d8262c;
   --drop-haze: rgba(55, 109, 181, 0.08);
+  --shadow-xs: 0 1px 2px 0 rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 1px 2px 0 rgba(15, 23, 42, 0.03);
+  --shadow-popup: 0 12px 32px -4px rgba(15, 23, 42, 0.14), 0 4px 10px -2px rgba(15, 23, 42, 0.06);
+  --tab-pill-shadow: 0 1px 2px 0 rgba(15, 23, 42, 0.07);
   color-scheme: light;
 }
 
@@ -55,6 +59,7 @@
   --primary-hover: #73ace0;
   --primary-pressed: #4a88bd;
   --primary-foreground: #ffffff;
+  --ring: color-mix(in srgb, var(--primary) 28%, transparent);
   --pill: #2b568c;
   --pill-hover: #3d6ca6;
   --brand-green: #72c3a0;
@@ -64,6 +69,10 @@
   --danger-hover: rgba(239, 68, 68, 0.16);
   --remove-badge: #d47474;
   --drop-haze: rgba(91, 155, 213, 0.11);
+  --shadow-xs: 0 1px 2px 0 rgba(0, 0, 0, 0.2);
+  --shadow-card: 0 1px 2px 0 rgba(0, 0, 0, 0.22);
+  --shadow-popup: 0 18px 42px -6px rgba(0, 0, 0, 0.56), 0 4px 12px -2px rgba(0, 0, 0, 0.34);
+  --tab-pill-shadow: 0 1px 2px 0 rgba(0, 0, 0, 0.32);
   color-scheme: dark;
 }
 
@@ -84,9 +93,16 @@
     overflow: hidden;
   }
 
+  /* Base UI Portal 要求应用根容器开启独立层叠上下文，确保浮层恒高于主体且无需硬编码极高 z-index */
+  #root {
+    isolation: isolate;
+  }
+
   code,
-  pre {
-    font-family: var(--font-mono);
+  pre,
+  .font-mono {
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
   }
 
   button,
@@ -124,27 +140,6 @@
 
 ::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--foreground) 32%, transparent);
-}
-
-/* 透明交互 range 滑块：使原生滑块热区宽度与自定义圆钮像素对齐 */
-input[type="range"].zpack-range-overlay {
-  -webkit-appearance: none;
-  appearance: none;
-  margin: 0;
-}
-
-input[type="range"].zpack-range-md::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 16px;
-  height: 16px;
-}
-
-input[type="range"].zpack-range-sm::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
-  width: 12px;
-  height: 12px;
 }
 
 @keyframes zpack-indeterminate {

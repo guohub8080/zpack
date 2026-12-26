@@ -73,6 +73,9 @@ pub fn dispatch(command_path: &str, command_args: &[String], hooks: &mut Hooks) 
         "burn" => burncmd::run_burn(command_args, hooks),
         "ebook" => ebookcmd::run_ebook(command_args, hooks),
         "rename" => renamecmd::run_rename(command_args, hooks),
+        "font" => officecmd::run_font(command_args),
+        "subtitle" => mediacmd::run_subtitle_convert(command_args),
+        "qr" => imagecmd::run_qr(command_args),
         // 命令目录里有的命令上面都有；这条只挡「目录里加了、实现忘了写」
         _ => Outcome::error(format!("这个命令还没有 Rust 实现：{command_path}")),
     }

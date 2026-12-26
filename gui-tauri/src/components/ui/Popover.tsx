@@ -1,30 +1,73 @@
-import * as PopoverPrimitive from "@radix-ui/react-popover";
-import type { ComponentPropsWithoutRef } from "react";
+import { Popover as BasePopover } from "@base-ui/react/popover";
+import {
+  type ComponentPropsWithoutRef,
+  isValidElement,
+  type ReactElement,
+} from "react";
 import { cn } from "@/lib/cn";
 
-export const Popover = PopoverPrimitive.Root;
-export const PopoverTrigger = PopoverPrimitive.Trigger;
-export const PopoverAnchor = PopoverPrimitive.Anchor;
+export const Popover = BasePopover.Root;
+
+export interface PopoverTriggerProps
+  extends ComponentPropsWithoutRef<typeof BasePopover.Trigger> {
+  /** 兼容子元素直渲写法（自动映射为 Base UI `render` 属性，零多余包装节点） */
+  asChild?: boolean;
+}
+
+export function PopoverTrigger({
+  asChild = false,
+  children,
+  render,
+  ...props
+}: PopoverTriggerProps) {
+  if (asChild && !render && isValidElement(children)) {
+    return (
+      <BasePopover.Trigger
+        render={children as ReactElement<Record<string, unknown>>}
+        {...props}
+      />
+    );
+  }
+  return (
+    <BasePopover.Trigger render={render} {...props}>
+      {children}
+    </BasePopover.Trigger>
+  );
+}
+
+export interface PopoverContentProps
+  extends ComponentPropsWithoutRef<typeof BasePopover.Popup> {
+  align?: ComponentPropsWithoutRef<typeof BasePopover.Positioner>["align"];
+  side?: ComponentPropsWithoutRef<typeof BasePopover.Positioner>["side"];
+  sideOffset?: number;
+  collisionPadding?: number;
+}
 
 export function PopoverContent({
   className,
   align = "start",
+  side = "bottom",
   sideOffset = 6,
   collisionPadding = 10,
   ...props
-}: ComponentPropsWithoutRef<typeof PopoverPrimitive.Content>) {
+}: PopoverContentProps) {
   return (
-    <PopoverPrimitive.Portal>
-      <PopoverPrimitive.Content
+    <BasePopover.Portal>
+      <BasePopover.Positioner
+        side={side}
         align={align}
         sideOffset={sideOffset}
         collisionPadding={collisionPadding}
-        className={cn(
-          "animate-popover-in z-[100] rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-[var(--foreground)] shadow-[0_10px_28px_rgba(15,23,42,0.14),0_2px_6px_rgba(15,23,42,0.06)] outline-none dark:shadow-[0_16px_40px_rgba(0,0,0,0.52)]",
-          className,
-        )}
-        {...props}
-      />
-    </PopoverPrimitive.Portal>
+        className="z-50 outline-none"
+      >
+        <BasePopover.Popup
+          className={cn(
+            "relative origin-[var(--transform-origin)] rounded-xl border border-[var(--border)] bg-[var(--surface)] not-dark:bg-clip-padding p-3 text-[var(--foreground)] shadow-lg/5 outline-none transition-[transform,scale,opacity] duration-150 ease-out before:pointer-events-none before:absolute before:inset-0 before:rounded-[11px] before:shadow-[0_1px_rgba(0,0,0,0.04)] data-[ending-style]:scale-98 data-[ending-style]:opacity-0 data-[instant]:transition-none data-[starting-style]:scale-98 data-[starting-style]:opacity-0 dark:shadow-[var(--shadow-popup)] dark:before:shadow-[0_-1px_rgba(255,255,255,0.06)]",
+            className,
+          )}
+          {...props}
+        />
+      </BasePopover.Positioner>
+    </BasePopover.Portal>
   );
 }

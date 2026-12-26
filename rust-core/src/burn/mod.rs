@@ -836,8 +836,14 @@ mod tests {
         };
 
         // 1) appendable 且未带 --blank：直走 burn_append，不建临时目录
-        let outcome = burn_with(&backend, &[file_text.clone()], &BurnFlags::default(), &temp_dir, &log)
-            .expect("续刻成功");
+        let outcome = burn_with(
+            &backend,
+            std::slice::from_ref(&file_text),
+            &BurnFlags::default(),
+            &temp_dir,
+            &log,
+        )
+        .expect("续刻成功");
         assert_eq!(outcome.image, "imapi2-session:E:\\");
         assert_eq!(outcome.size_bytes, 4096);
         assert!(!Path::new(&temp_dir).exists(), "直走续刻不应创建临时镜像目录");
@@ -848,8 +854,14 @@ mod tests {
             blank: true,
             ..Default::default()
         };
-        let outcome = burn_with(&backend, &[file_text.clone()], &blank_flags, &temp_dir, &log)
-            .expect("擦除重写成功");
+        let outcome = burn_with(
+            &backend,
+            std::slice::from_ref(&file_text),
+            &blank_flags,
+            &temp_dir,
+            &log,
+        )
+        .expect("擦除重写成功");
         assert!(outcome.image.starts_with(&temp_dir));
         assert_eq!(APPEND_CALLS.lock().expect("续刻锁").len(), 1);
 

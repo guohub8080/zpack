@@ -114,11 +114,13 @@ export function OpenSettingRow({
  */
 export function SingleFileCard({
   path,
+  displayLabel,
   sizeBytes,
   metaBadge,
   onClear,
 }: {
   path: string;
+  displayLabel?: string;
   sizeBytes: number | null;
   metaBadge?: string;
   onClear: () => void;
@@ -129,7 +131,7 @@ export function SingleFileCard({
         <ArtIcon kind="file" className="h-[16px] w-[16px]" />
         <div className="min-w-0 flex-1">
           <div className="select-text break-all font-mono text-[12px] leading-relaxed text-[var(--foreground)]">
-            {path}
+            {displayLabel ?? path}
           </div>
           {metaBadge && (
             <div className="mt-0.5 font-mono text-[11px] text-[var(--muted-foreground)]">

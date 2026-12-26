@@ -174,7 +174,7 @@ export function PdfPageContextMenu({
         label="统一页面尺寸…"
         trailing={
           resizeBadge ? (
-            <span className="rounded bg-[color-mix(in_srgb,var(--primary)_13%,transparent)] px-1.5 py-0.2 font-mono text-[10.5px] font-semibold text-[var(--primary)]">
+            <span className="rounded bg-[color-mix(in_srgb,var(--primary)_13%,transparent)] px-1.5 py-0.2 font-mono text-[10.5px] font-semibold text-[var(--primary)] transition-colors group-hover/menuitem:bg-white/20 group-hover/menuitem:text-[var(--primary-foreground)]">
               {resizeBadge}
             </span>
           ) : undefined
@@ -234,16 +234,24 @@ function MenuRow({
       role="menuitem"
       onClick={onClick}
       className={cn(
-        "flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[12.5px] font-medium transition-colors duration-100",
+        "group/menuitem flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] font-medium transition-colors duration-100",
         tone === "danger"
-          ? "text-[var(--danger)] hover:bg-[var(--danger-hover)]"
+          ? "text-[var(--danger)] hover:bg-[var(--danger)] hover:text-white"
           : tone === "success"
-            ? "text-[var(--success)] hover:bg-[color-mix(in_srgb,var(--success)_13%,transparent)]"
-            : "text-[var(--foreground)] hover:bg-[var(--surface-hover)]",
+            ? "text-[var(--success)] hover:bg-[var(--success)] hover:text-white"
+            : "text-[var(--foreground)] hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)]",
       )}
     >
       <span className="flex min-w-0 items-center gap-2">
-        <span className={cn(tone === "default" && "text-[var(--muted-foreground)]")}>{icon}</span>
+        <span
+          className={cn(
+            "transition-colors",
+            tone === "default" &&
+              "text-[var(--muted-foreground)] group-hover/menuitem:text-[var(--primary-foreground)]",
+          )}
+        >
+          {icon}
+        </span>
         <span className="truncate">{label}</span>
       </span>
       {trailing}

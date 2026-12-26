@@ -1,9 +1,9 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import type { EngineInfo, EngineReply, PathInfo } from "@/types/app";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import type { DiscExistingSummary, EngineInfo, EngineReply, PathInfo } from "@/types/app";
 
 export interface StartTaskPayload {
   args: string[];
@@ -17,6 +17,7 @@ export interface StartTaskPipelinePayload {
   steps: string[][];
   workingDir?: string | null;
   partialOutput?: string | null;
+  cleanupFiles?: string[] | null;
 }
 
 export interface TaskEventPayload {
@@ -32,6 +33,72 @@ export interface TaskEventPayload {
 export interface NativeDropEvent {
   type: "enter" | "over" | "drop" | "leave";
   paths: string[];
+  /** 拖放光标在 WebView 视口内的逻辑 CSS 坐标（px） */
+  position?: { x: number; y: number };
+}
+
+interface RegisteredDropZone {
+  id: string;
+  getRect: () => DOMRect | null;
+  onHoverChange: (hovering: boolean) => void;
+  onDrop: (paths: string[]) => void;
+}
+
+const registeredDropZones: RegisteredDropZone[] = [];
+
+/** 注册局部原生文件拖放区域（命中时优先于整窗全局拖放遮罩，常用于水印 Logo 拖放框） */
+export function registerNativeDropZone(zone: RegisteredDropZone): () => void {
+  registeredDropZones.push(zone);
+  return () => {
+    const idx = registeredDropZones.findIndex((item) => item.id === zone.id);
+    if (idx >= 0) {
+      registeredDropZones.splice(idx, 1);
+    }
+  };
+}
+
+/** 尝试将原生拖放事件路由给命中的局部拖放区；返回 true 表示已被局部区域接管 */
+export function dispatchScopedNativeDrop(event: NativeDropEvent): boolean {
+  if (registeredDropZones.length === 0) {
+    return false;
+  }
+  if (event.type === "leave") {
+    for (const zone of registeredDropZones) {
+      zone.onHoverChange(false);
+    }
+    return false;
+  }
+  const pos = event.position;
+  let matched: RegisteredDropZone | null = null;
+  if (pos) {
+    for (let idx = registeredDropZones.length - 1; idx >= 0; idx -= 1) {
+      const zone = registeredDropZones[idx];
+      const rect = zone.getRect();
+      if (
+        rect &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        pos.x >= rect.left &&
+        pos.x <= rect.right &&
+        pos.y >= rect.top &&
+        pos.y <= rect.bottom
+      ) {
+        matched = zone;
+        break;
+      }
+    }
+  }
+  const isHoveringEvent = event.type === "enter" || event.type === "over";
+  for (const zone of registeredDropZones) {
+    zone.onHoverChange(matched !== null && zone.id === matched.id && isHoveringEvent);
+  }
+  if (!matched) {
+    return false;
+  }
+  if (event.type === "drop" && event.paths.length > 0) {
+    matched.onDrop(event.paths);
+  }
+  return true;
 }
 
 export function isTauriRuntime(): boolean {
@@ -66,6 +133,81 @@ export async function measurePaths(paths: string[], deep: boolean): Promise<Path
   return invoke<PathInfo[]>("measure_paths", { paths, deep });
 }
 
+export interface FileMetaEntry {
+  path: string;
+  exists: boolean;
+  isDir: boolean;
+  size: number | null;
+  createdMs: number | null;
+  modifiedMs: number | null;
+  accessedMs: number | null;
+  readonly: boolean;
+  hidden: boolean | null;
+  supportsSetCreated: boolean;
+  supportsSetHidden: boolean;
+  error: string | null;
+}
+
+export interface FileMetaUndoSnapshot {
+  path: string;
+  createdMs: number | null;
+  modifiedMs: number | null;
+  accessedMs: number | null;
+  readonly: boolean;
+  hidden: boolean | null;
+}
+
+export interface FileMetaApplyPlan {
+  paths: string[];
+  recursive: boolean;
+  timeMode: "exact" | "sync" | "offset" | "none";
+  createdMs: number | null;
+  modifiedMs: number | null;
+  accessedMs: number | null;
+  syncSource: "modified" | "created" | "accessed";
+  offsetMs: number;
+  applyCreated: boolean;
+  applyModified: boolean;
+  applyAccessed: boolean;
+  readonly: boolean | null;
+  hidden: boolean | null;
+}
+
+export interface FileMetaFailure {
+  path: string;
+  reason: string;
+}
+
+export interface FileMetaApplyReport {
+  updatedCount: number;
+  totalCount: number;
+  failures: FileMetaFailure[];
+  undoSnapshots: FileMetaUndoSnapshot[];
+}
+
+export async function inspectFileMeta(paths: string[]): Promise<FileMetaEntry[]> {
+  if (!isTauriRuntime() || paths.length === 0) {
+    return [];
+  }
+  return invoke<FileMetaEntry[]>("inspect_file_meta", { paths });
+}
+
+export async function applyFileMeta(plan: FileMetaApplyPlan): Promise<FileMetaApplyReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<FileMetaApplyReport>("apply_file_meta", { plan });
+}
+
+export async function restoreFileMeta(
+  snapshots: FileMetaUndoSnapshot[],
+): Promise<FileMetaApplyReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<FileMetaApplyReport>("restore_file_meta", { snapshots });
+}
+
 export async function inspectStorageLocation(paths: string[]): Promise<StorageLocationInfo> {
   if (!isTauriRuntime() || paths.length === 0) {
     return {
@@ -77,6 +219,24 @@ export async function inspectStorageLocation(paths: string[]): Promise<StorageLo
     };
   }
   return invoke<StorageLocationInfo>("inspect_storage_location", { paths });
+}
+
+export async function inspectDiscMedia(
+  devicePath: string,
+  status: string,
+): Promise<DiscExistingSummary> {
+  if (!isTauriRuntime() || status === "no-media" || status === "blank") {
+    return {
+      hasContent: false,
+      volumeLabel: "",
+      filesystem: "",
+      usedBytes: null,
+      freeBytes: null,
+      entries: [],
+      totalCount: 0,
+    };
+  }
+  return invoke<DiscExistingSummary>("inspect_disc_media", { devicePath, status });
 }
 
 export async function computeCompressOutput(
@@ -186,6 +346,19 @@ export async function saveRenderedBinaryFile(
   });
 }
 
+export async function createTransientBakeTarget(
+  sourcePath: string,
+  anchorPath: string,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<string>("create_transient_bake_target", {
+    sourcePath,
+    anchorPath,
+  });
+}
+
 export async function createTransientPngBeside(
   anchorPath: string,
   pngBytes: Uint8Array,
@@ -197,6 +370,43 @@ export async function createTransientPngBeside(
     anchorPath,
     pngBytes: Array.from(pngBytes),
   });
+}
+
+export interface ClipboardImageResult {
+  path: string;
+  size: number;
+  isTemp: boolean;
+}
+
+export async function saveClipboardImageTemp(
+  imageBytes: Uint8Array,
+  ext = "png",
+): Promise<ClipboardImageResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<ClipboardImageResult>("save_clipboard_image_temp", {
+    imageBytes: Array.from(imageBytes),
+    ext,
+  });
+}
+
+export async function cleanupClipboardImageTemp(path: string): Promise<void> {
+  if (!isTauriRuntime() || !path) {
+    return;
+  }
+  try {
+    await invoke("cleanup_clipboard_image_temp", { path });
+  } catch {
+    // 忽略清理异常
+  }
+}
+
+export async function readOsClipboardImageTemp(): Promise<ClipboardImageResult | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<ClipboardImageResult | null>("read_os_clipboard_image_temp");
 }
 
 export async function computeNewImageOutput(
@@ -404,6 +614,430 @@ export async function closePdfStream(handle: string): Promise<void> {
   }
 }
 
+export interface MediaStreamSession {
+  handle: string;
+  url: string;
+  size: number;
+}
+
+export async function openMediaStreamUrl(path: string): Promise<MediaStreamSession | null> {
+  if (!isTauriRuntime() || !path.trim()) {
+    return null;
+  }
+  const info = await invoke<{ handle: string; size: number }>("open_media_stream", { path });
+  return {
+    handle: info.handle,
+    url: convertFileSrc(info.handle, "zmedia"),
+    size: info.size,
+  };
+}
+
+export async function closeMediaStream(handle: string): Promise<void> {
+  if (!isTauriRuntime() || !handle) {
+    return;
+  }
+  try {
+    await invoke("close_media_stream", { handle });
+  } catch {
+    // 忽略已关闭句柄
+  }
+}
+
+/**
+ * 经 `zpack ffmpeg` 纯内存管道（`pipe:1` MJPEG）抓取视频指定秒数的一帧 DataURL：
+ * 全程零磁盘临时文件，既用于剪映风格时间轴胶片缩略图条，也用作 WebView 无法硬解冷门封装时的实时画面预览。
+ */
+export async function grabVideoFrameDataUrl(
+  sourcePath: string,
+  timeSeconds: number,
+  maxWidth: number,
+): Promise<string | null> {
+  if (!isTauriRuntime() || !sourcePath.trim()) {
+    return null;
+  }
+  const clampedSec = Math.max(0, Number.isFinite(timeSeconds) ? timeSeconds : 0);
+  const reply = await runBriefCommand([
+    "ffmpeg",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-ss",
+    clampedSec.toFixed(3),
+    "-i",
+    sourcePath,
+    "-frames:v",
+    "1",
+    "-vf",
+    `scale='min(${Math.max(96, Math.round(maxWidth))},iw)':-2`,
+    "-f",
+    "image2pipe",
+    "-vcodec",
+    "mjpeg",
+    "-q:v",
+    "5",
+    "pipe:1",
+  ]);
+  if (reply.exit_code === 0 && reply.stdout_base64) {
+    return `data:image/jpeg;base64,${reply.stdout_base64}`;
+  }
+  return null;
+}
+
+/** 将 `EngineReply` 中的原始 stdout（Base64 或合法 UTF-8 文本）无损还原为字节数组 */
+function extractReplyStdoutBytes(reply: EngineReply): Uint8Array | null {
+  if (reply.stdout_base64) {
+    const binary = atob(reply.stdout_base64);
+    const bytes = new Uint8Array(binary.length);
+    for (let idx = 0; idx < binary.length; idx += 1) {
+      bytes[idx] = binary.charCodeAt(idx);
+    }
+    return bytes;
+  }
+  if (reply.stdout) {
+    return new TextEncoder().encode(reply.stdout);
+  }
+  return null;
+}
+
+/**
+ * 经 `zpack ffmpeg` 纯内存管道提取整段音频的归一化包络峰值数组（`0.04..=1.0`，零磁盘临时文件）：
+ * 按总时长自适应下采样率（总采样恒定在 ~24k–180k 点以内），几秒短音频与数小时长录音均可毫秒级出波形。
+ */
+export interface AudioWaveformEnvelope {
+  /** 每槽归一化瞬态峰值（`0.0..=1.0`） */
+  peaks: number[];
+  /** 每槽归一化响度 RMS 主体（`0.0..=1.0`，恒 `<= peaks`） */
+  rms: number[];
+}
+
+/**
+ * 提取整段音频/视频音轨的全频段双层波形包络（`peaks` + `rms`，零临时文件）：
+ * - 标准 PCM WAV 由 Rust 侧直接分桶采样（2GB 数小时录音毫秒级出波形）；
+ * - MP3 / M4A / FLAC / 视频等走 8kHz 流式解码，完整保留人声与音乐主体频段。
+ */
+export async function extractAudioWaveformPeaks(
+  sourcePath: string,
+  _durationSeconds: number,
+  barCount: number,
+): Promise<AudioWaveformEnvelope | null> {
+  if (!isTauriRuntime() || !sourcePath.trim() || barCount <= 0) {
+    return null;
+  }
+  try {
+    return await invoke<AudioWaveformEnvelope>("extract_audio_waveform", {
+      path: sourcePath,
+      buckets: barCount,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/** 反转义 FFmpeg `;FFMETADATA1` 文本中的 `\=`、`\;`、`\#`、`\\` */
+function unescapeFfmetadataSegment(text: string): string {
+  let out = "";
+  for (let idx = 0; idx < text.length; idx += 1) {
+    const ch = text[idx];
+    if (ch === "\\" && idx + 1 < text.length) {
+      out += text[idx + 1];
+      idx += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/** 解析 `;FFMETADATA1` 全局容器标签段（遇到 `[CHAPTER]` / `[STREAM]` 段即结束全局区） */
+function parseFfmetadataGlobalTags(rawText: string): Record<string, string> {
+  const normalized = rawText.replace(/\r\n/g, "\n");
+  const rawLines = normalized.split("\n");
+  const logicalLines: string[] = [];
+
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    let current = rawLines[idx];
+    if (idx === 0 && current.startsWith(";FFMETADATA")) {
+      continue;
+    }
+    // 行尾奇数个反斜杠代表折行续行
+    while (idx + 1 < rawLines.length) {
+      let trailingSlashes = 0;
+      for (let pos = current.length - 1; pos >= 0 && current[pos] === "\\"; pos -= 1) {
+        trailingSlashes += 1;
+      }
+      if (trailingSlashes % 2 === 1) {
+        current = `${current.slice(0, -1)}\n${rawLines[idx + 1]}`;
+        idx += 1;
+      } else {
+        break;
+      }
+    }
+    logicalLines.push(current);
+  }
+
+  const tags: Record<string, string> = {};
+  for (const line of logicalLines) {
+    if (!line || line.startsWith(";") || line.startsWith("#")) {
+      continue;
+    }
+    if (line.startsWith("[")) {
+      break;
+    }
+    // 查找首个未转义的 `=`
+    let eqPos = -1;
+    for (let idx = 0; idx < line.length; idx += 1) {
+      if (line[idx] === "\\") {
+        idx += 1;
+        continue;
+      }
+      if (line[idx] === "=") {
+        eqPos = idx;
+        break;
+      }
+    }
+    if (eqPos <= 0) {
+      continue;
+    }
+    const key = unescapeFfmetadataSegment(line.slice(0, eqPos)).trim();
+    const val = unescapeFfmetadataSegment(line.slice(eqPos + 1)).trim();
+    if (key) {
+      tags[key] = val;
+    }
+  }
+  return tags;
+}
+
+// 流级内部技术标签（非用户媒体元数据，合并流标签时跳过）
+const IGNORED_STREAM_TAG_KEYS = new Set([
+  "handler_name",
+  "vendor_id",
+  "timecode",
+]);
+
+/**
+ * 经 `zpack __ffprobe` 纯内存读取媒体文件真实的容器与流元数据键值对（零临时文件，
+ * 不走 `ffmpeg -f ffmetadata` 以免 libavformat 封装器伪造 `encoder=Lavf...` 覆盖真实标签）。
+ */
+export async function probeMediaMetadataTags(
+  sourcePath: string,
+): Promise<Record<string, string>> {
+  if (!isTauriRuntime() || !sourcePath.trim()) {
+    return {};
+  }
+  try {
+    const probeReply = await runBriefCommand([
+      "__ffprobe",
+      "-v",
+      "error",
+      "-print_format",
+      "json",
+      "-show_entries",
+      "format_tags:stream_tags",
+      "-i",
+      sourcePath,
+    ]);
+    const probeBytes = extractReplyStdoutBytes(probeReply);
+    if (probeReply.exit_code === 0 && probeBytes && probeBytes.byteLength > 0) {
+      const parsed = JSON.parse(
+        new TextDecoder("utf-8", { fatal: false }).decode(probeBytes),
+      ) as {
+        format?: { tags?: Record<string, unknown> };
+        streams?: Array<{ tags?: Record<string, unknown> }>;
+      };
+      const merged: Record<string, string> = {};
+      const seenLower = new Set<string>();
+      const formatTags = parsed.format?.tags;
+      if (formatTags && typeof formatTags === "object") {
+        for (const [rawKey, rawVal] of Object.entries(formatTags)) {
+          if (rawVal === null || rawVal === undefined) {
+            continue;
+          }
+          const textVal = String(rawVal).trim();
+          if (textVal) {
+            merged[rawKey] = textVal;
+            seenLower.add(rawKey.toLowerCase());
+          }
+        }
+      }
+      if (Array.isArray(parsed.streams)) {
+        for (const stream of parsed.streams) {
+          const streamTags = stream?.tags;
+          if (!streamTags || typeof streamTags !== "object") {
+            continue;
+          }
+          for (const [rawKey, rawVal] of Object.entries(streamTags)) {
+            if (rawVal === null || rawVal === undefined) {
+              continue;
+            }
+            const lower = rawKey.toLowerCase();
+            const textVal = String(rawVal).trim();
+            if (
+              !textVal ||
+              seenLower.has(lower) ||
+              IGNORED_STREAM_TAG_KEYS.has(lower) ||
+              (lower === "language" && textVal.toLowerCase() === "und")
+            ) {
+              continue;
+            }
+            merged[rawKey] = textVal;
+            seenLower.add(lower);
+          }
+        }
+      }
+      return merged;
+    }
+  } catch {
+    // __ffprobe 不可用或解析异常时回落到 bitexact ffmetadata
+  }
+
+  try {
+    const reply = await runBriefCommand([
+      "ffmpeg",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-i",
+      sourcePath,
+      "-fflags",
+      "+bitexact",
+      "-f",
+      "ffmetadata",
+      "pipe:1",
+    ]);
+    const bytes = extractReplyStdoutBytes(reply);
+    if (!bytes || bytes.byteLength === 0) {
+      return {};
+    }
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    return parseFfmetadataGlobalTags(text);
+  } catch {
+    return {};
+  }
+}
+
+export interface SystemFontEntry {
+  family: string;
+  displayName: string;
+  isCjk: boolean;
+}
+
+/** 枚举本机已安装的系统字体家族列表（后端 `OnceLock` 缓存） */
+export async function fetchSystemFonts(): Promise<SystemFontEntry[]> {
+  if (!isTauriRuntime()) {
+    return [
+      { family: "MiSans Z", displayName: "MiSans（内置）", isCjk: true },
+      { family: "sans-serif", displayName: "系统无衬线", isCjk: true },
+      { family: "serif", displayName: "系统衬线体", isCjk: true },
+    ];
+  }
+  return invoke<SystemFontEntry[]>("list_system_fonts");
+}
+
+export interface BeginGifEncodeOptions {
+  outputPath: string;
+  width: number;
+  height: number;
+  fps: number;
+  maxColors?: number;
+  transparentBg: boolean;
+}
+
+export interface GifEncodeFinishReport {
+  outputPath: string;
+  sizeBytes: number;
+}
+
+export async function beginGifEncodeSession(
+  options: BeginGifEncodeOptions,
+): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<string>("begin_gif_encode", {
+    outputPath: options.outputPath,
+    width: Math.round(options.width),
+    height: Math.round(options.height),
+    fps: options.fps,
+    maxColors: options.maxColors !== undefined ? Math.round(options.maxColors) : 256,
+    transparentBg: options.transparentBg,
+  });
+}
+
+/** 推送一帧或多帧连续 RGBA 原始像素缓冲（零 JSON 数组序列化） */
+export async function pushGifEncodeRgbaChunk(
+  sessionId: string,
+  rgbaBytes: Uint8Array,
+): Promise<number> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<number>("push_gif_encode_chunk", rgbaBytes, {
+    headers: {
+      "x-gif-session": sessionId,
+    },
+  });
+}
+
+export async function finishGifEncodeSession(
+  sessionId: string,
+): Promise<GifEncodeFinishReport> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<GifEncodeFinishReport>("finish_gif_encode", { sessionId });
+}
+
+export async function abortGifEncodeSession(sessionId: string): Promise<void> {
+  if (!isTauriRuntime() || !sessionId) {
+    return;
+  }
+  try {
+    await invoke("abort_gif_encode", { sessionId });
+  } catch {
+    // 会话已结束时忽略
+  }
+}
+
+/**
+ * 冷门音频封装（如 WMA / AC3 / DTS / AMR / WV）在 WebView `<audio>` 无法原生硬解时的纯内存试听回退：
+ * 经 `zpack ffmpeg` 转码为 128kbps MP3 字节流并返回内存 ObjectURL，全程零磁盘落盘。
+ */
+export async function transcodeAudioPreviewBlobUrl(sourcePath: string): Promise<string | null> {
+  if (!isTauriRuntime() || !sourcePath.trim()) {
+    return null;
+  }
+  const reply = await runBriefCommand([
+    "ffmpeg",
+    "-hide_banner",
+    "-loglevel",
+    "error",
+    "-i",
+    sourcePath,
+    "-vn",
+    "-ac",
+    "2",
+    "-ar",
+    "44100",
+    "-c:a",
+    "libmp3lame",
+    "-b:a",
+    "128k",
+    "-f",
+    "mp3",
+    "pipe:1",
+  ]);
+  if (reply.exit_code !== 0) {
+    return null;
+  }
+  const rawBytes = extractReplyStdoutBytes(reply);
+  if (!rawBytes || rawBytes.byteLength === 0) {
+    return null;
+  }
+  const copy = new Uint8Array(rawBytes.byteLength);
+  copy.set(rawBytes);
+  return URL.createObjectURL(new Blob([copy], { type: "audio/mpeg" }));
+}
+
 export async function revealPathInExplorer(path: string): Promise<void> {
   if (!isTauriRuntime()) {
     return;
@@ -421,6 +1055,102 @@ export async function openFolderInExplorer(path: string): Promise<void> {
 export interface FileDialogFilter {
   name: string;
   extensions: string[];
+}
+
+interface BrowserEyeDropper {
+  open: () => Promise<{ sRGBHex?: string }>;
+}
+
+/**
+ * 跨平台全屏吸管取色（可取软件窗口外的任意屏幕像素，返回 `#RRGGBB` 或取消时返回 `null`）：
+ * - Windows WebView2 优先调 Chromium 原生高清圆镜 `EyeDropper`，不可用时回退 Rust Win32 GDI；
+ * - macOS 直接调 Rust 原生 AppKit `NSColorSampler`（系统级放大镜）；
+ * - Linux 走 Rust XDG Desktop Portal `PickColor`。
+ */
+export async function pickScreenColor(): Promise<string | null> {
+  if (typeof window !== "undefined") {
+    const EyeDropperCtor = (
+      window as Window & { EyeDropper?: new () => BrowserEyeDropper }
+    ).EyeDropper;
+    if (typeof EyeDropperCtor === "function") {
+      try {
+        const picked = await new EyeDropperCtor().open();
+        if (picked?.sRGBHex) {
+          return picked.sRGBHex.toUpperCase();
+        }
+        return null;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return null;
+        }
+        // 非用户主动取消时回退 Rust 原生屏幕取色
+      }
+    }
+  }
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const hex = await invoke<string | null>("pick_screen_color");
+  return typeof hex === "string" && hex.trim().length > 0 ? hex.trim().toUpperCase() : null;
+}
+
+export async function writeTextFile(path: string, content: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<string>("write_text_file", { path, content });
+}
+
+export async function writeBinaryFile(path: string, bytes: Uint8Array): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<string>("write_binary_file", { path, bytes: Array.from(bytes) });
+}
+
+export async function exportQrSheetPdf(options: {
+  pngPages: Uint8Array[];
+  outputPdf: string;
+  cols: number;
+  rows: number;
+  cutLines: boolean;
+  fitPage?: boolean;
+}): Promise<string> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前未运行在 Tauri 桌面环境中");
+  }
+  return invoke<string>("export_qr_sheet_pdf", {
+    pngPages: options.pngPages.map((page) => Array.from(page)),
+    outputPdf: options.outputPdf,
+    cols: options.cols,
+    rows: options.rows,
+    cutLines: options.cutLines,
+    fitPage: options.fitPage === true,
+  });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke("open_external_url", { url });
+}
+
+export async function pickSaveFile(options: {
+  title?: string;
+  defaultPath?: string;
+  filters?: FileDialogFilter[];
+}): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  const picked = await saveDialog({
+    title: options.title,
+    defaultPath: options.defaultPath,
+    filters: options.filters,
+  });
+  return typeof picked === "string" && picked.trim().length > 0 ? picked : null;
 }
 
 export async function pickFiles(options: {
@@ -587,12 +1317,18 @@ export async function subscribeNativeDrop(
 
   const unlistenTauri = await getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;
+    const dpr =
+      typeof window !== "undefined" && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    const toLogical = (pos?: { x: number; y: number }) =>
+      pos ? { x: pos.x / dpr, y: pos.y / dpr } : undefined;
     if (payload.type === "enter") {
-      handler({ type: "enter", paths: payload.paths });
+      handler({ type: "enter", paths: payload.paths, position: toLogical(payload.position) });
     } else if (payload.type === "over") {
-      handler({ type: "over", paths: [] });
+      handler({ type: "over", paths: [], position: toLogical(payload.position) });
     } else if (payload.type === "drop") {
-      handler({ type: "drop", paths: payload.paths });
+      handler({ type: "drop", paths: payload.paths, position: toLogical(payload.position) });
     } else {
       handler({ type: "leave", paths: [] });
     }

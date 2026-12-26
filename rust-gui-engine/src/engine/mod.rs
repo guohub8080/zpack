@@ -35,14 +35,375 @@ use reply::Exit;
 /// 取消之后先等这么久再发第二个信号：引擎收到 SIGTERM 要在检查点上删半成品、结束自己的子进程
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 
-/// 等子进程结束时多久看一眼（取消标记也在这里看）
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// 等子进程结束时多久看一眼（取消标记也在这里看；15ms 保证点击取消一帧内即响应）
+const POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 /// 子进程结束之后，最多再等这么久让它的两个输出流读到头
 const READER_DEADLINE: Duration = Duration::from_secs(2);
 
 /// `[YYYY-MM-DD HH:MM:SS]` 的长度
 const TIMESTAMP_LENGTH: usize = 19;
+
+/// Windows 开发态外置 FFmpeg/FFprobe 自动注入 UTF-8 代码页 Manifest 时的互斥锁，
+/// 防止页面并发触发多路 `audio info` / `media info` 探测时竞争同一份暂存二进制
+#[cfg(all(debug_assertions, windows))]
+static WINDOWS_DEV_FFMPEG_STAGE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Windows 开发态外置 `ffmpeg.exe` / `ffprobe.exe` 注入的内嵌 `RT_MANIFEST`：
+/// 产线 `build_cli/windows/deps_static.sh` 为进程内静态直调移除了 FFmpeg 的 `prepare_app_arguments`，
+/// 导致同树编出的独立 `.exe` 从 MinGW UCRT `main(argc, argv)` 收到系统本地代码页（如中文 Windows 的 GBK/CP936）
+/// 而非 UTF-8，进而被 `libavformat` 的 UTF-8 路径解码拒收为 `Invalid argument`。
+/// 为开发态副本补入 `<activeCodePage>UTF-8</activeCodePage>` 后，UCRT 直接按 UTF-8 传入命令行，
+/// 中文/日韩文/特殊字符路径的探测与转码即可与正式静态版行为完全一致。
+#[cfg(all(debug_assertions, windows))]
+const WINDOWS_DEV_FFMPEG_UTF8_MANIFEST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+  <asmv3:application>
+    <asmv3:windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+    </asmv3:windowsSettings>
+  </asmv3:application>
+</assembly>
+"#;
+
+/// 开发态（`debug_assertions`）自动为未静态内嵌 FFmpeg 的 `target/debug/zpack` 挂载仓库产线 `build_cli/<platform>/prefix/bin`：
+/// 让 `pnpm tauri dev` 开箱即可预览音视频 `info` 与执行转码，无需每次手配环境变量；`release` 构建编译为空操作。
+#[cfg(debug_assertions)]
+pub(crate) fn inject_dev_ffmpeg_env(command: &mut Command, engine: &Path) {
+    let has_explicit_ffmpeg_env = ["ZPACK_FFMPEG_DIR", "ZPACK_FFMPEG", "ZPACK_FFPROBE"]
+        .into_iter()
+        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()));
+
+    if !has_explicit_ffmpeg_env
+        && let Some(prefix_bin) = discover_repo_prefix_ffmpeg_bin(engine)
+    {
+        #[cfg(windows)]
+        let effective_bin = prepare_windows_dev_utf8_ffmpeg_bin(&prefix_bin);
+        #[cfg(not(windows))]
+        let effective_bin = prefix_bin;
+        command.env("ZPACK_FFMPEG_DIR", &effective_bin);
+    }
+
+    // Windows 产线 `build_cli/windows/prefix/bin/ffprobe.exe` 由 MSYS2 UCRT64 构建，
+    // 若外层终端未启动 MSYS2 shell，自动把本机已安装的 MSYS2 运行库目录追加到子进程 PATH 末尾
+    #[cfg(windows)]
+    if let Some(augmented_path) = build_windows_dev_msys_path(std::env::var_os("PATH")) {
+        command.env("PATH", augmented_path);
+    }
+}
+
+/// 在仓库内已忽略的 `dev_temp/windows-dev-ffmpeg-utf8/` 下按需生成带 UTF-8 Manifest 的开发态副本，
+/// 原样保留 `build_cli/windows/prefix/bin/` 产物不改写；后续调用命中 `.stamp` 指纹即刻返回。
+#[cfg(all(debug_assertions, windows))]
+fn prepare_windows_dev_utf8_ffmpeg_bin(prefix_bin: &Path) -> PathBuf {
+    let Some(repo_root) = prefix_bin
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+    else {
+        return prefix_bin.to_path_buf();
+    };
+    let stage_dir = repo_root.join("dev_temp").join("windows-dev-ffmpeg-utf8");
+    let _guard = WINDOWS_DEV_FFMPEG_STAGE_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+
+    let mut staged_any = false;
+    for tool_name in ["ffmpeg.exe", "ffprobe.exe"] {
+        let source_exe = prefix_bin.join(tool_name);
+        if !source_exe.is_file() {
+            continue;
+        }
+        match stage_single_windows_utf8_exe(&source_exe, &stage_dir, tool_name) {
+            Ok(()) => staged_any = true,
+            Err(_) => return prefix_bin.to_path_buf(),
+        }
+    }
+
+    if staged_any {
+        stage_dir
+    } else {
+        prefix_bin.to_path_buf()
+    }
+}
+
+/// 复制单个 `.exe` 到 `stage_dir` 并更新其内嵌 `RT_MANIFEST`（源大小与修改时间未变时直接复用）
+#[cfg(all(debug_assertions, windows))]
+fn stage_single_windows_utf8_exe(
+    source_exe: &Path,
+    stage_dir: &Path,
+    tool_name: &str,
+) -> Result<(), String> {
+    let metadata = std::fs::metadata(source_exe)
+        .map_err(|err| format!("读取 {} 元数据失败: {err}", source_exe.display()))?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|stamp| stamp.duration_since(std::time::UNIX_EPOCH).ok())
+        .unwrap_or_default();
+    let expected_stamp = format!(
+        "{}:{}:{}:utf8-manifest-v1",
+        metadata.len(),
+        modified.as_secs(),
+        modified.subsec_nanos()
+    );
+
+    let dest_exe = stage_dir.join(tool_name);
+    let stamp_path = stage_dir.join(format!("{tool_name}.stamp"));
+    if dest_exe.is_file()
+        && std::fs::read_to_string(&stamp_path)
+            .ok()
+            .as_deref()
+            == Some(expected_stamp.as_str())
+    {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(stage_dir)
+        .map_err(|err| format!("创建开发态暂存目录失败: {err}"))?;
+    let tmp_exe = stage_dir.join(format!("{tool_name}.{}.tmp", std::process::id()));
+    std::fs::copy(source_exe, &tmp_exe)
+        .map_err(|err| format!("复制 {} 失败: {err}", source_exe.display()))?;
+
+    if let Err(err) = embed_windows_utf8_manifest(&tmp_exe) {
+        let _ = std::fs::remove_file(&tmp_exe);
+        return Err(err);
+    }
+
+    if dest_exe.exists() {
+        let _ = std::fs::remove_file(&dest_exe);
+    }
+    if let Err(err) = std::fs::rename(&tmp_exe, &dest_exe) {
+        let _ = std::fs::remove_file(&tmp_exe);
+        return Err(format!("落位 {} 失败: {err}", dest_exe.display()));
+    }
+    let _ = std::fs::write(&stamp_path, expected_stamp);
+    Ok(())
+}
+
+/// 通过 Win32 `EnumResourceLanguagesW` + `BeginUpdateResourceW` / `UpdateResourceW`
+/// 为 PE 文件精准写入 UTF-8 代码页 Manifest（避免 `FindResourceExW(..., 0)` 把 `LANG_NEUTRAL`
+/// 当通配符误判而删除不存在槽位导致 `EndUpdateResourceW` 报 1359）。
+#[cfg(all(debug_assertions, windows))]
+fn embed_windows_utf8_manifest(exe_path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    /// Win32 `RT_MANIFEST` 资源类型标识（`MAKEINTRESOURCEW(24)`）
+    const RT_MANIFEST_TYPE: *const u16 = 24 as *const u16;
+    /// Win32 `CREATEPROCESS_MANIFEST_RESOURCE_ID`（`MAKEINTRESOURCEW(1)`）
+    const MANIFEST_RESOURCE_ID: *const u16 = 1 as *const u16;
+    /// FFmpeg `fftools.rc` 默认内嵌清单语言（`en-US = 0x0409`）
+    const LANG_ENGLISH_US: u16 = 0x0409;
+    /// 以数据文件只读映射 PE 枚举真实存在的资源语言槽，不执行 DllMain
+    const LOAD_LIBRARY_AS_DATAFILE: u32 = 0x0000_0002;
+
+    type EnumResLangProc = unsafe extern "system" fn(
+        module: *mut c_void,
+        resource_type: *const u16,
+        resource_name: *const u16,
+        language: u16,
+        lparam: isize,
+    ) -> i32;
+
+    unsafe extern "system" fn collect_manifest_language(
+        _module: *mut c_void,
+        _resource_type: *const u16,
+        _resource_name: *const u16,
+        language: u16,
+        lparam: isize,
+    ) -> i32 {
+        // SAFETY: `lparam` 是 `embed_windows_utf8_manifest` 栈上 `Vec<u16>` 的独占可变指针
+        let collected = unsafe { &mut *(lparam as *mut Vec<u16>) };
+        if !collected.contains(&language) {
+            collected.push(language);
+        }
+        1
+    }
+
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lib_file_name: *const u16,
+            file_handle: *mut c_void,
+            flags: u32,
+        ) -> *mut c_void;
+        fn EnumResourceLanguagesW(
+            module: *mut c_void,
+            resource_type: *const u16,
+            resource_name: *const u16,
+            enum_func: EnumResLangProc,
+            lparam: isize,
+        ) -> i32;
+        fn FreeLibrary(module: *mut c_void) -> i32;
+        fn BeginUpdateResourceW(file_name: *const u16, delete_existing_resources: i32) -> *mut c_void;
+        fn UpdateResourceW(
+            update_handle: *mut c_void,
+            resource_type: *const u16,
+            resource_name: *const u16,
+            language: u16,
+            data: *const c_void,
+            data_len: u32,
+        ) -> i32;
+        fn EndUpdateResourceW(update_handle: *mut c_void, discard: i32) -> i32;
+    }
+
+    let wide_path: Vec<u16> = exe_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // 精确枚举 PE 中真实存在的 `RT_MANIFEST` 语言槽列表
+    let mut existing_langs: Vec<u16> = Vec::new();
+    {
+        // SAFETY: 以 `LOAD_LIBRARY_AS_DATAFILE` 只读映射 PE，枚举完毕立刻 `FreeLibrary` 释放句柄
+        let module = unsafe {
+            LoadLibraryExW(
+                wide_path.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_AS_DATAFILE,
+            )
+        };
+        if !module.is_null() {
+            // SAFETY: `existing_langs` 在同步回调期间全程有效
+            unsafe {
+                let _ = EnumResourceLanguagesW(
+                    module,
+                    RT_MANIFEST_TYPE,
+                    MANIFEST_RESOURCE_ID,
+                    collect_manifest_language,
+                    (&mut existing_langs as *mut Vec<u16>) as isize,
+                );
+                let _ = FreeLibrary(module);
+            }
+        }
+    }
+
+    let target_lang = existing_langs.first().copied().unwrap_or(LANG_ENGLISH_US);
+
+    // SAFETY: `wide_path` 是以 NUL 结尾的有效 UTF-16 路径指针，且上述只读映射已释放
+    let update_handle = unsafe { BeginUpdateResourceW(wide_path.as_ptr(), 0) };
+    if update_handle.is_null() {
+        return Err(format!(
+            "BeginUpdateResourceW 失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // SAFETY: `WINDOWS_DEV_FFMPEG_UTF8_MANIFEST` 为静态有效字节切片，长度远小于 u32::MAX
+    let updated = unsafe {
+        UpdateResourceW(
+            update_handle,
+            RT_MANIFEST_TYPE,
+            MANIFEST_RESOURCE_ID,
+            target_lang,
+            WINDOWS_DEV_FFMPEG_UTF8_MANIFEST.as_ptr().cast::<c_void>(),
+            WINDOWS_DEV_FFMPEG_UTF8_MANIFEST.len() as u32,
+        )
+    };
+    if updated == 0 {
+        let last_err = std::io::Error::last_os_error();
+        // SAFETY: 放弃未提交的资源事务并释放句柄
+        unsafe {
+            EndUpdateResourceW(update_handle, 1);
+        }
+        return Err(format!("UpdateResourceW 写入 UTF-8 Manifest 失败: {last_err}"));
+    }
+
+    // 仅清理确实存在的其余重复语言槽，绝不删除不存在槽位
+    for extra_lang in existing_langs.iter().copied().filter(|&lang| lang != target_lang) {
+        // SAFETY: `extra_lang` 由 `EnumResourceLanguagesW` 实测返回，删除合法安全
+        unsafe {
+            let _ = UpdateResourceW(
+                update_handle,
+                RT_MANIFEST_TYPE,
+                MANIFEST_RESOURCE_ID,
+                extra_lang,
+                std::ptr::null(),
+                0,
+            );
+        }
+    }
+
+    // SAFETY: 提交资源更新并关闭句柄
+    if unsafe { EndUpdateResourceW(update_handle, 0) } == 0 {
+        return Err(format!(
+            "EndUpdateResourceW 提交失败: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+pub(crate) fn inject_dev_ffmpeg_env(_command: &mut Command, _engine: &Path) {}
+
+/// 沿引擎路径向上定位仓库内 `build_cli/<platform>/prefix/bin`（确认存在 `ffprobe` 或 `ffmpeg` 时返回）
+#[cfg(any(debug_assertions, test))]
+fn discover_repo_prefix_ffmpeg_bin(engine: &Path) -> Option<PathBuf> {
+    let platform_dir = if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else {
+        "linux"
+    };
+    let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+    let ffmpeg_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+
+    for ancestor in engine.ancestors().take(8) {
+        let candidate_bin = ancestor
+            .join("build_cli")
+            .join(platform_dir)
+            .join("prefix")
+            .join("bin");
+        if candidate_bin.join(probe_name).is_file() || candidate_bin.join(ffmpeg_name).is_file() {
+            return Some(candidate_bin);
+        }
+    }
+    None
+}
+
+/// 在 Windows 开发态为子进程补充本机存在的 MSYS2 UCRT64 / MinGW64 运行时目录（仅追加缺失项，不抢占原有 PATH 优先级）
+#[cfg(all(debug_assertions, windows))]
+fn build_windows_dev_msys_path(existing_path: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    let mut paths: Vec<PathBuf> = existing_path
+        .as_deref()
+        .map(|raw| std::env::split_paths(raw).collect())
+        .unwrap_or_default();
+
+    let mut added_any = false;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(msys_prefix) = std::env::var_os("MSYSTEM_PREFIX") {
+        candidates.push(PathBuf::from(msys_prefix).join("bin"));
+    }
+    for drive_root in ["C:\\", "D:\\"] {
+        for sub_env in ["ucrt64", "mingw64", "clang64"] {
+            candidates.push(
+                Path::new(drive_root)
+                    .join("msys64")
+                    .join(sub_env)
+                    .join("bin"),
+            );
+        }
+    }
+
+    for candidate in candidates {
+        if candidate.is_dir() && !paths.iter().any(|item| item == &candidate) {
+            paths.push(candidate);
+            added_any = true;
+        }
+    }
+
+    if !added_any {
+        return None;
+    }
+    std::env::join_paths(paths).ok()
+}
 
 /// 任务 ID 是空串
 const EMPTY_TASK_ID: &str = "任务 ID 不能是空的";
@@ -200,6 +561,14 @@ impl Tasks {
         if let Some(working_dir) = working_dir {
             command.current_dir(working_dir);
         }
+        inject_dev_ffmpeg_env(&mut command, &engine);
+        // Unix：让引擎独占独立进程组（PGID = 子进程 PID），取消或强杀时连带引擎拉起的
+        // 外置 ffmpeg / soffice / xorriso 等整个子进程树一并收掉，绝不残留后台孤儿进程
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
         // Windows：从没有控制台的进程里起控制台程序，会闪一个黑窗
         #[cfg(windows)]
         {
@@ -216,6 +585,8 @@ impl Tasks {
         let spawn_error =
             |io_err: &io::Error| format!("{}{}：{io_err}", SPAWN_PREFIX, engine.display());
         let mut child = command.spawn().map_err(|io_err| spawn_error(&io_err))?;
+        #[cfg(windows)]
+        let process_job = WindowsProcessJob::attach(&child);
         let shared = Arc::new(Shared {
             sink,
             cancel_requested: AtomicBool::new(false),
@@ -250,9 +621,13 @@ impl Tasks {
                 let _ = stdout_sender.send(result);
             })
             .map_err(|io_err| format!("{READER_THREAD}{io_err}"));
-        // 读不了输出就别让它跑：结束引擎再报错
+        // 读不了输出就别让它跑：结束引擎及其子进程树再报错
         for reader in [stderr_reader, stdout_reader] {
             if let Err(error) = reader {
+                #[cfg(windows)]
+                if let Some(ref job) = process_job {
+                    job.terminate();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(error);
@@ -265,6 +640,8 @@ impl Tasks {
             task_id: task_id.to_owned(),
             shared,
             child,
+            #[cfg(windows)]
+            process_job,
             stdout: stdout_bytes,
             stderr: stderr_lines,
             cancel_grace: self.cancel_grace,
@@ -329,6 +706,8 @@ pub struct Task {
     task_id: String,
     shared: Arc<Shared>,
     child: Child,
+    #[cfg(windows)]
+    process_job: Option<WindowsProcessJob>,
     stdout: Receiver<io::Result<Vec<u8>>>,
     /// stderr 的第一行正文（信封之外的失败原因）
     stderr: Receiver<Option<String>>,
@@ -337,6 +716,11 @@ pub struct Task {
 }
 
 impl Task {
+    /// 引擎子进程的操作系统 PID（供取消后清理关联临时归档）
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// 等引擎结束：发一条 done 事件，返回结果。阻塞——放到阻塞线程上跑
     pub fn wait(mut self) -> Reply {
         let exit = self.wait_for_exit();
@@ -390,25 +774,63 @@ impl Task {
             _ => return stage,
         };
         if next == 3 {
-            let _ = self.child.kill();
+            self.force_kill_tree();
         } else {
             self.terminate();
         }
         next
     }
 
-    /// 请引擎停下：unix 发 SIGTERM（它自己收尾）；Windows 没有这个信号，只能直接结束
+    /// 请引擎及其子进程树停下：
+    /// - Unix 向整个进程组（`-pgid`）发送 `SIGTERM`（引擎在检查点收尾删半成品，外置 `ffmpeg` 等子进程同步停止）；
+    /// - Windows 通过内核 Job Object（`TerminateJobObject`）原子终止引擎与所有派生子/孙进程（如 `ffmpeg.exe`、`soffice.exe`）。
     #[cfg(unix)]
     fn terminate(&mut self) {
-        // SAFETY: kill 只对 pid 做一件事；pid 是本进程刚起的子进程，还没回收
+        let pid = self.child.id() as libc::pid_t;
+        // SAFETY: `child` 以 `process_group(0)` 启动且尚未 wait 回收，`-pid` 即该任务独占进程组
         unsafe {
-            libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM);
+            if libc::kill(-pid, libc::SIGTERM) != 0 {
+                libc::kill(pid, libc::SIGTERM);
+            }
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn terminate(&mut self) {
+        self.force_kill_tree();
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn terminate(&mut self) {
         let _ = self.child.kill();
+    }
+
+    /// 强杀整个任务进程树（宽限期耗尽或 `Task` 析构兜底）
+    fn force_kill_tree(&mut self) {
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as libc::pid_t;
+            // SAFETY: 强杀该任务独占进程组内的全部残留子进程
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = self.child.kill();
+        }
+        #[cfg(windows)]
+        {
+            let terminated_by_job = self
+                .process_job
+                .as_ref()
+                .is_some_and(WindowsProcessJob::terminate);
+            if !terminated_by_job {
+                kill_windows_process_tree_fallback(self.child.id());
+                let _ = self.child.kill();
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = self.child.kill();
+        }
     }
 
     /// 收尾：从登记表里撤掉
@@ -429,14 +851,163 @@ impl std::fmt::Debug for Task {
 }
 
 impl Drop for Task {
-    /// 没等到结束就被丢下：结束引擎、回收、撤掉登记
+    /// 没等到结束就被丢下：结束引擎及其全部派生子进程、回收、撤掉登记
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.child.kill();
+            self.force_kill_tree();
             let _ = self.child.wait();
             self.finish();
         }
     }
+}
+
+/// Windows 内核作业对象（Job Object）：
+/// 将每次启动的 `zpack.exe` 绑定进带 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 的独立作业中，
+/// 确保它派生的任何子进程 / 孙进程（`ffmpeg.exe`、`ffprobe.exe`、`soffice.exe` 等）在用户点击「取消」
+/// 或关闭桌面窗口时由操作系统内核原子级一并终止，彻底杜绝后台残留跑满 CPU 或锁死半成品文件。
+#[cfg(windows)]
+struct WindowsProcessJob {
+    handle: *mut std::ffi::c_void,
+}
+
+// SAFETY: Win32 内核作业句柄跨线程操作安全，且由 `Task` 独占持有并在 `Drop` 时关闭一次
+#[cfg(windows)]
+unsafe impl Send for WindowsProcessJob {}
+
+#[cfg(windows)]
+impl WindowsProcessJob {
+    fn attach(child: &Child) -> Option<Self> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        /// `JobObjectExtendedLimitInformation` 枚举值（`winnt.h`）
+        const JOB_OBJECT_INFO_EXTENDED_LIMIT: i32 = 9;
+        /// 最后一个作业句柄关闭时由内核自动杀死作业内全部进程（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        unsafe extern "system" {
+            fn CreateJobObjectW(
+                lp_job_attributes: *const c_void,
+                lp_name: *const u16,
+            ) -> *mut c_void;
+            fn SetInformationJobObject(
+                h_job: *mut c_void,
+                job_object_information_class: i32,
+                lp_job_object_information: *const c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+            fn CloseHandle(h_object: *mut c_void) -> i32;
+        }
+
+        // SAFETY: 创建匿名未命名内核作业对象
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+
+        // SAFETY: 全零初始化 POD C 结构体，仅置位 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+        let mut limit_info: JobObjectExtendedLimitInformation = unsafe { std::mem::zeroed() };
+        limit_info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        // SAFETY: 传入精确匹配的 `JobObjectExtendedLimitInformation` 结构体指针与字节大小
+        let configured = unsafe {
+            SetInformationJobObject(
+                handle,
+                JOB_OBJECT_INFO_EXTENDED_LIMIT,
+                (&raw const limit_info).cast::<c_void>(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            ) != 0
+        };
+        if !configured {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+
+        // SAFETY: `child.as_raw_handle()` 为刚由 `Command::spawn` 创建的有效进程句柄
+        let assigned = unsafe { AssignProcessToJobObject(handle, child.as_raw_handle()) != 0 };
+        if !assigned {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+
+        Some(Self { handle })
+    }
+
+    fn terminate(&self) -> bool {
+        unsafe extern "system" {
+            fn TerminateJobObject(h_job: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+        }
+        // SAFETY: `self.handle` 为有效作业对象句柄，原子终止作业内全部父子进程
+        unsafe { TerminateJobObject(self.handle, 1) != 0 }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsProcessJob {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe extern "system" {
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            // SAFETY: 关闭本对象独占持有的作业句柄
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// 当受限沙盒偶发无法绑定 Job Object 时的 Windows 进程树兜底清理（`taskkill /F /T /PID`）
+#[cfg(windows)]
+fn kill_windows_process_tree_fallback(root_pid: u32) {
+    use std::os::windows::process::CommandExt;
+    /// 不弹出黑窗
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = Command::new("taskkill.exe")
+        .args(["/F", "/T", "/PID", &root_pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 
 /// 等一个输出流读出头（或读到头）的结果；引擎已经退了，最多再等 [`READER_DEADLINE`]
@@ -1049,5 +1620,213 @@ esac
             split_timestamp("[2026/12/10 12:00:00] 正文"),
             (None, "[2026/12/10 12:00:00] 正文")
         );
+    }
+
+    /// 开发态能从 `target/debug/zpack` 向上自动发现仓库 `build_cli/<platform>/prefix/bin` 下的外置 ffprobe/ffmpeg
+    #[test]
+    fn repo_prefix_ffmpeg_bin_is_discovered_from_target_engine() {
+        let scratch = Scratch::new("ffmpeg-prefix");
+        let platform_dir = if cfg!(windows) {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "mac"
+        } else {
+            "linux"
+        };
+        let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+        let fake_engine = scratch.0.join("target").join("debug").join(locate::ENGINE_NAME);
+        std::fs::create_dir_all(fake_engine.parent().expect("父目录")).expect("建 target/debug");
+        std::fs::write(&fake_engine, b"stub").expect("写假引擎");
+
+        assert_eq!(discover_repo_prefix_ffmpeg_bin(&fake_engine), None);
+
+        let prefix_bin = scratch
+            .0
+            .join("build_cli")
+            .join(platform_dir)
+            .join("prefix")
+            .join("bin");
+        std::fs::create_dir_all(&prefix_bin).expect("建 prefix/bin");
+        std::fs::write(prefix_bin.join(probe_name), b"stub").expect("写假 ffprobe");
+
+        assert_eq!(
+            discover_repo_prefix_ffmpeg_bin(&fake_engine),
+            Some(prefix_bin)
+        );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// 检查给定 Windows PID 是否仍在运行（`STILL_ACTIVE == 259`）
+    fn is_windows_pid_alive(pid: u32) -> bool {
+        use std::ffi::c_void;
+        /// `PROCESS_QUERY_LIMITED_INFORMATION`
+        const QUERY_LIMITED: u32 = 0x1000;
+        /// `STILL_ACTIVE`
+        const STILL_ACTIVE_CODE: u32 = 259;
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+            fn CloseHandle(handle: *mut c_void) -> i32;
+        }
+        // SAFETY: 只读查询指定 PID 的退出状态
+        let handle = unsafe { OpenProcess(QUERY_LIMITED, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) != 0 };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        ok && exit_code == STILL_ACTIVE_CODE
+    }
+
+    /// 模拟 `zpack.exe` 派生 `ffmpeg.exe` 子进程的长耗时任务：
+    /// 点击取消后，Windows Job Object 必须将父进程与派生的孙进程一并原子终止，绝不残留后台孤儿进程。
+    #[test]
+    fn windows_cancel_terminates_entire_child_process_tree() {
+        let system_root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let powershell_exe = system_root
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if !powershell_exe.is_file() {
+            return;
+        }
+
+        let tasks = Tasks::with_engine(powershell_exe);
+        let child_pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+        let sink_slot = Arc::clone(&child_pid_slot);
+        let sink: Sink = Arc::new(move |event| {
+            if let Event::Log { message, .. } = event
+                && let Some(raw_pid) = message.strip_prefix("CHILD_PID=")
+                && let Ok(parsed_pid) = raw_pid.trim().parse::<u32>()
+            {
+                *sink_slot.lock().expect("PID 锁") = Some(parsed_pid);
+            }
+        });
+
+        let script = "$p = Start-Process -FilePath 'ping.exe' -ArgumentList '-n','60','127.0.0.1' -WindowStyle Hidden -PassThru; [Console]::Error.WriteLine(\"CHILD_PID=$($p.Id)\"); Wait-Process -Id $p.Id";
+        let args = vec![
+            "-NoProfile".to_owned(),
+            "-NonInteractive".to_owned(),
+            "-Command".to_owned(),
+            script.to_owned(),
+        ];
+
+        let spawned = tasks
+            .start("win-tree-cancel", &args, None, sink)
+            .expect("启动父进程成功");
+
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let grandchild_pid = loop {
+            if let Some(found) = *child_pid_slot.lock().expect("PID 锁") {
+                break found;
+            }
+            assert!(Instant::now() < wait_deadline, "超时未收到派生子进程 PID");
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert!(is_windows_pid_alive(grandchild_pid), "取消前派生子进程应在运行");
+
+        assert!(tasks.cancel("win-tree-cancel"));
+        let cancel_started = Instant::now();
+        let reply = spawned.wait();
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(3),
+            "取消耗时过长: {:?}",
+            cancel_started.elapsed()
+        );
+        assert!(reply.cancelled);
+
+        // 给内核最多 300ms 同步退出码，验证派生子进程已被彻底杀死
+        let kill_deadline = Instant::now() + Duration::from_millis(300);
+        while is_windows_pid_alive(grandchild_pid) && Instant::now() < kill_deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            !is_windows_pid_alive(grandchild_pid),
+            "取消后派生子进程 PID={grandchild_pid} 仍在后台运行！"
+        );
+    }
+
+    /// 验证 Windows 开发态暂存器能为 PE 可执行文件注入 `<activeCodePage>UTF-8</activeCodePage>`，
+    /// 原文件保持原样不改写，且二次调用命中 `.stamp` 指纹直接复用暂存产物。
+    #[test]
+    fn windows_dev_utf8_manifest_stages_pe_and_reuses_stamp() {
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let guard = TempDirGuard(std::env::temp_dir().join(format!(
+            "zpack-dev-utf8-manifest-{}",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&guard.0);
+        let prefix_bin = guard
+            .0
+            .join("build_cli")
+            .join("windows")
+            .join("prefix")
+            .join("bin");
+        std::fs::create_dir_all(&prefix_bin).expect("建 prefix/bin");
+
+        let source_probe = prefix_bin.join("ffprobe.exe");
+        let self_exe = std::env::current_exe().expect("取当前测试可执行文件");
+        std::fs::copy(&self_exe, &source_probe).expect("复制测试 PE 到假 ffprobe");
+        let original_len = std::fs::metadata(&source_probe).expect("元信息").len();
+
+        let staged_dir = prepare_windows_dev_utf8_ffmpeg_bin(&prefix_bin);
+        let expected_stage = guard.0.join("dev_temp").join("windows-dev-ffmpeg-utf8");
+        assert_eq!(staged_dir, expected_stage);
+
+        let staged_probe = staged_dir.join("ffprobe.exe");
+        assert!(staged_probe.is_file(), "应产出带 UTF-8 Manifest 的暂存 ffprobe.exe");
+        let staged_bytes = std::fs::read(&staged_probe).expect("读暂存 PE");
+        assert!(
+            staged_bytes
+                .windows(b"activeCodePage".len())
+                .any(|window| window == b"activeCodePage"),
+            "暂存 PE 内应嵌入 activeCodePage 清单"
+        );
+        assert_eq!(
+            std::fs::metadata(&source_probe).expect("源元信息").len(),
+            original_len,
+            "源 prefix/bin 下的二进制不应被原地改写"
+        );
+
+        let first_mtime = std::fs::metadata(&staged_probe)
+            .expect("首次元信息")
+            .modified()
+            .expect("首次修改时间");
+        let staged_dir_again = prepare_windows_dev_utf8_ffmpeg_bin(&prefix_bin);
+        assert_eq!(staged_dir_again, expected_stage);
+        let second_mtime = std::fs::metadata(&staged_probe)
+            .expect("二次元信息")
+            .modified()
+            .expect("二次修改时间");
+        assert_eq!(first_mtime, second_mtime, "指纹未变时应直接复用缓存，不重复复制");
+
+        // 模拟真实 `ffmpeg.exe` / `ffprobe.exe`：源 PE 本身已带 `LANG=0x0409` 的 `RT_MANIFEST`
+        // 再次注入覆盖必须成功，绝不能因误删不存在槽位报 `EndUpdateResourceW` 1359 错误
+        let pre_manifested_exe = prefix_bin.join("ffmpeg.exe");
+        std::fs::copy(&staged_probe, &pre_manifested_exe).expect("复制已带清单 PE");
+        stage_single_windows_utf8_exe(&pre_manifested_exe, &expected_stage, "ffmpeg.exe")
+            .expect("覆盖已含 0x0409 清单的 PE 必须成功");
+        assert!(expected_stage.join("ffmpeg.exe").is_file());
     }
 }

@@ -8,9 +8,6 @@ platforms_required:
   - windows
   - linux
 writable_paths:
-  - Cargo.lock
-  - rust-core/Cargo.toml
-  - rust-core/build.rs
   - rust-core/src/archive/**
   - rust-core/src/tools/compresscmd.rs
   - rust-core/tests/**

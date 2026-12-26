@@ -17,9 +17,10 @@ const MAC_PREFIX_DIR: &str = "../build_cli/mac/prefix";
 const WINDOWS_PREFIX_DIR: &str = "../build_cli/windows/prefix";
 
 /// 可覆盖产线前缀的环境变量：`ZPACK_SEVENZ_PREFIX` 只管 7z 库；`ZPACK_FFMPEG_PREFIX` 是 mac 完整版产线
-/// `build.sh` 导出的那一个（两份库都在它指的前缀里）
+/// `build.sh` 导出的那一个（两份库都在它指的前缀里）；`ZPACK_OCR_MODEL_DIR` 可覆盖内置 OCR 权重目录
 const SEVENZ_PREFIX_ENV: &str = "ZPACK_SEVENZ_PREFIX";
 const FFMPEG_PREFIX_ENV: &str = "ZPACK_FFMPEG_PREFIX";
+const OCR_MODEL_DIR_ENV: &str = "ZPACK_OCR_MODEL_DIR";
 
 /// 默认前缀目录（按目标平台的产线定）；`override_env_names` 依次是可覆盖它的环境变量
 fn platform_prefix_dir(target_os: &str, override_env_names: &[&str]) -> Option<PathBuf> {
@@ -59,6 +60,7 @@ fn main() {
     println!("cargo:rustc-env=ZPACK_VERSION={version}");
     link_sevenz_cli();
     link_ffmpeg_tools();
+    embed_ocr_models();
 }
 
 /// 7z 对象用到的 Windows 系统库：7-Zip 自己的 Build.mak `LIBS`，加头文件里 `#pragma comment(lib)` 点名的
@@ -198,4 +200,48 @@ fn link_ffmpeg_tools() {
     for lib in FFMPEG_SYSTEM_LIBS {
         println!("cargo:rustc-link-lib={lib}");
     }
+}
+
+/// 跨平台内置离线 OCR 模型（PP-OCRv5-mobile MNN 权重）内嵌检查：
+/// 若 `ZPACK_OCR_MODEL_DIR` 或默认的 `build_cli/ocr/prefix/ppocrv5-mobile/` 下齐备
+/// `det.mnn`、`rec.mnn`、`dict.txt`，则发出 `has_embedded_ocr` 并导出绝对路径给
+/// `include_bytes!` 直接编进单文件（运行时纯内存加载，零磁盘释盘、零外置依赖）。
+fn embed_ocr_models() {
+    println!("cargo:rustc-check-cfg=cfg(has_embedded_ocr)");
+    println!("cargo:rerun-if-env-changed={OCR_MODEL_DIR_ENV}");
+
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let model_dir = std::env::var(OCR_MODEL_DIR_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(&manifest_dir)
+                .join("..")
+                .join("build_cli")
+                .join("ocr")
+                .join("prefix")
+                .join("ppocrv5-mobile")
+        });
+
+    let det_path = model_dir.join("det.mnn");
+    let rec_path = model_dir.join("rec.mnn");
+    let dict_path = model_dir.join("dict.txt");
+    for asset_path in [&det_path, &rec_path, &dict_path] {
+        println!("cargo:rerun-if-changed={}", asset_path.display());
+    }
+    if !det_path.is_file() || !rec_path.is_file() || !dict_path.is_file() {
+        return;
+    }
+
+    let det_resolved = det_path.canonicalize().unwrap_or(det_path);
+    let rec_resolved = rec_path.canonicalize().unwrap_or(rec_path);
+    let dict_resolved = dict_path.canonicalize().unwrap_or(dict_path);
+    println!("cargo:rustc-env=ZPACK_OCR_DET_PATH={}", det_resolved.display());
+    println!("cargo:rustc-env=ZPACK_OCR_REC_PATH={}", rec_resolved.display());
+    println!(
+        "cargo:rustc-env=ZPACK_OCR_DICT_PATH={}",
+        dict_resolved.display()
+    );
+    println!("cargo:rustc-cfg=has_embedded_ocr");
 }

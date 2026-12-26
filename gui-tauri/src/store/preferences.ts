@@ -25,6 +25,12 @@ const CONTENT_ALIGN_STORAGE_KEY = "zpack.pref.contentAlign";
 /** Jotai 持久化键：图片预览框自定义宽高 */
 const IMAGE_PREVIEW_SIZE_STORAGE_KEY = "zpack.pref.imagePreviewSize";
 
+/** Jotai 持久化键：视频剪辑预览监视器自定义高度 */
+const VIDEO_PREVIEW_HEIGHT_STORAGE_KEY = "zpack.pref.videoPreviewHeight";
+
+/** Jotai 持久化键：音频裁剪波形台自定义高度 */
+const AUDIO_PREVIEW_HEIGHT_STORAGE_KEY = "zpack.pref.audioPreviewHeight";
+
 /** Jotai 持久化键：最大并发后台任务数（1 / 2 / 4） */
 const MAX_CONCURRENT_TASKS_STORAGE_KEY = "zpack.pref.maxConcurrentTasks";
 
@@ -36,6 +42,12 @@ export const TASK_HISTORY_STORAGE_KEY = "zpack.tasks.history.v1";
 
 /** 图片预览框默认高度（px） */
 export const DEFAULT_IMAGE_PREVIEW_HEIGHT = 220;
+
+/** 视频剪辑预览框默认高度（px） */
+export const DEFAULT_VIDEO_PREVIEW_HEIGHT = 340;
+
+/** 音频裁剪波形区默认高度（px） */
+export const DEFAULT_AUDIO_PREVIEW_HEIGHT = 128;
 
 export interface StoredImagePreviewSize {
   width: number | null;
@@ -121,6 +133,22 @@ export const contentAlignAtom = atomWithStorage<ContentAlign>(
 export const imagePreviewSizeAtom = atomWithStorage<StoredImagePreviewSize>(
   IMAGE_PREVIEW_SIZE_STORAGE_KEY,
   { width: null, height: DEFAULT_IMAGE_PREVIEW_HEIGHT },
+  undefined,
+  { getOnInit: true },
+);
+
+/** 视频剪辑预览监视器用户拖出的高度（跨会话持久化） */
+export const videoPreviewHeightAtom = atomWithStorage<number>(
+  VIDEO_PREVIEW_HEIGHT_STORAGE_KEY,
+  DEFAULT_VIDEO_PREVIEW_HEIGHT,
+  undefined,
+  { getOnInit: true },
+);
+
+/** 音频裁剪波形轨道用户拖出的高度（跨会话持久化） */
+export const audioPreviewHeightAtom = atomWithStorage<number>(
+  AUDIO_PREVIEW_HEIGHT_STORAGE_KEY,
+  DEFAULT_AUDIO_PREVIEW_HEIGHT,
   undefined,
   { getOnInit: true },
 );

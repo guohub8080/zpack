@@ -1,3 +1,109 @@
+import type { WatermarkPosition } from "@/lib/mediaSpec";
+
+// 与 rust-core/src/image/edit.rs WatermarkOptions::default().margin 保持一致
+const ENGINE_DEFAULT_MARGIN_PX = 24;
+
+// 平铺预览最大瓦片渲染上限（避免超小水印触发过多 DOM 节点卡顿）
+const MAX_PREVIEW_TILE_COUNT = 160;
+
+export interface WatermarkOverlayPlacement {
+  leftPct: number;
+  topPct: number;
+  widthPct: number;
+  heightPct: number;
+}
+
+function computeAnchorCoordsPx(
+  baseW: number,
+  baseH: number,
+  markW: number,
+  markH: number,
+  margin: number,
+  pos: WatermarkPosition,
+): { x: number; y: number } {
+  const left = margin;
+  const centerX = (baseW - markW) / 2;
+  const right = Math.max(0, baseW - markW - margin);
+  const top = margin;
+  const centerY = (baseH - markH) / 2;
+  const bottom = Math.max(0, baseH - markH - margin);
+  switch (pos) {
+    case "top-left":
+      return { x: left, y: top };
+    case "top-center":
+      return { x: centerX, y: top };
+    case "top-right":
+      return { x: right, y: top };
+    case "center":
+      return { x: centerX, y: centerY };
+    case "bottom-left":
+      return { x: left, y: bottom };
+    case "bottom-center":
+      return { x: centerX, y: bottom };
+    case "bottom-right":
+    case "tile":
+    default:
+      return { x: right, y: bottom };
+  }
+}
+
+/** 与 rust-core/src/image/edit.rs `watermark()` 1:1 对齐的叠加位置百分比计算 */
+export function computeWatermarkOverlayPlacements(params: {
+  baseW: number;
+  baseH: number;
+  overlayW: number;
+  overlayH: number;
+  position: WatermarkPosition;
+  scalePct: number;
+}): WatermarkOverlayPlacement[] {
+  const { baseW, baseH, overlayW, overlayH, position, scalePct } = params;
+  if (baseW <= 0 || baseH <= 0 || overlayW <= 0 || overlayH <= 0) {
+    return [];
+  }
+  const targetW = Math.max(16, Math.min(baseW, Math.floor((baseW * scalePct) / 100)));
+  const ratio = targetW / Math.max(1, overlayW);
+  const targetH = Math.max(1, Math.round(overlayH * ratio));
+  const widthPct = (targetW / baseW) * 100;
+  const heightPct = (targetH / baseH) * 100;
+
+  if (position === "tile") {
+    const stepX = Math.max(1, targetW + Math.max(ENGINE_DEFAULT_MARGIN_PX, 32));
+    const stepY = Math.max(1, targetH + Math.max(ENGINE_DEFAULT_MARGIN_PX, 32));
+    const items: WatermarkOverlayPlacement[] = [];
+    for (let posY = ENGINE_DEFAULT_MARGIN_PX; posY < baseH; posY += stepY) {
+      for (let posX = ENGINE_DEFAULT_MARGIN_PX; posX < baseW; posX += stepX) {
+        items.push({
+          leftPct: (posX / baseW) * 100,
+          topPct: (posY / baseH) * 100,
+          widthPct,
+          heightPct,
+        });
+        if (items.length >= MAX_PREVIEW_TILE_COUNT) {
+          return items;
+        }
+      }
+    }
+    return items;
+  }
+
+  const { x, y } = computeAnchorCoordsPx(
+    baseW,
+    baseH,
+    targetW,
+    targetH,
+    ENGINE_DEFAULT_MARGIN_PX,
+    position,
+  );
+  return [
+    {
+      leftPct: (x / baseW) * 100,
+      topPct: (y / baseH) * 100,
+      widthPct,
+      heightPct,
+    },
+  ];
+}
+
 /**
  * 纯内存离屏 Canvas 文字水印生成器：
  * 支持任意中文/Emoji/系统字体渲染为带抗锯齿透明通道的 PNG 原始字节，

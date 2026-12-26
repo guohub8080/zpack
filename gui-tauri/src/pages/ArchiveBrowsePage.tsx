@@ -1,5 +1,17 @@
-import { ArrowLeftRight, Eye, EyeOff, Gauge, Loader2, Lock, Search, ShieldCheck, X } from "lucide-react";
-import { useMemo, useState, type ReactNode } from "react";
+import {
+  ArrowLeftRight,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  Gauge,
+  Loader2,
+  Lock,
+  Search,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArtIcon } from "@/components/ui/ArtIcon";
 import { Button } from "@/components/ui/Button";
 import { FilePickActions } from "@/components/ui/FilePickActions";
@@ -10,14 +22,16 @@ import { useApp } from "@/context/AppContext";
 import {
   ARCHIVE_FAILURES_SHOWN,
   ARCHIVE_FILTER_THRESHOLD,
-  filterVisibleEntries,
+  ARCHIVE_PAGE_SIZE,
+  buildPaginationTokens,
+  filterArchiveEntries,
   formatArchiveEntryLabel,
   formatArchiveEntrySize,
   formatListingSummary,
   formatUnshownFailures,
-  formatVisibleFootnote,
   listingHasNoEntries,
   listingNeedsPassword,
+  paginateArchiveEntries,
 } from "@/lib/archiveSpec";
 import { computeSuffixedOutput, pickFiles, resolveParentDir } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
@@ -54,7 +68,7 @@ function ArchiveSettingRow({
   );
 }
 
-/** 归档浏览：不解压看内容清单、按关键词筛选、密码解锁加密头、逐条校验完整性并可一键转交解压台 */
+/** 归档浏览：不解压看内容清单（支持分页与即时筛选）、密码解锁加密头、逐条校验完整性并可一键转交解压台 */
 export function ArchiveBrowsePage() {
   const {
     archiveState,
@@ -71,6 +85,21 @@ export function ArchiveBrowsePage() {
   const [showPassword, setShowPassword] = useState(false);
   const [convertFormat, setConvertFormat] = useState<CompressFormat>(".7z");
   const [converting, setConverting] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [jumpInput, setJumpInput] = useState("");
+  const listScrollRef = useRef<HTMLUListElement | null>(null);
+
+  // 切换归档或修改筛选词时回到第 1 页
+  useEffect(() => {
+    setCurrentPage(1);
+    setJumpInput("");
+  }, [archiveState.archivePath, archiveState.query]);
+
+  const handleSelectPage = (targetPage: number) => {
+    setCurrentPage(targetPage);
+    setJumpInput("");
+    listScrollRef.current?.scrollTo({ top: 0 });
+  };
 
   const handleConvertArchive = async () => {
     if (!archiveState.archivePath || converting) return;
@@ -136,12 +165,24 @@ export function ArchiveBrowsePage() {
   const check = archiveState.check;
   const checkRunning = check.status === "running";
 
-  const visibleEntries = useMemo(() => {
+  const matchedEntries = useMemo(() => {
     if (!listing || listing.error) {
       return null;
     }
-    return filterVisibleEntries(listing.entries, archiveState.query);
+    return filterArchiveEntries(listing.entries, archiveState.query);
   }, [listing, archiveState.query]);
+
+  const paginated = useMemo(() => {
+    if (!matchedEntries) {
+      return null;
+    }
+    return paginateArchiveEntries(matchedEntries, currentPage, ARCHIVE_PAGE_SIZE);
+  }, [matchedEntries, currentPage]);
+
+  const pageTokens = useMemo(
+    () => (paginated ? buildPaginationTokens(paginated.page, paginated.totalPages) : []),
+    [paginated],
+  );
 
   // 空态：跟随全局内容对齐设置
   if (!archiveState.archivePath) {
@@ -165,16 +206,23 @@ export function ArchiveBrowsePage() {
   const totalEntryCount = listing && !listing.error ? listing.entries.length : 0;
   const showFilterInput = totalEntryCount > ARCHIVE_FILTER_THRESHOLD;
   const trimmedQuery = archiveState.query.trim();
-  const listHeaderText = visibleEntries
+  const listHeaderText = paginated
     ? trimmedQuery.length > 0
-      ? `内容清单 · ${visibleEntries.matching} / ${totalEntryCount} 条`
+      ? `内容清单 · ${paginated.matching} / ${totalEntryCount} 条`
       : `内容清单 · ${totalEntryCount} 条`
     : "";
-  const visibleFootnote = visibleEntries
-    ? formatVisibleFootnote(visibleEntries, archiveState.query)
-    : null;
   const unshownFailures =
     check.status === "failed" ? formatUnshownFailures(check.failures) : null;
+
+  const commitJumpInput = () => {
+    if (!paginated) return;
+    const parsed = Number.parseInt(jumpInput.trim(), 10);
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= paginated.totalPages) {
+      handleSelectPage(parsed);
+    } else {
+      setJumpInput("");
+    }
+  };
 
   return (
     <PageContainer size="md">
@@ -331,7 +379,7 @@ export function ArchiveBrowsePage() {
       )}
 
       {/* 内容清单卡 */}
-      {visibleEntries && (
+      {paginated && (
         <div className="mt-3.5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           {/* 头行：条目计数 + 紧凑关键词筛选框 */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] px-3 py-2">
@@ -366,19 +414,22 @@ export function ArchiveBrowsePage() {
           </div>
 
           {/* 条目行 */}
-          {visibleEntries.rows.length === 0 ? (
+          {paginated.rows.length === 0 ? (
             <div className="px-3 py-4 text-[12.5px] text-[var(--muted-foreground)]">
               {trimmedQuery.length === 0
                 ? "这个归档是空的"
                 : `没有名字里带「${trimmedQuery}」的条目`}
             </div>
           ) : (
-            <ul className="max-h-[420px] divide-y divide-[var(--border)]/75 overflow-y-auto">
-              {visibleEntries.rows.map((entry, idx) => {
+            <ul
+              ref={listScrollRef}
+              className="max-h-[420px] divide-y divide-[var(--border)]/75 overflow-y-auto"
+            >
+              {paginated.rows.map((entry, idx) => {
                 const sizeText = formatArchiveEntrySize(entry);
                 return (
                   <li
-                    key={`${idx}-${entry.name}`}
+                    key={`${paginated.startIndex + idx}-${entry.name}`}
                     className="flex items-center gap-2 px-3 py-[6.5px] text-[12.5px]"
                   >
                     <ArtIcon
@@ -404,11 +455,96 @@ export function ArchiveBrowsePage() {
             </ul>
           )}
 
-          {/* 封顶脚注 */}
-          {visibleFootnote && (
-            <div className="border-t border-[var(--border)] bg-[var(--bg)]/50 px-3 py-2 text-[11.5px] text-[var(--muted-foreground)]">
-              {visibleFootnote}
-            </div>
+          {/* 分页栏（固定每页 100 条，超过 1 页时展示） */}
+          {paginated.totalPages > 1 && (
+            <nav
+              aria-label="归档清单分页"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[color-mix(in_srgb,var(--bg)_65%,var(--surface))] px-3 py-2 text-[11.5px] text-[var(--muted-foreground)]"
+            >
+              <span className="tabular-nums">
+                第{" "}
+                <span className="font-mono font-medium text-[var(--foreground)]">
+                  {paginated.startIndex}–{paginated.endIndex}
+                </span>{" "}
+                条 · 共{" "}
+                <span className="font-mono font-medium text-[var(--foreground)]">
+                  {paginated.matching}
+                </span>{" "}
+                条
+              </span>
+
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  disabled={paginated.page <= 1}
+                  aria-label="上一页"
+                  onClick={() => handleSelectPage(paginated.page - 1)}
+                  className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--foreground)] transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-40"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+
+                {pageTokens.map((token) =>
+                  typeof token === "number" ? (
+                    <button
+                      key={token}
+                      type="button"
+                      aria-label={`第 ${token} 页`}
+                      aria-current={token === paginated.page ? "page" : undefined}
+                      onClick={() => handleSelectPage(token)}
+                      className={cn(
+                        "inline-flex h-6.5 min-w-[26px] items-center justify-center rounded-md px-1.5 font-mono text-[11.5px] tabular-nums transition-colors",
+                        token === paginated.page
+                          ? "border border-[color-mix(in_srgb,var(--primary)_35%,var(--border))] bg-[color-mix(in_srgb,var(--primary)_12%,transparent)] font-semibold text-[var(--primary)]"
+                          : "border border-transparent text-[var(--muted-foreground)] hover:border-[var(--border)] hover:bg-[var(--surface)] hover:text-[var(--foreground)]",
+                      )}
+                    >
+                      {token}
+                    </button>
+                  ) : (
+                    <span
+                      key={token}
+                      aria-hidden="true"
+                      className="px-1 font-mono text-[11px] text-[var(--muted-foreground)]/70 select-none"
+                    >
+                      …
+                    </span>
+                  ),
+                )}
+
+                <button
+                  type="button"
+                  disabled={paginated.page >= paginated.totalPages}
+                  aria-label="下一页"
+                  onClick={() => handleSelectPage(paginated.page + 1)}
+                  className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md border border-[var(--border)] bg-[var(--surface)] text-[var(--foreground)] transition-colors hover:bg-[var(--surface-hover)] disabled:opacity-40"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+
+                {paginated.totalPages > 7 && (
+                  <div className="ml-1 inline-flex items-center gap-1">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={jumpInput}
+                      onChange={(event) =>
+                        setJumpInput(event.target.value.replace(/[^\d]/g, ""))
+                      }
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          commitJumpInput();
+                        }
+                      }}
+                      onBlur={commitJumpInput}
+                      placeholder="页码"
+                      aria-label={`跳转到指定页（1 至 ${paginated.totalPages}）`}
+                      className="h-6.5 w-11 rounded-md border border-[var(--border)] bg-[var(--surface)] px-1.5 text-center font-mono text-[11px] text-[var(--foreground)] tabular-nums placeholder:font-sans placeholder:text-[var(--muted-foreground)]/75 focus:border-[var(--primary)] focus:outline-none"
+                    />
+                  </div>
+                )}
+              </div>
+            </nav>
           )}
         </div>
       )}

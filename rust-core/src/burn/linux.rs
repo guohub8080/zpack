@@ -56,20 +56,28 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
 
 /// 把镜像写进光盘：xorriso 的 cdrecord 外壳（不封盘加 -multi，以后还能追加；--close 不加）
 pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
-    let devices = list_devices()?;
-    let Some(device) = devices.get(job.flags.device) else {
-        return Err(format!(
-            "--device {} 超出范围（共 {} 台，见 zpack burn devices）",
-            job.flags.device,
-            devices.len()
-        ));
+    if program_on_path("xorriso").is_none() {
+        return Err(XORRISO_MISSING.to_string());
+    }
+    let device_path = if !job.device.path.is_empty() {
+        job.device.path.clone()
+    } else {
+        let devices = list_devices()?;
+        let Some(device) = devices.get(job.flags.device) else {
+            return Err(format!(
+                "--device {} 超出范围（共 {} 台，见 zpack burn devices）",
+                job.flags.device,
+                devices.len()
+            ));
+        };
+        device.path.clone()
     };
     let mut command = Command::new("xorriso");
     let mut arguments = vec![
         "-as".to_string(),
         "cdrecord".to_string(),
         "-v".to_string(),
-        format!("dev={}", device.path),
+        format!("dev={device_path}"),
     ];
     if job.flags.speed > 0 {
         arguments.push(format!("speed={}", job.flags.speed));

@@ -11,7 +11,7 @@ use crate::contract::gopath;
 /// 临时文件名的序号（进程内递增）
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-pub(super) struct StagedOutput {
+pub(crate) struct StagedOutput {
     temp_path: String,
     final_path: String,
     committed: bool,
@@ -61,7 +61,7 @@ impl Drop for StagedOutput {
 }
 
 /// 用完即删的目录（成功失败都清——输出信封后进程即退，外层清理不会运行）
-pub(super) struct RemoveTreeOnDrop(std::path::PathBuf);
+pub(crate) struct RemoveTreeOnDrop(std::path::PathBuf);
 
 impl RemoveTreeOnDrop {
     pub fn new(path: std::path::PathBuf) -> Self {
@@ -90,7 +90,14 @@ mod tests {
 
         let staged = StagedOutput::new(&output);
         let temp_path = staged.temp_path().to_string();
-        assert!(temp_path.starts_with(&format!("{}/.zpack-", base.display())));
+        let temp_path_obj = std::path::Path::new(&temp_path);
+        assert_eq!(temp_path_obj.parent(), Some(base.as_path()));
+        assert!(
+            temp_path_obj
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(".zpack-"))
+        );
         assert!(temp_path.ends_with(".docx"));
         std::fs::write(&temp_path, b"half").expect("写半成品");
         drop(staged);

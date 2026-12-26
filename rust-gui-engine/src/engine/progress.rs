@@ -24,7 +24,45 @@ const BAR_CHARACTERS: [char; 2] = ['█', '░'];
 
 /// 正文是不是进度行；是的话解析出来
 pub fn parse(message: &str) -> Option<Progress> {
-    parse_bar(message).or_else(|| parse_count(message))
+    parse_bar(message)
+        .or_else(|| parse_percent_label(message))
+        .or_else(|| parse_count(message))
+        .or_else(|| parse_indeterminate_detail(message))
+}
+
+/// 兼容旧版或简洁百分比行：`转码进度: 40%` / `处理进度: 42.5% | ...`
+fn parse_percent_label(message: &str) -> Option<Progress> {
+    let (label, rest) = message.split_once("进度:")?;
+    if label.is_empty() || !label.chars().all(char::is_alphanumeric) {
+        return None;
+    }
+    let trimmed = rest.trim_start();
+    let percent_end = trimmed.find('%')?;
+    let number = trimmed[..percent_end].trim();
+    let percent = number.parse::<f64>().ok()?;
+    if !(0.0..=100.0).contains(&percent) {
+        return None;
+    }
+    Some(Progress {
+        percent: Some(percent),
+        detail: detail(&trimmed[percent_end + '%'.len_utf8()..]),
+    })
+}
+
+/// 无总量的心跳状态行：`压缩中 已写 12.5MB（输入共 80.0MB）`、`处理中 已输出 00:12:30`
+fn parse_indeterminate_detail(message: &str) -> Option<Progress> {
+    let (label, rest) = message.split_once("中 ")?;
+    if label.is_empty() || !label.chars().all(char::is_alphanumeric) {
+        return None;
+    }
+    let detail_text = rest.trim();
+    if detail_text.starts_with("已写 ") || detail_text.starts_with("已输出 ") {
+        return Some(Progress {
+            percent: None,
+            detail: detail_text.to_string(),
+        });
+    }
+    None
 }
 
 /// `压缩中 ███░░ 25.0% | … | …`：以「中」结尾的动作名、空格、进度条、空格、百分比
@@ -113,12 +151,24 @@ mod tests {
         assert_eq!(progress.percent, Some(12.5));
     }
 
-    /// 没有总量的那一行：只有明细，没有百分比
+    /// 无总量的那一行：只有明细，没有百分比
     #[test]
     fn count_line_has_detail_only() {
         let progress = parse("解压中: 3/10 个文件，已处理 1.2MB").expect("是进度行");
         assert_eq!(progress.percent, None);
         assert_eq!(progress.detail, "3/10 个文件，已处理 1.2MB");
+
+        let sevenz_progress = parse("压缩中 已写 12.5MB（输入共 80.0MB）").expect("是 7z 进度行");
+        assert_eq!(sevenz_progress.percent, None);
+        assert_eq!(sevenz_progress.detail, "已写 12.5MB（输入共 80.0MB）");
+
+        let stream_progress = parse("处理中 已输出 00:12:30").expect("是未知时长媒体心跳");
+        assert_eq!(stream_progress.percent, None);
+        assert_eq!(stream_progress.detail, "已输出 00:12:30");
+
+        let legacy_media = parse("转码进度: 40%").expect("兼容旧版转码进度行");
+        assert_eq!(legacy_media.percent, Some(40.0));
+        assert_eq!(legacy_media.detail, "");
     }
 
     /// 别的日志不是进度：文件名里带「中」和百分号、路径里带「解压中:」、普通提示

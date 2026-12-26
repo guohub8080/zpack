@@ -18,6 +18,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArtIcon } from "@/components/ui/ArtIcon";
 import { Button } from "@/components/ui/Button";
+import { SurfaceCard } from "@/components/ui/Card";
 import { FileListCard } from "@/components/ui/FileListCard";
 import { FilePickActions } from "@/components/ui/FilePickActions";
 import { PageContainer } from "@/components/ui/PageContainer";
@@ -31,6 +32,7 @@ import {
   SingleFileCard,
 } from "@/components/ui/SettingRow";
 import { Slider } from "@/components/ui/Slider";
+import { Switch } from "@/components/ui/Switch";
 import { useApp } from "@/context/AppContext";
 import {
   computeBase64Output,
@@ -49,7 +51,6 @@ import {
   PASSWORD_LENGTH_CHIPS,
   PASSWORD_SYMBOL_GROUPS,
   RANDOM_COUNT_OPTIONS,
-  UUID_FORMAT_OPTIONS,
   base64DecodedByteLength,
   estimatePasswordStrength,
   parseFileOutputResult,
@@ -60,7 +61,6 @@ import {
   type HashAlgorithmId,
   type HashWorkMode,
   type RandomCountPreset,
-  type RandomMode,
   type UuidFormatVariant,
 } from "@/lib/cryptoSpec";
 import { displayLeafName, humanSize } from "@/lib/format";
@@ -613,7 +613,11 @@ export function Base64Page() {
                       <Button
                         variant="ghost"
                         size="sm"
-                        onClick={() => void revealPathInExplorer(base64State.fileResult!.output)}
+                        onClick={() =>
+                          void revealPathInExplorer(base64State.fileResult!.output).catch((error) =>
+                            pushToast("error", String(error)),
+                          )
+                        }
                       >
                         <FolderOpen className="h-3.5 w-3.5" />
                         位置
@@ -966,7 +970,11 @@ export function HashPage() {
                 <Button
                   variant="ghost"
                   size="sm"
-                  onClick={() => void revealPathInExplorer(hashState.manifestOutput)}
+                  onClick={() =>
+                    void revealPathInExplorer(hashState.manifestOutput).catch((error) =>
+                      pushToast("error", String(error)),
+                    )
+                  }
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
                   在文件夹中显示
@@ -1185,18 +1193,18 @@ export function HashPage() {
 }
 
 /**
- * 随机生成页（`zpack crypto password` / `zpack crypto uuid`）：
- * 支持加密安全随机密码（长度滑杆 + 四类字符集 + 精细符号分组 Popover + 实时熵值评估）与 UUID v4。
+ * 1. 随机密码生成页（`zpack crypto password`）：
+ * 加密安全随机密码（长度滑杆 + 四类字符集 + 精细符号分组 Popover + 实时熵值评估）。
  */
-function RandomToolPage({ mode }: { mode: RandomMode }) {
+export function RandomPasswordPage() {
   const { randomState, setRandomState, pushToast } = useApp();
   const [running, setRunning] = useState(false);
   const [copiedKey, setCopiedKey] = useState("");
   const initializedRef = useRef(false);
 
-  const items = mode === "password" ? randomState.passwordItems : randomState.uuidItems;
-  const error = mode === "password" ? randomState.passwordError : randomState.uuidError;
-  const count = mode === "password" ? randomState.passwordCount : randomState.uuidCount;
+  const items = randomState.passwordItems;
+  const error = randomState.passwordError;
+  const count = randomState.passwordCount;
 
   const combinedCustomCharset = useMemo(() => {
     const groupChars = PASSWORD_SYMBOL_GROUPS.filter((group) =>
@@ -1238,7 +1246,6 @@ function RandomToolPage({ mode }: { mode: RandomMode }) {
 
   const generateNow = async (override?: Partial<typeof randomState>) => {
     const cfg = { ...randomState, ...override };
-    const cfgCount = mode === "password" ? cfg.passwordCount : cfg.uuidCount;
     const cfgGroupChars = PASSWORD_SYMBOL_GROUPS.filter((group) =>
       cfg.symbolGroups.includes(group.id),
     )
@@ -1246,81 +1253,49 @@ function RandomToolPage({ mode }: { mode: RandomMode }) {
       .join("");
     const cfgCharset = `${cfgGroupChars}${cfg.customCharset}`;
 
-    if (
-      mode === "password" &&
-      !cfg.lower &&
-      !cfg.upper &&
-      !cfg.digit &&
-      !cfg.symbol &&
-      !cfgCharset
-    ) {
+    if (!cfg.lower && !cfg.upper && !cfg.digit && !cfg.symbol && !cfgCharset) {
       setRandomState((prev) => ({ ...prev, passwordError: "请至少启用一个字符类或自定义字符" }));
       return;
     }
 
     setRunning(true);
-    setRandomState((prev) =>
-      mode === "password" ? { ...prev, passwordError: "" } : { ...prev, uuidError: "" },
-    );
+    setRandomState((prev) => ({ ...prev, passwordError: "" }));
     try {
-      const args: string[] =
-        mode === "password"
-          ? [
-              "crypto",
-              "password",
-              "--length",
-              String(cfg.length),
-              "--count",
-              cfgCount,
-              "--lower",
-              String(cfg.lower),
-              "--upper",
-              String(cfg.upper),
-              "--digit",
-              String(cfg.digit),
-              "--symbol",
-              String(cfg.symbol),
-              ...(cfgCharset ? [`--charset=${cfgCharset}`] : []),
-            ]
-          : [
-              "crypto",
-              "uuid",
-              "--count",
-              cfgCount,
-              "--upper",
-              String(cfg.uuidFormat === "upper" || cfg.uuidFormat === "upper-no-dash"),
-              "--no-dash",
-              String(cfg.uuidFormat === "no-dash" || cfg.uuidFormat === "upper-no-dash"),
-            ];
+      const args: string[] = [
+        "crypto",
+        "password",
+        "--length",
+        String(cfg.length),
+        "--count",
+        cfg.passwordCount,
+        "--lower",
+        String(cfg.lower),
+        "--upper",
+        String(cfg.upper),
+        "--digit",
+        String(cfg.digit),
+        "--symbol",
+        String(cfg.symbol),
+        ...(cfgCharset ? [`--charset=${cfgCharset}`] : []),
+      ];
 
       const reply = await runBriefCommand(args);
       if (reply.exit_code !== 0) {
-        const msg = reply.error_info || "生成失败";
-        setRandomState((prev) =>
-          mode === "password" ? { ...prev, passwordError: msg } : { ...prev, uuidError: msg },
-        );
+        setRandomState((prev) => ({ ...prev, passwordError: reply.error_info || "生成失败" }));
         return;
       }
       const lines = (reply.stdout ?? "")
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean);
-      setRandomState((prev) =>
-        mode === "password"
-          ? { ...prev, passwordItems: lines, passwordError: "" }
-          : { ...prev, uuidItems: lines, uuidError: "" },
-      );
+      setRandomState((prev) => ({ ...prev, passwordItems: lines, passwordError: "" }));
     } catch (err) {
-      const msg = String(err);
-      setRandomState((prev) =>
-        mode === "password" ? { ...prev, passwordError: msg } : { ...prev, uuidError: msg },
-      );
+      setRandomState((prev) => ({ ...prev, passwordError: String(err) }));
     } finally {
       setRunning(false);
     }
   };
 
-  // 首次进入页面时自动生成一批结果，立即可用
   useEffect(() => {
     if (initializedRef.current || items.length > 0) {
       return;
@@ -1361,197 +1336,175 @@ function RandomToolPage({ mode }: { mode: RandomMode }) {
       </div>
 
       <div className="space-y-1">
-        {mode === "password" ? (
-          <>
-            <OpenSettingRow label="密码长度" hint={`熵值约 ${strength.bits} bit · ${strength.label}`} alignTop>
-              <div className="space-y-2">
-                <div className="flex items-center gap-3">
-                  <Slider
-                    value={randomState.length}
-                    min={4}
-                    max={64}
-                    step={1}
-                    ariaLabel="密码长度"
-                    className="flex-1 max-w-[300px]"
-                    onChange={(length) => setRandomState((prev) => ({ ...prev, length }))}
-                  />
-                  <span className="inline-flex h-7 min-w-[46px] items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12.5px] font-semibold tabular-nums text-[var(--foreground)]">
-                    {randomState.length}
-                  </span>
-                  <span
+        <OpenSettingRow label="密码长度" hint={`熵值约 ${strength.bits} bit · ${strength.label}`} alignTop>
+          <div className="space-y-2">
+            <div className="flex items-center gap-3">
+              <Slider
+                value={randomState.length}
+                min={4}
+                max={64}
+                step={1}
+                ariaLabel="密码长度"
+                className="flex-1 max-w-[300px]"
+                onChange={(length) => setRandomState((prev) => ({ ...prev, length }))}
+              />
+              <span className="inline-flex h-7 min-w-[46px] items-center justify-center rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[12.5px] font-semibold tabular-nums text-[var(--foreground)]">
+                {randomState.length}
+              </span>
+              <span
+                className={cn(
+                  "rounded-md px-2 py-0.5 text-[11px] font-medium",
+                  strength.tone === "success" &&
+                    "bg-[color-mix(in_srgb,var(--success)_13%,transparent)] text-[var(--success)]",
+                  strength.tone === "primary" &&
+                    "bg-[color-mix(in_srgb,var(--primary)_12%,transparent)] text-[var(--primary)]",
+                  strength.tone === "warning" &&
+                    "bg-[color-mix(in_srgb,var(--warning)_13%,transparent)] text-[var(--warning)]",
+                  strength.tone === "danger" &&
+                    "bg-[color-mix(in_srgb,var(--danger)_13%,transparent)] text-[var(--danger)]",
+                )}
+              >
+                {strength.label}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {PASSWORD_LENGTH_CHIPS.map((len) => {
+                const active = randomState.length === len;
+                return (
+                  <button
+                    key={len}
+                    type="button"
+                    onClick={() => setRandomState((prev) => ({ ...prev, length: len }))}
                     className={cn(
-                      "rounded-md px-2 py-0.5 text-[11px] font-medium",
-                      strength.tone === "success" &&
-                        "bg-[color-mix(in_srgb,var(--success)_13%,transparent)] text-[var(--success)]",
-                      strength.tone === "primary" &&
-                        "bg-[color-mix(in_srgb,var(--primary)_12%,transparent)] text-[var(--primary)]",
-                      strength.tone === "warning" &&
-                        "bg-[color-mix(in_srgb,var(--warning)_13%,transparent)] text-[var(--warning)]",
-                      strength.tone === "danger" &&
-                        "bg-[color-mix(in_srgb,var(--danger)_13%,transparent)] text-[var(--danger)]",
+                      "h-6 cursor-pointer rounded-md border px-2 font-mono text-[11.5px] tabular-nums transition-colors",
+                      active
+                        ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_11%,var(--surface))] font-medium text-[var(--primary)]"
+                        : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]",
                     )}
                   >
-                    {strength.label}
-                  </span>
-                </div>
+                    {len} 位
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </OpenSettingRow>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {PASSWORD_LENGTH_CHIPS.map((len) => {
-                    const active = randomState.length === len;
+        <OpenSettingRow label="字符组成" hint="每类至少保底 1 个字符" alignTop>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {PASSWORD_CHARSET_SPECS.map((spec) => {
+              const enabled = randomState[spec.key];
+              return (
+                <button
+                  key={spec.key}
+                  type="button"
+                  onClick={() =>
+                    setRandomState((prev) => ({
+                      ...prev,
+                      [spec.key]: !prev[spec.key],
+                      passwordError: "",
+                    }))
+                  }
+                  className={cn(
+                    "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors",
+                    enabled
+                      ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_10%,var(--surface))] font-medium text-[var(--primary)]"
+                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]",
+                  )}
+                >
+                  <span>{spec.label}</span>
+                  <span className="font-mono text-[10.5px] opacity-75">{spec.sample}</span>
+                </button>
+              );
+            })}
+
+            <Popover>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  className={cn(
+                    "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors",
+                    customBadgeCount > 0
+                      ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_10%,var(--surface))] font-medium text-[var(--primary)]"
+                      : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]",
+                  )}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>自定义字符</span>
+                  {customBadgeCount > 0 && (
+                    <span className="rounded bg-[var(--primary)]/15 px-1 font-mono text-[10.5px]">
+                      {customBadgeCount}
+                    </span>
+                  )}
+                </button>
+              </PopoverTrigger>
+              <PopoverContent className="w-[276px] space-y-3 p-3">
+                <div className="text-[12px] font-medium text-[var(--foreground)]">
+                  细分符号组（并入自定义字符集）
+                </div>
+                <div className="space-y-0.5">
+                  {PASSWORD_SYMBOL_GROUPS.map((group) => {
+                    const checked = randomState.symbolGroups.includes(group.id);
                     return (
                       <button
-                        key={len}
+                        key={group.id}
                         type="button"
-                        onClick={() => setRandomState((prev) => ({ ...prev, length: len }))}
+                        onClick={() => toggleSymbolGroup(group.id)}
                         className={cn(
-                          "h-6 cursor-pointer rounded-md border px-2 font-mono text-[11.5px] tabular-nums transition-colors",
-                          active
-                            ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_11%,var(--surface))] font-medium text-[var(--primary)]"
-                            : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]",
+                          "group/sym flex w-full cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-left text-[12.5px] text-[var(--foreground)] transition-colors select-none hover:bg-[var(--primary)] hover:text-[var(--primary-foreground)]",
+                          checked && "font-medium",
                         )}
                       >
-                        {len} 位
+                        <span className="min-w-0 flex-1 truncate">{group.label}</span>
+                        <span className="flex shrink-0 items-center gap-1.5">
+                          <span className="font-mono text-[11px] text-[var(--muted-foreground)] transition-colors group-hover/sym:text-[var(--primary-foreground)]/82">
+                            {group.chars}
+                          </span>
+                          <span className="flex size-3.75 shrink-0 items-center justify-center">
+                            {checked && (
+                              <Check className="size-3.5 stroke-[2.4] text-[var(--primary)] transition-colors group-hover/sym:text-[var(--primary-foreground)]" />
+                            )}
+                          </span>
+                        </span>
                       </button>
                     );
                   })}
                 </div>
-              </div>
-            </OpenSettingRow>
 
-            <OpenSettingRow label="字符组成" hint="每类至少保底 1 个字符" alignTop>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {PASSWORD_CHARSET_SPECS.map((spec) => {
-                  const enabled = randomState[spec.key];
-                  return (
-                    <button
-                      key={spec.key}
-                      type="button"
-                      onClick={() =>
+                <div className="border-t border-[var(--border)] pt-2.5">
+                  <label className="block space-y-1">
+                    <span className="text-[11.5px] text-[var(--muted-foreground)]">
+                      追加任意自定义字符
+                    </span>
+                    <input
+                      type="text"
+                      value={randomState.customCharset}
+                      onChange={(event) =>
                         setRandomState((prev) => ({
                           ...prev,
-                          [spec.key]: !prev[spec.key],
+                          customCharset: event.target.value,
                           passwordError: "",
                         }))
                       }
-                      className={cn(
-                        "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors",
-                        enabled
-                          ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_10%,var(--surface))] font-medium text-[var(--primary)]"
-                          : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]",
-                      )}
-                    >
-                      <span>{spec.label}</span>
-                      <span className="font-mono text-[10.5px] opacity-75">{spec.sample}</span>
-                    </button>
-                  );
-                })}
+                      placeholder="如 _-~"
+                      className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 px-2.5 font-mono text-[12px] text-[var(--foreground)] focus:border-[var(--primary)] focus:bg-[var(--surface)] focus:outline-none"
+                    />
+                  </label>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
+        </OpenSettingRow>
 
-                {/* 自定义符号分组与自由字符 Popover */}
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <button
-                      type="button"
-                      className={cn(
-                        "inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-[12px] transition-colors",
-                        customBadgeCount > 0
-                          ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_10%,var(--surface))] font-medium text-[var(--primary)]"
-                          : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:border-[var(--border-strong)] hover:text-[var(--foreground)]",
-                      )}
-                    >
-                      <SlidersHorizontal className="h-3.5 w-3.5" />
-                      <span>自定义字符</span>
-                      {customBadgeCount > 0 && (
-                        <span className="rounded bg-[var(--primary)]/15 px-1 font-mono text-[10.5px]">
-                          {customBadgeCount}
-                        </span>
-                      )}
-                    </button>
-                  </PopoverTrigger>
-                  <PopoverContent className="w-[276px] space-y-3 p-3">
-                    <div className="text-[12px] font-medium text-[var(--foreground)]">
-                      细分符号组（并入自定义字符集）
-                    </div>
-                    <div className="space-y-1">
-                      {PASSWORD_SYMBOL_GROUPS.map((group) => {
-                        const checked = randomState.symbolGroups.includes(group.id);
-                        return (
-                          <button
-                            key={group.id}
-                            type="button"
-                            onClick={() => toggleSymbolGroup(group.id)}
-                            className={cn(
-                              "flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-left text-[12px] transition-colors",
-                              checked
-                                ? "bg-[color-mix(in_srgb,var(--primary)_11%,transparent)] font-medium text-[var(--primary)]"
-                                : "text-[var(--foreground)] hover:bg-[var(--surface-hover)]",
-                            )}
-                          >
-                            <span className="flex items-center gap-2">
-                              <span className="flex h-3.5 w-3.5 items-center justify-center">
-                                {checked && <Check className="h-3.5 w-3.5 stroke-[2.5]" />}
-                              </span>
-                              <span>{group.label}</span>
-                            </span>
-                            <span className="font-mono text-[11px] text-[var(--muted-foreground)]">
-                              {group.chars}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="border-t border-[var(--border)] pt-2.5">
-                      <label className="block space-y-1">
-                        <span className="text-[11.5px] text-[var(--muted-foreground)]">
-                          追加任意自定义字符
-                        </span>
-                        <input
-                          type="text"
-                          value={randomState.customCharset}
-                          onChange={(event) =>
-                            setRandomState((prev) => ({
-                              ...prev,
-                              customCharset: event.target.value,
-                              passwordError: "",
-                            }))
-                          }
-                          placeholder="如 _-~"
-                          className="h-8 w-full rounded-lg border border-[var(--border)] bg-[var(--bg)]/60 px-2.5 font-mono text-[12px] text-[var(--foreground)] focus:border-[var(--primary)] focus:bg-[var(--surface)] focus:outline-none"
-                        />
-                      </label>
-                    </div>
-                  </PopoverContent>
-                </Popover>
-              </div>
-            </OpenSettingRow>
-          </>
-        ) : (
-          <OpenSettingRow label="输出格式" hint="RFC 4122 随机 UUID v4">
-            <SegmentedControl<UuidFormatVariant>
-              ariaLabel="UUID 格式"
-              value={randomState.uuidFormat}
-              options={UUID_FORMAT_OPTIONS}
-              onChange={(uuidFormat) => {
-                setRandomState((prev) => ({ ...prev, uuidFormat }));
-                void generateNow({ uuidFormat });
-              }}
-            />
-          </OpenSettingRow>
-        )}
-
-        <OpenSettingRow label="生成条数" hint="批量输出逐行展示">
+        <OpenSettingRow label="生成条数">
           <SegmentedControl<RandomCountPreset>
             ariaLabel="生成数量"
             value={count}
             options={RANDOM_COUNT_OPTIONS}
             onChange={(nextCount) => {
-              if (mode === "password") {
-                setRandomState((prev) => ({ ...prev, passwordCount: nextCount }));
-                void generateNow({ passwordCount: nextCount });
-              } else {
-                setRandomState((prev) => ({ ...prev, uuidCount: nextCount }));
-                void generateNow({ uuidCount: nextCount });
-              }
+              setRandomState((prev) => ({ ...prev, passwordCount: nextCount }));
+              void generateNow({ passwordCount: nextCount });
             }}
           />
         </OpenSettingRow>
@@ -1567,7 +1520,7 @@ function RandomToolPage({ mode }: { mode: RandomMode }) {
         <Button
           variant="primary"
           size="lg"
-          disabled={running || (mode === "password" && !hasAnyCharset)}
+          disabled={running || !hasAnyCharset}
           onClick={() => void generateNow()}
         >
           {running ? (
@@ -1577,7 +1530,7 @@ function RandomToolPage({ mode }: { mode: RandomMode }) {
           ) : (
             <Dices className="h-4 w-4" />
           )}
-          {mode === "password" ? "生成密码" : "生成 UUID"}
+          生成密码
         </Button>
 
         {items.length > 1 && (
@@ -1598,7 +1551,6 @@ function RandomToolPage({ mode }: { mode: RandomMode }) {
         )}
       </div>
 
-      {/* 结果列表：点整行即复制 */}
       {items.length > 0 && (
         <div className="mt-5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
           <div className="divide-y divide-[var(--border)]/75">
@@ -1609,13 +1561,7 @@ function RandomToolPage({ mode }: { mode: RandomMode }) {
                 <button
                   key={rowKey}
                   type="button"
-                  onClick={() =>
-                    void handleCopyItem(
-                      rowKey,
-                      item,
-                      mode === "password" ? "密码" : "UUID",
-                    )
-                  }
+                  onClick={() => void handleCopyItem(rowKey, item, "密码")}
                   className="group flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--surface-hover)]/65"
                 >
                   <span className="min-w-0 flex-1 select-all break-all font-mono text-[13px] tracking-wide text-[var(--foreground)]">
@@ -1644,12 +1590,279 @@ function RandomToolPage({ mode }: { mode: RandomMode }) {
   );
 }
 
-/** 1. 随机密码生成页 */
-export function RandomPasswordPage() {
-  return <RandomToolPage mode="password" />;
+function buildUuidVariant(isUpper: boolean, hasDash: boolean): UuidFormatVariant {
+  if (isUpper && hasDash) return "upper";
+  if (isUpper && !hasDash) return "upper-no-dash";
+  if (!isUpper && !hasDash) return "no-dash";
+  return "standard";
 }
 
-/** 2. UUID v4 生成页 */
+function formatUuidValue(raw: string, variant: UuidFormatVariant): string {
+  const clean = raw.replace(/-/g, "").trim();
+  const cased =
+    variant === "upper" || variant === "upper-no-dash"
+      ? clean.toUpperCase()
+      : clean.toLowerCase();
+  if (variant === "no-dash" || variant === "upper-no-dash" || cased.length !== 32) {
+    return cased;
+  }
+  return `${cased.slice(0, 8)}-${cased.slice(8, 12)}-${cased.slice(12, 16)}-${cased.slice(16, 20)}-${cased.slice(20)}`;
+}
+
+/**
+ * 2. UUID v4 生成页（`zpack crypto uuid`）：
+ * 结果优先呈现（单条大号等宽直达复制，批量带序号逐行复制），格式开关就地无闪变换。
+ */
 export function RandomUuidPage() {
-  return <RandomToolPage mode="uuid" />;
+  const { randomState, setRandomState, pushToast } = useApp();
+  const [running, setRunning] = useState(false);
+  const [copiedKey, setCopiedKey] = useState("");
+  const initializedRef = useRef(false);
+
+  const items = randomState.uuidItems;
+  const error = randomState.uuidError;
+  const count = randomState.uuidCount;
+  const isUpper =
+    randomState.uuidFormat === "upper" || randomState.uuidFormat === "upper-no-dash";
+  const hasDash =
+    randomState.uuidFormat === "standard" || randomState.uuidFormat === "upper";
+
+  const generateUuids = async (override?: {
+    uuidCount?: RandomCountPreset;
+    uuidFormat?: UuidFormatVariant;
+  }) => {
+    const nextCount = override?.uuidCount ?? randomState.uuidCount;
+    const nextFormat = override?.uuidFormat ?? randomState.uuidFormat;
+    const upper = nextFormat === "upper" || nextFormat === "upper-no-dash";
+    const noDash = nextFormat === "no-dash" || nextFormat === "upper-no-dash";
+
+    setRunning(true);
+    setRandomState((prev) => ({ ...prev, uuidError: "" }));
+    try {
+      const reply = await runBriefCommand([
+        "crypto",
+        "uuid",
+        "--count",
+        nextCount,
+        "--upper",
+        String(upper),
+        "--no-dash",
+        String(noDash),
+      ]);
+      if (reply.exit_code !== 0) {
+        setRandomState((prev) => ({ ...prev, uuidError: reply.error_info || "生成 UUID 失败" }));
+        return;
+      }
+      const lines = (reply.stdout ?? "")
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      setRandomState((prev) => ({ ...prev, uuidItems: lines, uuidError: "" }));
+    } catch (err) {
+      setRandomState((prev) => ({ ...prev, uuidError: String(err) }));
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  useEffect(() => {
+    if (initializedRef.current || items.length > 0) {
+      return;
+    }
+    initializedRef.current = true;
+    void generateUuids();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const handleCopy = async (key: string, text: string, label: string) => {
+    const ok = await copyTextSafe(text);
+    if (ok) {
+      setCopiedKey(key);
+      pushToast("success", `已复制${label}`);
+      window.setTimeout(() => {
+        setCopiedKey((current) => (current === key ? "" : current));
+      }, 1400);
+    }
+  };
+
+  const applyFormatInPlace = (nextUpper: boolean, nextHasDash: boolean) => {
+    const nextVariant = buildUuidVariant(nextUpper, nextHasDash);
+    setRandomState((prev) => ({
+      ...prev,
+      uuidFormat: nextVariant,
+      uuidItems: prev.uuidItems.map((item) => formatUuidValue(item, nextVariant)),
+    }));
+  };
+
+  const singleUuid = items.length === 1 ? items[0] : null;
+
+  return (
+    <PageContainer size="lg" className="flex flex-col gap-4 pb-10">
+      {/* 结果区置顶：打开即可复制或重新生成 */}
+      <SurfaceCard className="overflow-hidden">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border)] px-4 py-2.5">
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] font-medium text-[var(--foreground)]">UUID v4</span>
+            {items.length > 1 && (
+              <span className="text-[12px] tabular-nums text-[var(--muted-foreground)]">
+                共 {items.length} 条
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            {items.length > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  void handleCopy(
+                    "all",
+                    items.join("\n"),
+                    items.length > 1 ? `全部 ${items.length} 条 UUID` : "UUID",
+                  )
+                }
+              >
+                {copiedKey === "all" ? (
+                  <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {items.length > 1 ? "全部复制" : "复制"}
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={running}
+              onClick={() => void generateUuids()}
+            >
+              {running ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              重新生成
+            </Button>
+          </div>
+        </div>
+
+        {singleUuid ? (
+          <button
+            type="button"
+            onClick={() => void handleCopy("single", singleUuid, "UUID")}
+            className="group flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-4 text-left transition-colors hover:bg-[var(--surface-hover)]/55"
+          >
+            <span className="min-w-0 flex-1 select-all break-all font-mono text-[17px] font-medium tracking-[0.04em] text-[var(--foreground)]">
+              {singleUuid}
+            </span>
+            <span className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[12px] text-[var(--muted-foreground)] transition-colors group-hover:text-[var(--primary)]">
+              {copiedKey === "single" ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                  已复制
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" />
+                  点击复制
+                </>
+              )}
+            </span>
+          </button>
+        ) : items.length > 1 ? (
+          <div className="divide-y divide-[var(--border)]/70">
+            {items.map((item, idx) => {
+              const rowKey = `${idx}-${item}`;
+              const copied = copiedKey === rowKey;
+              return (
+                <button
+                  key={rowKey}
+                  type="button"
+                  onClick={() => void handleCopy(rowKey, item, "UUID")}
+                  className="group flex w-full cursor-pointer items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-[var(--surface-hover)]/55"
+                >
+                  <span className="w-5 shrink-0 font-mono text-[11.5px] tabular-nums text-[var(--muted-foreground)]/70">
+                    {String(idx + 1).padStart(2, "0")}
+                  </span>
+                  <span className="min-w-0 flex-1 select-all break-all font-mono text-[13px] tracking-wide text-[var(--foreground)]">
+                    {item}
+                  </span>
+                  <span className="inline-flex shrink-0 items-center gap-1 text-[11.5px] text-[var(--muted-foreground)] transition-colors group-hover:text-[var(--primary)]">
+                    {copied ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-[var(--success)]" />
+                        已复制
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        复制
+                      </>
+                    )}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="flex items-center justify-center px-4 py-8 text-[12.5px] text-[var(--muted-foreground)]">
+            {running ? "正在生成…" : "点击右上角「重新生成」获取 UUID"}
+          </div>
+        )}
+      </SurfaceCard>
+
+      {error && (
+        <div className="rounded-xl border border-[color-mix(in_srgb,var(--danger)_40%,var(--border))] bg-[color-mix(in_srgb,var(--danger)_7%,var(--surface))] px-4 py-2.5 text-[12.5px] text-[var(--danger)]">
+          {error}
+        </div>
+      )}
+
+      {/* 紧凑格式与批量设置卡 */}
+      <SurfaceCard className="divide-y divide-[var(--border)]">
+        <div className="flex items-center justify-between gap-3 py-2.5 pl-4 pr-3.5">
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] font-medium text-[var(--foreground)]">字母大写</span>
+            <span className="font-mono text-[11.5px] text-[var(--muted-foreground)]">
+              {isUpper ? "A–F" : "a–f"}
+            </span>
+          </div>
+          <Switch
+            checked={isUpper}
+            onCheckedChange={(checked) => applyFormatInPlace(checked, hasDash)}
+            ariaLabel="字母大写"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-3 py-2.5 pl-4 pr-3.5">
+          <div className="flex items-center gap-2">
+            <span className="text-[13px] font-medium text-[var(--foreground)]">保留连字符</span>
+            <span className="font-mono text-[11.5px] text-[var(--muted-foreground)]">
+              {hasDash ? "8-4-4-4-12" : "32 位连续"}
+            </span>
+          </div>
+          <Switch
+            checked={hasDash}
+            onCheckedChange={(checked) => applyFormatInPlace(isUpper, checked)}
+            ariaLabel="保留连字符"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-3 py-2.5 pl-4 pr-2.5">
+          <span className="text-[13px] font-medium text-[var(--foreground)]">生成数量</span>
+          <Select<RandomCountPreset>
+            ariaLabel="UUID 生成数量"
+            value={count}
+            options={RANDOM_COUNT_OPTIONS}
+            onChange={(nextCount) => {
+              setRandomState((prev) => ({ ...prev, uuidCount: nextCount }));
+              void generateUuids({ uuidCount: nextCount });
+            }}
+            align="end"
+            minMenuWidth={152}
+            className="w-[152px]"
+          />
+        </div>
+      </SurfaceCard>
+    </PageContainer>
+  );
 }

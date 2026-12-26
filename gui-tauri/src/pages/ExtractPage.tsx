@@ -244,6 +244,10 @@ export function ExtractPage() {
         inspect.error.includes("加密") ||
         inspect.error.includes("密码")),
   );
+  const isExtractableWithoutListing = Boolean(
+    inspect && (isEncrypted || inspect.error.includes("没有内容清单")),
+  );
+  const hasFatalArchiveError = Boolean(inspect?.error && !isExtractableWithoutListing);
   const showPasswordField = isEncrypted || extractState.password.length > 0;
 
   const inspectSummaryText = (() => {
@@ -251,9 +255,7 @@ export function ExtractPage() {
       return "";
     }
     if (inspect.error) {
-      return inspect.error.includes("没有内容清单")
-        ? inspect.error
-        : `${inspect.error}，仍可尝试解压`;
+      return isEncrypted ? `${inspect.error}（请在下方输入密码后解压）` : inspect.error;
     }
     const parts = [
       inspect.format.toUpperCase(),
@@ -325,8 +327,19 @@ export function ExtractPage() {
             </>
           ) : inspect?.error ? (
             <>
-              <TriangleAlert className="h-3.5 w-3.5 shrink-0 text-[var(--warning)]" />
-              <span className="text-[var(--muted-foreground)]">{inspectSummaryText}</span>
+              <TriangleAlert
+                className={cn(
+                  "h-3.5 w-3.5 shrink-0",
+                  hasFatalArchiveError ? "text-[var(--danger)]" : "text-[var(--warning)]",
+                )}
+              />
+              <span
+                className={
+                  hasFatalArchiveError ? "text-[var(--danger)]" : "text-[var(--muted-foreground)]"
+                }
+              >
+                {inspectSummaryText}
+              </span>
             </>
           ) : inspect ? (
             <>
@@ -409,7 +422,7 @@ export function ExtractPage() {
         <Button
           variant="primary"
           size="lg"
-          disabled={submitting}
+          disabled={submitting || extractState.inspecting || hasFatalArchiveError}
           onClick={() => void handleStartExtract()}
         >
           <FolderOutput className="h-4 w-4" />

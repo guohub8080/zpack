@@ -63,6 +63,8 @@ pub fn run_media(command_args: &[String], hooks: &Hooks) -> Outcome {
         "delogo" => super::mediaextras::run_delogo(&rest_args, hooks),
         "watermark" => super::mediaextras::run_watermark(&rest_args, hooks),
         "subtitle" => super::mediaextras::run_subtitle(&rest_args, hooks),
+        "subtitle-convert" => run_subtitle_convert(&rest_args),
+        "hls" => run_hls_merge(&rest_args, hooks),
         "demux" => super::mediaextras::run_demux(&rest_args, hooks),
         "split" => super::mediaextras::run_split(&rest_args, hooks),
         "mux" => super::mediaextras::run_mux(&rest_args, hooks),
@@ -118,6 +120,18 @@ fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
     let absolute_output = absolute(&positional[1]);
     if !path_exists(&absolute_input) {
         return missing_path(&absolute_input);
+    }
+    // 本地离线 .m3u8 播放列表自动走 HLS 分片寻址与无损重封装管线
+    if crate::media::hls::is_hls_playlist(&absolute_input) {
+        let runner = match current_runner() {
+            Ok(runner) => runner,
+            Err(outcome) => return outcome,
+        };
+        let log = logger(hooks, is_quiet(&flags_seen));
+        return match crate::media::hls::merge_local_hls(&runner, &absolute_input, &absolute_output, &log) {
+            Ok(report) => Outcome::success_json(&report.to_json()),
+            Err(err) => Outcome::error(err.to_string()),
+        };
     }
     let screen = args::flag_value(command_args, "--screen").unwrap_or_default();
     let codec = args::flag_value(command_args, "--codec").unwrap_or_default();
@@ -191,6 +205,73 @@ fn run_convert(command_args: &[String], hooks: &Hooks) -> Outcome {
             preset: applied_preset,
         })),
         Err(engine_err) => Outcome::error(engine_err.to_string()),
+    }
+}
+
+/// `media subtitle-convert <输入.srt|ass|ssa|vtt|lrc|txt> <输出.srt|ass|ssa|vtt|lrc|txt> [--offset-ms ±毫秒]`
+pub(crate) fn run_subtitle_convert(command_args: &[String]) -> Outcome {
+    const SUB_CONV_USAGE: &str = "用法: media subtitle-convert <输入.srt|ass|ssa|vtt|lrc|txt> <输出.srt|ass|ssa|vtt|lrc|txt> [--offset-ms <±毫秒>]";
+    let mut offset_ms: i64 = 0;
+    let mut positional = Vec::new();
+    let mut idx = 0usize;
+    while idx < command_args.len() {
+        let arg = command_args[idx].as_str();
+        if arg == "--offset-ms" {
+            let Some(val) = command_args.get(idx + 1) else {
+                return Outcome::error("--offset-ms 缺少毫秒整数值（如 500 或 -1200）");
+            };
+            let Some(parsed) = args::parse_int_strict(val) else {
+                return Outcome::error(format!("--offset-ms 需为整数毫秒，收到: {val}"));
+            };
+            offset_ms = parsed;
+            idx += 2;
+            continue;
+        }
+        if !arg.starts_with('-') {
+            positional.push(arg.to_string());
+        }
+        idx += 1;
+    }
+    if positional.len() != 2 {
+        return Outcome::error(SUB_CONV_USAGE);
+    }
+    let abs_in = absolute(&positional[0]);
+    let abs_out = absolute(&positional[1]);
+    match crate::media::subtitles::convert_subtitle_file(&abs_in, &abs_out, offset_ms) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err),
+    }
+}
+
+/// `media hls <本地离线.m3u8> <输出.mp4|mkv|ts>`
+fn run_hls_merge(command_args: &[String], hooks: &Hooks) -> Outcome {
+    const HLS_USAGE: &str = "用法: media hls <本地离线.m3u8> <输出.mp4|mkv|mov|ts> [--quiet]";
+    let (positional, flags_seen) = match scan_positional_with_flags(
+        command_args,
+        &[],
+        &["--quiet"],
+        |_, _| Ok(()),
+        |_| Outcome::error(HLS_USAGE),
+    ) {
+        Ok(s) => s,
+        Err(out) => return out,
+    };
+    if positional.len() != 2 {
+        return Outcome::error(HLS_USAGE);
+    }
+    let abs_in = absolute(&positional[0]);
+    let abs_out = absolute(&positional[1]);
+    if !path_exists(&abs_in) {
+        return missing_path(&abs_in);
+    }
+    let runner = match current_runner() {
+        Ok(runner) => runner,
+        Err(outcome) => return outcome,
+    };
+    let log = logger(hooks, is_quiet(&flags_seen));
+    match crate::media::hls::merge_local_hls(&runner, &abs_in, &abs_out, &log) {
+        Ok(report) => Outcome::success_json(&report.to_json()),
+        Err(err) => Outcome::error(err.to_string()),
     }
 }
 

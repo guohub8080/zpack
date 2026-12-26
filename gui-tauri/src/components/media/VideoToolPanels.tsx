@@ -1,27 +1,44 @@
-import { FolderOpen, Plus, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { FolderOpen, ImagePlus, Plus, Trash2, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { MediaMetadataStudio } from "@/components/media/MediaMetadataStudio";
+import { VideoClipStudio } from "@/components/media/VideoClipStudio";
+import { VideoCropStudio } from "@/components/media/VideoCropStudio";
+import { VideoDelogoStudio } from "@/components/media/VideoDelogoStudio";
+import { VideoFilterStudio } from "@/components/media/VideoFilterStudio";
+import { VideoFrameStudio } from "@/components/media/VideoFrameStudio";
+import { VideoGifStudio } from "@/components/media/VideoGifStudio";
+import { VideoWatermarkStudio } from "@/components/media/VideoWatermarkStudio";
 import { Button } from "@/components/ui/Button";
+import { FieldRow, SurfaceCard } from "@/components/ui/Card";
+import { NumberField } from "@/components/ui/NumberField";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { Select } from "@/components/ui/Select";
 import { OpenSettingRow, OutputDirField } from "@/components/ui/SettingRow";
 import { Slider } from "@/components/ui/Slider";
-import { useApp } from "@/context/AppContext";
+import { useApp, type LaunchTaskSpec } from "@/context/AppContext";
 import {
   computeDirOutput,
   computeSuffixedOutput,
+  createTransientBakeTarget,
   createTransientPngBeside,
   pickFiles,
+  readImagePreviewBytes,
   resolveParentDir,
 } from "@/lib/bridge";
+import { cn } from "@/lib/cn";
 import { displayLeafName } from "@/lib/format";
 import {
   AUDIO_OR_VIDEO_DIALOG_FILTERS,
+  describeBakeableKind,
   extractFileExtension,
   IMAGE_DIALOG_FILTERS,
+  isVideoFileExtension,
   SUBTITLE_DIALOG_FILTERS,
+  VIDEO_BAKE_MODE_OPTIONS,
   VIDEO_DIALOG_FILTERS,
   WATERMARK_POSITION_OPTIONS,
   type MediaInfoReport,
+  type VideoBakeOptionMode,
   type WatermarkPosition,
 } from "@/lib/mediaSpec";
 import { renderTextWatermarkPng } from "@/lib/watermarkCanvas";
@@ -31,10 +48,88 @@ interface VideoPanelBaseProps {
   extraPaths: string[];
   onChangeExtraPaths: (next: string[]) => void;
   info: MediaInfoReport | null;
+  bakeMetadata: boolean;
+  onChangeBakeMetadata: (next: boolean) => void;
   outDirOverride: string;
   defaultParentDir: string;
   onChangeOutDir: (dir: string) => void;
   onPickOutDir: () => void;
+}
+
+/** 需要在首步之前先把源视频烘焙到同名暂存文件、再执行目标动作的多输出/栅格命令 */
+const PRE_BAKE_STAGE_SUBCOMMANDS = new Set(["split", "demux", "gif", "screenshot"]);
+
+/**
+ * 统一封装全系列独立视频工具导出：
+ * - 单视频产物工具：首步完成后衔接 `zpack media bake <out> <out>`（若首步已完整携带 `--bake` 则单步直跑）；
+ * - 分割 / 拆流 / GIF / 截图工具：先将源视频烘焙到同目录保名暂存文件，再对该烘焙源执行分割/拆流/动图/截图，结束后即刻自动清理暂存文件。
+ */
+function useVideoToolTaskRunner(
+  sourcePath: string,
+  bakeMetadata: boolean,
+  info: MediaInfoReport | null,
+) {
+  const { launchTask, launchTaskPipeline, pushToast } = useApp();
+  const canBake = Boolean(bakeMetadata && info && info.bakeable.length > 0);
+  const hasNonRotationBakeable = Boolean(
+    info?.bakeable.some((kind) => kind !== "rotation"),
+  );
+
+  const runVideoTask = async (spec: LaunchTaskSpec): Promise<boolean> => {
+    if (!canBake || !spec.product) {
+      return launchTask(spec);
+    }
+    const isNativeBakeCmd = spec.args[0] === "media" && spec.args[1] === "bake";
+    const stepCoversAllBakeables =
+      isNativeBakeCmd || (spec.args.includes("--bake") && !hasNonRotationBakeable);
+    if (stepCoversAllBakeables) {
+      return launchTask(spec);
+    }
+
+    const subCmd = spec.args[0] === "media" ? (spec.args[1] ?? "") : "";
+    if (PRE_BAKE_STAGE_SUBCOMMANDS.has(subCmd)) {
+      const stagedInput = await createTransientBakeTarget(sourcePath, spec.product);
+      const rewrittenArgs = spec.args.map((arg, idx) =>
+        idx >= 2 && arg === sourcePath ? stagedInput : arg,
+      );
+      return launchTaskPipeline({
+        title: spec.title,
+        verb: `${spec.verb}（已烘焙）`,
+        summarizeKind: spec.summarizeKind,
+        summaryHint: spec.summaryHint,
+        steps: [["media", "bake", sourcePath, stagedInput], rewrittenArgs],
+        workingDir: spec.workingDir,
+        folder: spec.folder,
+        product: spec.product,
+        partialOutput: spec.product,
+        cleanupFiles: [...(spec.cleanupFiles ?? []), stagedInput],
+        openAfterOverride: spec.openAfterOverride,
+        navigateToTasks: spec.navigateToTasks,
+      });
+    }
+
+    const productExt = extractFileExtension(spec.product);
+    if (isVideoFileExtension(productExt)) {
+      return launchTaskPipeline({
+        title: spec.title,
+        verb: `${spec.verb}并烘焙`,
+        summarizeKind: spec.summarizeKind,
+        summaryHint: spec.summaryHint,
+        steps: [spec.args, ["media", "bake", spec.product, spec.product]],
+        workingDir: spec.workingDir,
+        folder: spec.folder,
+        product: spec.product,
+        partialOutput: spec.product,
+        cleanupFiles: spec.cleanupFiles,
+        openAfterOverride: spec.openAfterOverride,
+        navigateToTasks: spec.navigateToTasks,
+      });
+    }
+
+    return launchTask(spec);
+  };
+
+  return { launchTask: runVideoTask, pushToast };
 }
 
 const INPUT_CLASS =
@@ -48,12 +143,14 @@ function sourceExtOrMp4(sourcePath: string): string {
 function VideoTimelinePanel({
   mode: subAction,
   sourcePath,
+  info,
+  bakeMetadata,
   outDirOverride,
   defaultParentDir,
   onChangeOutDir,
   onPickOutDir,
 }: VideoPanelBaseProps & { mode: "clip" | "split" | "speed" }) {
-  const { launchTask, pushToast } = useApp();
+  const { launchTask, pushToast } = useVideoToolTaskRunner(sourcePath, bakeMetadata, info);
   const [startTime, setStartTime] = useState("0");
   const [endTime, setEndTime] = useState("10");
   const [copyFast, setCopyFast] = useState(true);
@@ -62,8 +159,15 @@ function VideoTimelinePanel({
   const [splitValue, setSplitValue] = useState("2");
   const [splitCopy, setSplitCopy] = useState(true);
 
-  const [speedFactor, setSpeedFactor] = useState("1.5");
+  const [speedFactor, setSpeedFactor] = useState<number | null>(1.5);
   const [submitting, setSubmitting] = useState(false);
+  const validSpeedFactor =
+    speedFactor !== null &&
+    Number.isFinite(speedFactor) &&
+    speedFactor >= 0.25 &&
+    speedFactor <= 4
+      ? Number(speedFactor.toFixed(2))
+      : null;
 
   const handleRun = async () => {
     setSubmitting(true);
@@ -119,19 +223,25 @@ function VideoTimelinePanel({
         if (!splitCopy) {
           args.push("--reencode");
         }
+        const parentDir = await resolveParentDir(outDir);
         await launchTask({
           title: displayLeafName(sourcePath),
           verb: "分割视频",
           summarizeKind: "media-studio",
           args,
-          workingDir: outDir,
+          workingDir: parentDir,
           folder: outDir,
           product: outDir,
         });
       } else {
+        if (validSpeedFactor === null) {
+          pushToast("warning", "播放倍率需在 0.25× – 4.0× 之间");
+          return;
+        }
+        const factorText = String(validSpeedFactor);
         const outputPath = await computeSuffixedOutput(
           sourcePath,
-          `-${speedFactor.trim()}x${ext}`,
+          `-${factorText}x${ext}`,
           outDirOverride,
         );
         if (!outputPath) {
@@ -143,8 +253,8 @@ function VideoTimelinePanel({
           title: displayLeafName(sourcePath),
           verb: "变速",
           summarizeKind: "media-studio",
-          summaryHint: `${speedFactor.trim()}×`,
-          args: ["media", "speed", sourcePath, outputPath, "--factor", speedFactor.trim()],
+          summaryHint: `${factorText}×`,
+          args: ["media", "speed", sourcePath, outputPath, "--factor", factorText],
           workingDir: folder,
           folder,
           product: outputPath,
@@ -194,7 +304,7 @@ function VideoTimelinePanel({
 
       {subAction === "split" && (
         <>
-          <OpenSettingRow label="分割依据" hint="均匀切片输出子目录">
+          <OpenSettingRow label="分割依据" hint="输出至子目录">
             <div className="flex flex-wrap items-center gap-2">
               <SegmentedControl<"count" | "duration" | "size">
                 ariaLabel="分割方式"
@@ -233,25 +343,39 @@ function VideoTimelinePanel({
       )}
 
       {subAction === "speed" && (
-        <OpenSettingRow label="播放倍率" hint="范围 0.25× – 4.0×">
+        <OpenSettingRow label="播放倍率" hint="范围 0.25× – 4.0×，支持步进或滚轮微调">
           <div className="flex flex-wrap items-center gap-2">
-            <input
-              type="text"
+            <NumberField
               value={speedFactor}
-              onChange={(event) => setSpeedFactor(event.target.value)}
-              placeholder="如 1.5"
-              className={`${INPUT_CLASS} w-[96px]`}
+              onValueChange={setSpeedFactor}
+              min={0.25}
+              max={4}
+              step={0.05}
+              smallStep={0.01}
+              largeStep={0.25}
+              format={{ maximumFractionDigits: 2 }}
+              placeholder="1.5"
+              ariaLabel="播放倍率"
+              className="w-[116px]"
             />
-            {["0.5", "0.75", "1.25", "1.5", "2", "3"].map((val) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setSpeedFactor(val)}
-                className="h-7 cursor-pointer rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 font-mono text-[11.5px] text-[var(--muted-foreground)] hover:border-[var(--primary)] hover:text-[var(--primary)]"
-              >
-                {val}×
-              </button>
-            ))}
+            {[0.5, 0.75, 1.25, 1.5, 2, 3].map((preset) => {
+              const active =
+                validSpeedFactor !== null && Math.abs(validSpeedFactor - preset) < 1e-6;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setSpeedFactor(preset)}
+                  className={
+                    active
+                      ? "h-7.5 cursor-pointer rounded-lg border border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_10%,var(--surface))] px-2.5 font-mono text-[12px] font-medium text-[var(--primary)] transition-colors"
+                      : "h-7.5 cursor-pointer rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 font-mono text-[12px] text-[var(--muted-foreground)] transition-colors hover:border-[var(--border-strong)] hover:text-[var(--foreground)]"
+                  }
+                >
+                  {preset}×
+                </button>
+              );
+            })}
           </div>
         </OpenSettingRow>
       )}
@@ -273,11 +397,19 @@ function VideoTimelinePanel({
             submitting ||
             (subAction === "clip" && !endTime.trim()) ||
             (subAction === "split" && !splitValue.trim()) ||
-            (subAction === "speed" && !speedFactor.trim())
+            (subAction === "speed" && validSpeedFactor === null)
           }
           onClick={() => void handleRun()}
         >
-          {subAction === "clip" ? "开始剪辑" : subAction === "split" ? "开始分割" : "应用倍速"}
+          {subAction === "clip"
+            ? "开始剪辑"
+            : subAction === "split"
+              ? bakeMetadata && info && info.bakeable.length > 0
+                ? "开始分割（含烘焙）"
+                : "开始分割"
+              : bakeMetadata && info && info.bakeable.length > 0
+                ? "应用倍速（含烘焙）"
+                : "应用倍速"}
         </Button>
       </div>
     </div>
@@ -285,7 +417,17 @@ function VideoTimelinePanel({
 }
 
 export function VideoClipPanel(props: VideoPanelBaseProps) {
-  return <VideoTimelinePanel {...props} mode="clip" />;
+  return (
+    <VideoClipStudio
+      sourcePath={props.sourcePath}
+      info={props.info}
+      bakeMetadata={props.bakeMetadata}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
 }
 
 export function VideoSplitPanel(props: VideoPanelBaseProps) {
@@ -302,12 +444,14 @@ function VideoStreamPanel({
   sourcePath,
   extraPaths: extraVideos,
   onChangeExtraPaths,
+  info,
+  bakeMetadata,
   outDirOverride,
   defaultParentDir,
   onChangeOutDir,
   onPickOutDir,
 }: VideoPanelBaseProps & { mode: "merge" | "mux" | "demux" }) {
-  const { launchTask, pushToast } = useApp();
+  const { launchTask, pushToast } = useVideoToolTaskRunner(sourcePath, bakeMetadata, info);
 
   const [muxMode, setMuxMode] = useState<"mute" | "replace" | "bgm">("mute");
   const [audioPath, setAudioPath] = useState("");
@@ -400,12 +544,13 @@ function VideoStreamPanel({
           pushToast("error", "无法推导输出目录");
           return;
         }
+        const parentDir = await resolveParentDir(outDir);
         await launchTask({
           title: displayLeafName(sourcePath),
           verb: "流分离",
           summarizeKind: "media-studio",
           args: ["media", "demux", sourcePath, "--output-dir", outDir],
-          workingDir: outDir,
+          workingDir: parentDir,
           folder: outDir,
           product: outDir,
         });
@@ -525,7 +670,17 @@ function VideoStreamPanel({
           }
           onClick={() => void handleRun()}
         >
-          {subAction === "mux" ? "开始混流" : subAction === "merge" ? "开始拼接" : "无损拆流"}
+          {subAction === "mux"
+            ? bakeMetadata && info && info.bakeable.length > 0
+              ? "开始混流（含烘焙）"
+              : "开始混流"
+            : subAction === "merge"
+              ? bakeMetadata && info && info.bakeable.length > 0
+                ? "开始拼接（含烘焙）"
+                : "开始拼接"
+              : bakeMetadata && info && info.bakeable.length > 0
+                ? "拆流并烘焙视频轨"
+                : "无损拆流"}
         </Button>
       </div>
     </div>
@@ -578,17 +733,36 @@ function VideoVisualPanel({
   tool,
   sourcePath,
   info,
+  bakeMetadata,
   outDirOverride,
   defaultParentDir,
   onChangeOutDir,
   onPickOutDir,
 }: VideoPanelBaseProps & { tool: VideoVisualTool }) {
-  const { launchTask, pushToast } = useApp();
-
   const [transformOp, setTransformOp] = useState<
     "rotate-right" | "rotate-left" | "rotate-180" | "mirror" | "flip" | "bake"
   >("rotate-right");
-  const [transformBake, setTransformBake] = useState(false);
+  const [rotateBakePixels, setRotateBakePixels] = useState(false);
+
+  const isRotateAngleOp =
+    transformOp === "rotate-right" ||
+    transformOp === "rotate-left" ||
+    transformOp === "rotate-180";
+
+  const effectiveTaskBake =
+    tool === "transform"
+      ? transformOp === "bake" ||
+        transformOp === "mirror" ||
+        transformOp === "flip" ||
+        (isRotateAngleOp && rotateBakePixels)
+      : bakeMetadata;
+
+  const { setActivePage } = useApp();
+  const { launchTask, pushToast } = useVideoToolTaskRunner(
+    sourcePath,
+    effectiveTaskBake,
+    info,
+  );
 
   const [cropX, setCropX] = useState("0");
   const [cropY, setCropY] = useState("0");
@@ -649,7 +823,7 @@ function VideoVisualPanel({
       if (tool === "transform") {
         const outputPath = await computeSuffixedOutput(
           sourcePath,
-          `-${transformOp}${ext}`,
+          transformOp === "bake" ? `-baked${ext}` : `-${transformOp}${ext}`,
           outDirOverride,
         );
         if (!outputPath) {
@@ -657,16 +831,17 @@ function VideoVisualPanel({
         }
         const folder = await resolveParentDir(outputPath);
         const args = ["media", transformOp, sourcePath, outputPath];
-        const isRotate =
-          transformOp === "rotate-right" ||
-          transformOp === "rotate-left" ||
-          transformOp === "rotate-180";
-        if (isRotate && transformBake) {
+        if (isRotateAngleOp && rotateBakePixels) {
           args.push("--bake");
         }
         await launchTask({
           title: displayLeafName(sourcePath),
-          verb: transformOp === "bake" ? "烘焙显示元数据" : isRotate && transformBake ? "旋转并烘焙" : "画面变换",
+          verb:
+            transformOp === "bake"
+              ? "烘焙像素"
+              : isRotateAngleOp && rotateBakePixels
+                ? "旋转并烘焙"
+                : "画面变换",
           summarizeKind: "media-studio",
           args,
           workingDir: folder,
@@ -893,21 +1068,40 @@ function VideoVisualPanel({
     }
   };
 
+  const willBakeOnVisualExport = Boolean(bakeMetadata && info && info.bakeable.length > 0);
   const primaryButtonLabel =
     tool === "transform"
-      ? "应用旋转翻转"
+      ? transformOp === "bake"
+        ? "开始像素烘焙"
+        : isRotateAngleOp && rotateBakePixels
+          ? "应用旋转翻转（含烘焙）"
+          : "应用旋转翻转"
       : tool === "crop"
-        ? "裁切画面"
+        ? willBakeOnVisualExport
+          ? "裁切画面（含烘焙）"
+          : "裁切画面"
         : tool === "delogo"
-          ? "开始去水印"
+          ? willBakeOnVisualExport
+            ? "开始去水印（含烘焙）"
+            : "开始去水印"
           : tool === "watermark"
-            ? "添加水印"
+            ? willBakeOnVisualExport
+              ? "添加水印（含烘焙）"
+              : "添加水印"
             : tool === "subtitle"
               ? subMode === "extract"
                 ? "提取字幕"
-                : "处理字幕"
+                : subMode === "soft"
+                  ? willBakeOnVisualExport
+                    ? "封装字幕（含烘焙）"
+                    : "封装字幕"
+                  : willBakeOnVisualExport
+                    ? "烧录字幕（含烘焙）"
+                    : "烧录字幕"
               : tool === "filter"
-                ? "应用滤镜调色"
+                ? willBakeOnVisualExport
+                  ? "应用滤镜调色（含烘焙）"
+                  : "应用滤镜调色"
                 : metaMode === "strip"
                   ? "清除元数据"
                   : "保存元数据";
@@ -917,15 +1111,11 @@ function VideoVisualPanel({
       {tool === "transform" && (
         <>
           <OpenSettingRow
-            label="方向变换"
-            hint={
-              info && info.rotation !== 0
-                ? `当前源文件旋转角 ${info.rotation}°`
-                : "无损写元数据或像素翻转"
-            }
+            label="变换动作"
+            hint={info && info.rotation !== 0 ? `原片旋转 ${info.rotation}°` : undefined}
           >
             <SegmentedControl<typeof transformOp>
-              ariaLabel="方向变换"
+              ariaLabel="变换动作"
               value={transformOp}
               options={[
                 { value: "rotate-right", label: "右转 90°" },
@@ -933,27 +1123,30 @@ function VideoVisualPanel({
                 { value: "rotate-180", label: "倒置 180°" },
                 { value: "mirror", label: "左右镜像" },
                 { value: "flip", label: "上下翻转" },
-                { value: "bake", label: "烘焙方向" },
+                { value: "bake", label: "仅像素烘焙" },
               ]}
               onChange={setTransformOp}
             />
           </OpenSettingRow>
-          {(transformOp === "rotate-right" ||
-            transformOp === "rotate-left" ||
-            transformOp === "rotate-180") && (
-            <OpenSettingRow
-              label="旋转方式"
-              hint="写矩阵免重编秒出；烘焙进像素所有老播放器均不歪"
-            >
-              <SegmentedControl<"matrix" | "bake">
-                ariaLabel="旋转方式"
-                value={transformBake ? "bake" : "matrix"}
-                options={[
-                  { value: "matrix", label: "无损写矩阵（秒出）" },
-                  { value: "bake", label: "烘焙进像素（--bake）" },
-                ]}
-                onChange={(mode) => setTransformBake(mode === "bake")}
+          {isRotateAngleOp && (
+            <OpenSettingRow label="烘焙选项">
+              <Select<VideoBakeOptionMode>
+                ariaLabel="烘焙选项"
+                value={rotateBakePixels ? "pixels" : "metadata"}
+                options={VIDEO_BAKE_MODE_OPTIONS}
+                onChange={(mode) => setRotateBakePixels(mode === "pixels")}
+                minMenuWidth={284}
+                className="w-[284px] max-w-full"
               />
+            </OpenSettingRow>
+          )}
+          {transformOp === "bake" && (
+            <OpenSettingRow label="待烘焙项">
+              <span className="text-[12.5px] text-[var(--muted-foreground)]">
+                {info && info.bakeable.length > 0
+                  ? info.bakeable.map((kind) => describeBakeableKind(kind, info)).join(" · ")
+                  : "当前视频无旋转/非方像素/VFR/HDR 标记，点击下方按钮将按观看态重编码标准化像素"}
+              </span>
             </OpenSettingRow>
           )}
         </>
@@ -1100,25 +1293,42 @@ function VideoVisualPanel({
 
       {tool === "subtitle" && (
         <>
-          <OpenSettingRow label="字幕模式" hint="自动修复 GBK/UTF-16 中文字幕乱码">
-            <SegmentedControl<typeof subMode>
-              ariaLabel="字幕方式"
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/45 px-3 py-2 text-[12px] text-[var(--muted-foreground)]">
+            <span>仅需转换独立字幕 / LRC 歌词格式、修复乱码或平移时间轴（无需视频）？</span>
+            <button
+              type="button"
+              onClick={() => setActivePage("subtitle-convert")}
+              className="cursor-pointer font-medium text-[var(--primary)] hover:underline"
+            >
+              前往字幕歌词互转 →
+            </button>
+          </div>
+          <OpenSettingRow label="字幕模式" hint="自动修复乱码">
+            <Select<typeof subMode>
+              ariaLabel="字幕模式"
               value={subMode}
               options={[
-                { value: "soft", label: "软封装外挂" },
-                { value: "burn", label: "硬烧外挂" },
-                { value: "burn-track", label: "硬烧内嵌轨" },
-                { value: "extract", label: "提取字幕" },
+                { value: "soft", label: "封装外挂字幕，速度快，播放器内可开关" },
+                { value: "burn", label: "烧录外挂字幕，重编码压入画面，所有设备可见" },
+                { value: "burn-track", label: "烧录内嵌字幕，重编码将自带字幕压入画面" },
+                { value: "extract", label: "提取内嵌字幕，导出为独立字幕文件" },
               ]}
               onChange={setSubMode}
+              minMenuWidth={324}
+              className="w-[324px] max-w-full"
             />
           </OpenSettingRow>
           {(subMode === "soft" || subMode === "burn") && (
-            <OpenSettingRow label="外挂字幕" hint="留空自动匹配同目录同名 .srt/.ass">
+            <OpenSettingRow label="字幕文件" hint="留空匹配同名文件">
               <div className="flex items-center gap-2">
-                <span className="min-w-0 flex-1 truncate rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-mono text-[12px]">
+                <span className="min-w-0 flex-1 truncate rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px]">
                   {subPath ? displayLeafName(subPath) : "自动匹配同名外挂字幕"}
                 </span>
+                {subPath && (
+                  <Button variant="ghost" size="sm" onClick={() => setSubPath("")}>
+                    重置
+                  </Button>
+                )}
                 <Button
                   variant="outline"
                   size="sm"
@@ -1134,22 +1344,30 @@ function VideoVisualPanel({
             </OpenSettingRow>
           )}
           {(subMode === "burn-track" || subMode === "extract") && (
-            <OpenSettingRow label="内嵌字幕轨" hint="0 代表视频内第 1 条字幕轨">
-              <div className="flex flex-wrap items-center gap-2">
-                <input value={subTrack} onChange={(e) => setSubTrack(e.target.value)} placeholder="0" className={`${INPUT_CLASS} w-[84px]`} />
-                {subMode === "extract" && (
-                  <SegmentedControl<".srt" | ".ass" | ".vtt">
-                    ariaLabel="导出字幕格式"
-                    value={subExtractExt}
-                    options={[
-                      { value: ".srt", label: "SRT" },
-                      { value: ".ass", label: "ASS" },
-                      { value: ".vtt", label: "VTT" },
-                    ]}
-                    onChange={setSubExtractExt}
-                  />
-                )}
-              </div>
+            <OpenSettingRow label="字幕轨道" hint="0 为第 1 条">
+              <NumberField
+                ariaLabel="字幕轨道序号"
+                value={Number.parseInt(subTrack, 10) || 0}
+                min={0}
+                max={32}
+                step={1}
+                onValueChange={(val) => setSubTrack(String(Math.max(0, Math.round(val ?? 0))))}
+                className="w-[108px]"
+              />
+            </OpenSettingRow>
+          )}
+          {subMode === "extract" && (
+            <OpenSettingRow label="导出格式">
+              <SegmentedControl<".srt" | ".ass" | ".vtt">
+                ariaLabel="导出字幕格式"
+                value={subExtractExt}
+                options={[
+                  { value: ".srt", label: "SRT" },
+                  { value: ".ass", label: "ASS" },
+                  { value: ".vtt", label: "VTT" },
+                ]}
+                onChange={setSubExtractExt}
+              />
             </OpenSettingRow>
           )}
         </>
@@ -1283,15 +1501,45 @@ export function VideoRotatePanel(props: VideoPanelBaseProps) {
 }
 
 export function VideoCropPanel(props: VideoPanelBaseProps) {
-  return <VideoVisualPanel {...props} tool="crop" />;
+  return (
+    <VideoCropStudio
+      sourcePath={props.sourcePath}
+      info={props.info}
+      bakeMetadata={props.bakeMetadata}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
 }
 
 export function VideoDelogoPanel(props: VideoPanelBaseProps) {
-  return <VideoVisualPanel {...props} tool="delogo" />;
+  return (
+    <VideoDelogoStudio
+      sourcePath={props.sourcePath}
+      info={props.info}
+      bakeMetadata={props.bakeMetadata}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
 }
 
 export function VideoWatermarkPanel(props: VideoPanelBaseProps) {
-  return <VideoVisualPanel {...props} tool="watermark" />;
+  return (
+    <VideoWatermarkStudio
+      sourcePath={props.sourcePath}
+      info={props.info}
+      bakeMetadata={props.bakeMetadata}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
 }
 
 export function VideoSubtitlePanel(props: VideoPanelBaseProps) {
@@ -1299,121 +1547,252 @@ export function VideoSubtitlePanel(props: VideoPanelBaseProps) {
 }
 
 export function VideoFilterPanel(props: VideoPanelBaseProps) {
-  return <VideoVisualPanel {...props} tool="filter" />;
+  return (
+    <VideoFilterStudio
+      sourcePath={props.sourcePath}
+      info={props.info}
+      bakeMetadata={props.bakeMetadata}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
 }
 
 export function VideoMetadataPanel(props: VideoPanelBaseProps) {
-  return <VideoVisualPanel {...props} tool="metadata" />;
+  return (
+    <MediaMetadataStudio
+      mediaKind="video"
+      sourcePath={props.sourcePath}
+      info={props.info}
+      bakeMetadata={props.bakeMetadata}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
 }
 
-/** 动图 GIF / 截图导帧 / 设置封面 / 插入静帧内部实现 */
-function VideoFramePanel({
-  mode: subAction,
+export function VideoGifPanel(props: VideoPanelBaseProps) {
+  return (
+    <VideoGifStudio
+      sourcePath={props.sourcePath}
+      info={props.info}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
+}
+
+export function VideoScreenshotPanel(props: VideoPanelBaseProps) {
+  return (
+    <VideoFrameStudio
+      mode="screenshot"
+      sourcePath={props.sourcePath}
+      info={props.info}
+      bakeMetadata={props.bakeMetadata}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
+}
+
+type VideoCoverWriteMode = "both" | "meta" | "frame";
+
+const VIDEO_COVER_WRITE_OPTIONS: { value: VideoCoverWriteMode; label: string }[] = [
+  {
+    value: "both",
+    label: "同时写入容器元数据与片头第 1 帧（全平台兼容）",
+  },
+  {
+    value: "meta",
+    label: "仅写容器元数据封面（无损秒出，不改视频帧）",
+  },
+  {
+    value: "frame",
+    label: "仅硬渲染到片头第 1 帧（重编码，时长 +1 帧）",
+  },
+];
+
+function detectImageBytesMime(bytes: Uint8Array): string | null {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return "image/png";
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return "image/gif";
+  }
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return "image/bmp";
+  }
+  return null;
+}
+
+/**
+ * 视频封面专属面板：
+ * - 自动拉伸：引擎端与实时预览端统一将封面图片 100% 拉伸铺满目标视频的观看态宽高（`scale=W:H` / `object-fill`，零黑边）；
+ * - 双写支持：默认同时执行「片头硬渲染第 1 帧」+「容器 `attached_pic` 缩略图流写入」，兼顾系统文件管理器与微信/短视频平台首帧抽图。
+ */
+export function VideoCoverPanel({
   sourcePath,
+  extraPaths,
+  onChangeExtraPaths,
+  info,
   outDirOverride,
   defaultParentDir,
   onChangeOutDir,
   onPickOutDir,
-}: VideoPanelBaseProps & { mode: "gif" | "screenshot" | "cover" | "insert-frame" }) {
-  const { launchTask, pushToast } = useApp();
-  const [gifFps, setGifFps] = useState("15");
-  const [gifWidth, setGifWidth] = useState("480");
-  const [gifStart, setGifStart] = useState("");
-  const [gifEnd, setGifEnd] = useState("");
-
-  const [shotTime, setShotTime] = useState("00:00:01");
-  const [shotExt, setShotExt] = useState<".png" | ".jpg">(".png");
-
-  const [imagePath, setImagePath] = useState("");
-  const [insertAt, setInsertAt] = useState("0");
-  const [insertDuration, setInsertDuration] = useState("2");
+}: VideoPanelBaseProps) {
+  const { launchTask, launchTaskPipeline, pushToast } = useApp();
+  const [writeMode, setWriteMode] = useState<VideoCoverWriteMode>("both");
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [naturalDims, setNaturalDims] = useState<{ width: number; height: number } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const handleRun = async () => {
+  const coverPath = extraPaths[0] ?? "";
+  const targetW = info?.displayWidth || info?.video?.width || 1280;
+  const targetH = info?.displayHeight || info?.video?.height || 720;
+
+  useEffect(() => {
+    setNaturalDims(null);
+    if (!coverPath) {
+      setPreviewUrl(null);
+      return;
+    }
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    void readImagePreviewBytes(coverPath)
+      .then((bytes) => {
+        if (cancelled) return;
+        const mime = detectImageBytesMime(bytes);
+        if (mime && bytes.length > 0) {
+          const copy = new Uint8Array(bytes.byteLength);
+          copy.set(bytes);
+          objectUrl = URL.createObjectURL(new Blob([copy], { type: mime }));
+          setPreviewUrl(objectUrl);
+        } else {
+          setPreviewUrl(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPreviewUrl(null);
+      });
+
+    return () => {
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [coverPath]);
+
+  const handlePickCoverImage = async () => {
+    const picked = await pickFiles({
+      title: "选择视频封面图片",
+      multiple: false,
+      directory: false,
+      filters: IMAGE_DIALOG_FILTERS,
+    });
+    if (picked[0]) {
+      onChangeExtraPaths([picked[0]]);
+    }
+  };
+
+  const handleRunCover = async () => {
+    if (!coverPath || submitting) return;
     setSubmitting(true);
     try {
-      const ext = sourceExtOrMp4(sourcePath);
-      if (subAction === "gif") {
-        const outputPath = await computeSuffixedOutput(sourcePath, ".gif", outDirOverride);
-        if (!outputPath) {
-          pushToast("error", "无法推导输出路径");
-          return;
-        }
-        const args = [
-          "media",
-          "gif",
-          sourcePath,
-          outputPath,
-          "--fps",
-          gifFps,
-          "--width",
-          gifWidth,
-        ];
-        if (gifStart.trim()) args.push("--from", gifStart.trim());
-        if (gifEnd.trim()) args.push("--to", gifEnd.trim());
-        const folder = await resolveParentDir(outputPath);
-        await launchTask({
+      const rawExt = sourceExtOrMp4(sourcePath);
+      const needsAttachedPic = writeMode === "both" || writeMode === "meta";
+      // MJPEG `attached_pic` 仅 MP4 / MOV / MKV / M4V 容器原生支持，其余容器自动输出为 .mp4 避免封装报错
+      const outExt =
+        !needsAttachedPic ||
+        [".mp4", ".m4v", ".mov", ".mkv"].includes(rawExt.toLowerCase())
+          ? rawExt
+          : ".mp4";
+      const outputPath = await computeSuffixedOutput(
+        sourcePath,
+        `-cover${outExt}`,
+        outDirOverride,
+      );
+      if (!outputPath) {
+        pushToast("error", "无法推导封面输出路径");
+        return;
+      }
+      const folder = await resolveParentDir(outputPath);
+      const stretchSummary = `自动拉伸 ${targetW}×${targetH}`;
+
+      if (writeMode === "both") {
+        const stagedPath = await createTransientBakeTarget(outputPath, outputPath);
+        await launchTaskPipeline({
           title: displayLeafName(sourcePath),
-          verb: "生成 GIF",
+          verb: "写入封面并渲染首帧",
           summarizeKind: "media-studio",
-          summaryHint: `${gifFps}fps · 宽 ${gifWidth === "0" ? "原尺寸" : `${gifWidth}px`}`,
-          args,
-          workingDir: folder,
-          folder,
-          product: outputPath,
-        });
-      } else if (subAction === "screenshot") {
-        const outputPath = await computeSuffixedOutput(sourcePath, `-frame${shotExt}`, outDirOverride);
-        if (!outputPath) return;
-        const folder = await resolveParentDir(outputPath);
-        await launchTask({
-          title: displayLeafName(sourcePath),
-          verb: "截取静帧",
-          summarizeKind: "media-studio",
-          args: [
-            "media",
-            "screenshot",
-            sourcePath,
-            "--output",
-            outputPath,
-            "--time",
-            shotTime.trim() || "0",
+          summaryHint: `${stretchSummary} · 容器封面 + 片头 1 帧`,
+          steps: [
+            [
+              "media",
+              "insert-frame",
+              sourcePath,
+              coverPath,
+              "--front",
+              "--output",
+              stagedPath,
+            ],
+            ["media", "cover", stagedPath, coverPath, "--output", outputPath],
           ],
           workingDir: folder,
           folder,
           product: outputPath,
+          partialOutput: outputPath,
+          cleanupFiles: [stagedPath],
         });
-      } else if (subAction === "cover") {
-        const outputPath = await computeSuffixedOutput(sourcePath, `-cover${ext}`, outDirOverride);
-        if (!outputPath) return;
-        const folder = await resolveParentDir(outputPath);
+      } else if (writeMode === "meta") {
         await launchTask({
           title: displayLeafName(sourcePath),
-          verb: "设置封面",
+          verb: "写入容器封面",
           summarizeKind: "media-studio",
-          args: ["media", "cover", sourcePath, imagePath, "--output", outputPath],
+          summaryHint: `${stretchSummary} · 容器元数据`,
+          args: ["media", "cover", sourcePath, coverPath, "--output", outputPath],
           workingDir: folder,
           folder,
           product: outputPath,
         });
       } else {
-        const outputPath = await computeSuffixedOutput(sourcePath, `-inserted${ext}`, outDirOverride);
-        if (!outputPath) return;
-        const folder = await resolveParentDir(outputPath);
         await launchTask({
           title: displayLeafName(sourcePath),
-          verb: "插入画面",
+          verb: "渲染首帧封面",
           summarizeKind: "media-studio",
+          summaryHint: `${stretchSummary} · 片头第 1 帧`,
           args: [
             "media",
             "insert-frame",
             sourcePath,
-            imagePath,
+            coverPath,
+            "--front",
+            "--output",
             outputPath,
-            "--at",
-            insertAt.trim() || "0",
-            "--duration",
-            insertDuration.trim() || "2",
           ],
           workingDir: folder,
           folder,
@@ -1426,133 +1805,140 @@ function VideoFramePanel({
   };
 
   return (
-    <div className="mt-4 space-y-1">
-      {subAction === "gif" && (
-        <>
-          <OpenSettingRow label="帧率与宽度" hint="双遍最优调色板防锯齿">
-            <div className="flex flex-wrap items-center gap-2">
-              <SegmentedControl<string>
-                ariaLabel="GIF 帧率"
-                value={gifFps}
-                options={[
-                  { value: "10", label: "10 fps" },
-                  { value: "15", label: "15 fps" },
-                  { value: "24", label: "24 fps" },
-                ]}
-                onChange={setGifFps}
-              />
-              <SegmentedControl<string>
-                ariaLabel="GIF 宽度"
-                value={gifWidth}
-                options={[
-                  { value: "320", label: "320px" },
-                  { value: "480", label: "480px" },
-                  { value: "640", label: "640px" },
-                  { value: "0", label: "原宽" },
-                ]}
-                onChange={setGifWidth}
-              />
-            </div>
-          </OpenSettingRow>
-          <OpenSettingRow label="截取片段" hint="可选，留空转全片">
-            <div className="flex items-center gap-2">
-              <input value={gifStart} onChange={(e) => setGifStart(e.target.value)} placeholder="起始秒(可选)" className={`${INPUT_CLASS} w-[124px]`} />
-              <span className="text-[12px] text-[var(--muted-foreground)]">至</span>
-              <input value={gifEnd} onChange={(e) => setGifEnd(e.target.value)} placeholder="结束秒(可选)" className={`${INPUT_CLASS} w-[124px]`} />
-            </div>
-          </OpenSettingRow>
-        </>
-      )}
-
-      {subAction === "screenshot" && (
-        <OpenSettingRow label="时间与格式" hint="输入秒数或 00:01:20">
-          <div className="flex flex-wrap items-center gap-2">
-            <input value={shotTime} onChange={(e) => setShotTime(e.target.value)} className={`${INPUT_CLASS} w-[132px]`} />
-            <SegmentedControl<".png" | ".jpg">
-              ariaLabel="截图格式"
-              value={shotExt}
-              options={[
-                { value: ".png", label: "PNG 无损" },
-                { value: ".jpg", label: "JPG 轻巧" },
-              ]}
-              onChange={setShotExt}
-            />
-          </div>
-        </OpenSettingRow>
-      )}
-
-      {(subAction === "cover" || subAction === "insert-frame") && (
-        <>
-          <OpenSettingRow label="选择图片" hint="PNG / JPG 封面或画面">
-            <div className="flex items-center gap-2">
-              <span className="min-w-0 flex-1 truncate rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 font-mono text-[12px]">
-                {imagePath ? displayLeafName(imagePath) : "未选择图片"}
-              </span>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={async () => {
-                  const picked = await pickFiles({ title: "选择图片", filters: IMAGE_DIALOG_FILTERS });
-                  if (picked[0]) setImagePath(picked[0]);
+    <div className="mt-4 space-y-3.5">
+      {/* 实时等画幅自动拉伸预览框（与引擎 `scale=W:H` 100% 像素比例一致） */}
+      <SurfaceCard className="overflow-hidden">
+        <div className="flex flex-col items-center justify-center bg-[#0f131b] px-4 py-4">
+          <div
+            style={{
+              aspectRatio: `${targetW} / ${targetH}`,
+              height: targetH >= targetW ? "228px" : undefined,
+              width: targetW > targetH ? "min(100%, 405px)" : undefined,
+            }}
+            onClick={() => {
+              if (!coverPath) void handlePickCoverImage();
+            }}
+            className={cn(
+              "relative overflow-hidden rounded-lg",
+              coverPath
+                ? "shadow-[0_10px_28px_rgba(0,0,0,0.5)] ring-1 ring-white/15"
+                : "flex cursor-pointer flex-col items-center justify-center gap-2 border border-dashed border-white/25 bg-white/[0.03] px-4 text-center text-slate-300 transition-colors hover:border-[#5b9bd5] hover:bg-white/[0.06]",
+            )}
+          >
+            {coverPath && previewUrl ? (
+              <img
+                src={previewUrl}
+                alt="自动拉伸后的视频封面预览"
+                onLoad={(event) => {
+                  const img = event.currentTarget;
+                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    setNaturalDims({ width: img.naturalWidth, height: img.naturalHeight });
+                  }
                 }}
-              >
-                <FolderOpen className="h-3.5 w-3.5" />
-                选择…
-              </Button>
-            </div>
-          </OpenSettingRow>
-          {subAction === "insert-frame" && (
-            <OpenSettingRow label="插入位置" hint="时间点与停留秒数">
-              <div className="flex items-center gap-2">
-                <input value={insertAt} onChange={(e) => setInsertAt(e.target.value)} placeholder="时间点(秒)" className={`${INPUT_CLASS} w-[112px]`} />
-                <input value={insertDuration} onChange={(e) => setInsertDuration(e.target.value)} placeholder="持续(秒)" className={`${INPUT_CLASS} w-[112px]`} />
+                className="block h-full w-full object-fill select-none"
+              />
+            ) : coverPath ? (
+              <div className="flex h-full w-full items-center justify-center px-4 text-center text-[12.5px] text-slate-300">
+                已选择 {displayLeafName(coverPath)}（导出时自动拉伸铺满 {targetW}×{targetH}）
               </div>
-            </OpenSettingRow>
+            ) : (
+              <>
+                <ImagePlus className="size-5 text-[#5b9bd5]" />
+                <span className="text-[12.5px] font-medium text-slate-200">
+                  点击选择封面图，或直接将图片拖入窗口
+                </span>
+                <span className="text-[11.5px] text-slate-400 tabular-nums">
+                  自动拉伸铺满 {targetW} × {targetH}
+                </span>
+              </>
+            )}
+          </div>
+
+          {coverPath && (
+            <div className="mt-2.5 text-[12px] text-slate-400 tabular-nums">
+              {naturalDims
+                ? `原图 ${naturalDims.width} × ${naturalDims.height} → 自动拉伸铺满 ${targetW} × ${targetH}`
+                : `自动拉伸铺满 ${targetW} × ${targetH}`}
+            </div>
           )}
-        </>
-      )}
+        </div>
 
-      <OpenSettingRow label="输出位置" hint="默认源文件旁" alignTop>
-        <OutputDirField
-          value={outDirOverride}
-          onChange={onChangeOutDir}
-          onPickDir={onPickOutDir}
-          defaultDir={defaultParentDir}
-        />
-      </OpenSettingRow>
+        <div className="divide-y divide-[var(--border)]/80 border-t border-[var(--border)]/80">
+          <FieldRow label="封面图片">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="min-w-0 flex-1 truncate rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px] text-[var(--foreground)]">
+                {coverPath ? displayLeafName(coverPath) : "未选择封面图片"}
+              </span>
+              <Button variant="outline" size="sm" onClick={() => void handlePickCoverImage()}>
+                <FolderOpen className="size-3.5" />
+                {coverPath ? "更换图片…" : "选择图片…"}
+              </Button>
+              {coverPath && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onChangeExtraPaths([])}
+                  aria-label="移除封面图片"
+                >
+                  <X className="size-3.5" />
+                </Button>
+              )}
+            </div>
+          </FieldRow>
 
-      <div className="pt-4">
+          <FieldRow label="写入方式">
+            <Select<VideoCoverWriteMode>
+              ariaLabel="封面写入方式"
+              value={writeMode}
+              options={VIDEO_COVER_WRITE_OPTIONS}
+              onChange={setWriteMode}
+              minMenuWidth={332}
+              className="w-[332px] max-w-full"
+            />
+          </FieldRow>
+
+          <FieldRow label="输出位置">
+            <OutputDirField
+              value={outDirOverride}
+              onChange={onChangeOutDir}
+              onPickDir={onPickOutDir}
+              defaultDir={defaultParentDir}
+            />
+          </FieldRow>
+        </div>
+      </SurfaceCard>
+
+      <div className="pt-1">
         <Button
           variant="primary"
           size="lg"
-          disabled={submitting || ((subAction === "cover" || subAction === "insert-frame") && !imagePath)}
-          onClick={() => void handleRun()}
+          disabled={submitting || !coverPath}
+          onClick={() => void handleRunCover()}
         >
-          {subAction === "gif"
-            ? "生成 GIF"
-            : subAction === "screenshot"
-              ? "导出截图"
-              : subAction === "cover"
-                ? "写入封面"
-                : "插入静帧"}
+          {!coverPath
+            ? "请先选择封面图片"
+            : writeMode === "both"
+              ? "写入容器封面并渲染首帧"
+              : writeMode === "meta"
+                ? "无损写入容器封面"
+                : "渲染封面至片头第 1 帧"}
         </Button>
       </div>
     </div>
   );
 }
 
-export function VideoGifPanel(props: VideoPanelBaseProps) {
-  return <VideoFramePanel {...props} mode="gif" />;
-}
-
-export function VideoScreenshotPanel(props: VideoPanelBaseProps) {
-  return <VideoFramePanel {...props} mode="screenshot" />;
-}
-
-export function VideoCoverPanel(props: VideoPanelBaseProps) {
-  return <VideoFramePanel {...props} mode="cover" />;
-}
-
 export function VideoInsertFramePanel(props: VideoPanelBaseProps) {
-  return <VideoFramePanel {...props} mode="insert-frame" />;
+  return (
+    <VideoFrameStudio
+      mode="insert-frame"
+      sourcePath={props.sourcePath}
+      info={props.info}
+      bakeMetadata={props.bakeMetadata}
+      outDirOverride={props.outDirOverride}
+      defaultParentDir={props.defaultParentDir}
+      onChangeOutDir={props.onChangeOutDir}
+      onPickOutDir={props.onPickOutDir}
+    />
+  );
 }

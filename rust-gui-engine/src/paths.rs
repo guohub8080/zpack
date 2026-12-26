@@ -260,17 +260,37 @@ pub fn home_dir() -> PathBuf {
 /// 分卷文件名的后缀长度：`.001`
 const VOLUME_SUFFIX_LENGTH: usize = 4;
 
+/// 7-Zip 同目录原子替换临时归档前缀（与 `rust-core/src/archive/sevenzwrite.rs` 保持一致）
+const SEVENZ_STAGING_PREFIX: &str = ".zpack-7z-out-";
+
 /// 删归档及其分卷（`out.zip`、`out.zip.001`…）——取消压缩时清半成品
 pub fn remove_archive_and_volumes(archive: &Path) {
-    let _ = std::fs::remove_file(archive);
-    let (Some(parent), Some(stem)) = (archive.parent(), archive.file_name()) else {
+    remove_partial_task_outputs(archive, None);
+}
+
+/// 取消任务后清理半成品输出文件、分卷集（`out.zip.001`…）以及关联引擎 PID 留下的 7z 同目录临时产物（`.zpack-7z-out-<pid>-*.7z`）；
+/// 仅调用 `remove_file`，绝不误删用户已有目录。
+pub fn remove_partial_task_outputs(output: &Path, engine_pid: Option<u32>) {
+    let _ = std::fs::remove_file(output);
+    let (Some(parent), Some(stem)) = (output.parent(), output.file_name()) else {
         return;
     };
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
+    let pid_staging_prefix =
+        engine_pid.map(|pid| format!("{SEVENZ_STAGING_PREFIX}{pid}-"));
     for entry in entries.flatten() {
-        if is_volume_of(&entry.file_name(), stem) {
+        let name = entry.file_name();
+        if is_volume_of(&name, stem) {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        if let Some(ref prefix) = pid_staging_prefix
+            && let Some(name_text) = name.to_str()
+            && name_text.starts_with(prefix)
+            && name_text.ends_with(".7z")
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1193,5 +1213,33 @@ mod tests {
         assert_eq!(resolve_beside("/abs/out.enc", "/tmp/work"), "/abs/out.enc");
         assert_eq!(resolve_beside("out.enc", "."), "out.enc");
         assert_eq!(resolve_beside("out.enc", ""), "out.enc");
+    }
+
+    #[test]
+    fn partial_task_cleanup_removes_output_volumes_and_matching_7z_staging() {
+        let scratch =
+            std::env::temp_dir().join(format!("zpack-partial-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).expect("创建临时目录");
+
+        let target = scratch.join("archive.7z");
+        let vol1 = scratch.join("archive.7z.001");
+        let staging_own = scratch.join(".zpack-7z-out-4242-deadbeef.7z");
+        let staging_other = scratch.join(".zpack-7z-out-9999-cafebabe.7z");
+        let bystander = scratch.join("keep.txt");
+
+        for file in [&target, &vol1, &staging_own, &staging_other, &bystander] {
+            std::fs::write(file, b"partial").expect("写测试文件");
+        }
+
+        remove_partial_task_outputs(&target, Some(4242));
+
+        assert!(!target.exists());
+        assert!(!vol1.exists());
+        assert!(!staging_own.exists(), "所属引擎 PID 的 7z 临时归档应被清理");
+        assert!(staging_other.exists(), "其他并发任务的 7z 临时归档不得误删");
+        assert!(bystander.exists(), "同目录普通文件不得误删");
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

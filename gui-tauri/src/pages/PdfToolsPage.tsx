@@ -16,6 +16,7 @@ import { Button } from "@/components/ui/Button";
 import { SurfaceCard } from "@/components/ui/Card";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { Select } from "@/components/ui/Select";
 import {
   EmptyDropHero,
   OpenSettingRow,
@@ -24,7 +25,12 @@ import {
 } from "@/components/ui/SettingRow";
 import { Slider } from "@/components/ui/Slider";
 import { SortableDragHandle, SortableItem, SortableList } from "@/components/ui/Sortable";
-import { useApp, type PdfSingleToolKey } from "@/context/AppContext";
+import { Switch } from "@/components/ui/Switch";
+import {
+  useApp,
+  type OcrEngineChoice,
+  type PdfSingleToolKey,
+} from "@/context/AppContext";
 import {
   computeDirOutput,
   computeNamedOutput,
@@ -526,7 +532,7 @@ export function PdfToImagesPage() {
             ariaLabel="文档密码"
           />
         </OpenSettingRow>
-        <OpenSettingRow label="输出位置" hint="默认源 PDF 旁建子目录" alignTop>
+        <OpenSettingRow label="输出位置" hint="默认同目录" alignTop>
           <OutputDirField
             value={slot.outDirOverride}
             onChange={(outDirOverride) => updateSlot({ outDirOverride })}
@@ -566,7 +572,15 @@ export function PdfToImagesPage() {
               {lastOutDir}
             </span>
           </div>
-          <Button variant="outline" size="sm" onClick={() => void openFolderInExplorer(lastOutDir)}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              void openFolderInExplorer(lastOutDir).catch((error) =>
+                pushToast("error", String(error)),
+              )
+            }
+          >
             <FolderOpen className="h-3.5 w-3.5" />
             打开目录
           </Button>
@@ -917,15 +931,106 @@ export function PdfDecryptPage() {
   );
 }
 
+function formatPdfOcrSystemName(engine: string, os?: string): string {
+  switch (engine) {
+    case "windows-winrt":
+      return "Windows WinRT";
+    case "macos-vision":
+      return "Apple Vision";
+    case "tesseract":
+      return "Tesseract";
+    default:
+      if (os === "macos") return "Apple Vision";
+      if (os === "linux") return "Tesseract";
+      return "Windows WinRT";
+  }
+}
+
+function formatPdfOcrUsedEngine(engine: string | undefined): string {
+  switch (engine) {
+    case "builtin-ppocrv5":
+      return "内置 PaddleOCR v5";
+    case "windows-winrt":
+      return "Windows WinRT";
+    case "macos-vision":
+      return "Apple Vision";
+    case "tesseract":
+      return "Tesseract";
+    default:
+      return "离线 OCR";
+  }
+}
+
 /** 6. PDF 提取文字（`zpack pdf to-text`） */
 export function PdfToTextPage() {
-  const { launchTask, pushToast } = useApp();
+  const { engineInfo, launchTask, pushToast } = useApp();
   const { slot, updateSlot, pickPdf, pickOutDir, clearSlot } = usePdfSlot("pdf-to-text");
   const defaultDir = useAnchorParentDir(slot.pdfPath);
   const [pagesSpec, setPagesSpec] = useState("");
+  const [ocrEnabled, setOcrEnabled] = useState(false);
+  const [ocrEngine, setOcrEngine] = useState<OcrEngineChoice>("builtin");
+  const [ocrDetect, setOcrDetect] = useState<{
+    loaded: boolean;
+    builtinAvailable: boolean;
+    systemAvailable: boolean;
+    systemEngine: string;
+  }>({
+    loaded: false,
+    builtinAvailable: true,
+    systemAvailable: true,
+    systemEngine: "",
+  });
   const [extractedText, setExtractedText] = useState("");
   const [extracting, setExtracting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  // 开启扫描件 OCR 时探测内置 PP-OCRv5 与系统原生引擎可用性
+  useEffect(() => {
+    if (!ocrEnabled || ocrDetect.loaded) return;
+    let cancelled = false;
+    void runBriefCommand(["image", "ocr-detect"]).then((reply) => {
+      if (cancelled || reply.exit_code !== 0 || !reply.data) return;
+      try {
+        const parsed = JSON.parse(reply.data) as {
+          builtin_available?: boolean;
+          system_available?: boolean;
+          system_engine?: string;
+        };
+        const builtinAvailable = Boolean(parsed.builtin_available);
+        const systemAvailable = Boolean(parsed.system_available);
+        setOcrDetect({
+          loaded: true,
+          builtinAvailable,
+          systemAvailable,
+          systemEngine: parsed.system_engine ?? "",
+        });
+        if (!builtinAvailable && systemAvailable) {
+          setOcrEngine("system");
+        }
+      } catch {
+        // 探测 JSON 解析异常时保持默认内置选择
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [ocrEnabled, ocrDetect.loaded]);
+
+  const systemEngineName = formatPdfOcrSystemName(ocrDetect.systemEngine, engineInfo?.os);
+  const ocrEngineOptions = [
+    {
+      value: "builtin" as const,
+      label: "内置 PaddleOCR v5（离线，支持简繁中英日）",
+      hint: ocrDetect.loaded && !ocrDetect.builtinAvailable ? "未内嵌" : undefined,
+      disabled: ocrDetect.loaded && !ocrDetect.builtinAvailable,
+    },
+    {
+      value: "system" as const,
+      label: `${systemEngineName}（系统原生）`,
+      hint: ocrDetect.loaded && !ocrDetect.systemAvailable ? "不可用" : undefined,
+      disabled: ocrDetect.loaded && !ocrDetect.systemAvailable,
+    },
+  ];
 
   const handlePreview = async () => {
     if (!slot.pdfPath) return;
@@ -934,14 +1039,26 @@ export function PdfToTextPage() {
       const args = ["pdf", "to-text", slot.pdfPath, "--preview"];
       if (pagesSpec.trim()) args.push("--pages", pagesSpec.trim());
       if (slot.password) args.push("--password", slot.password);
+      if (ocrEnabled) {
+        args.push("--ocr", "--ocr-engine", ocrEngine);
+      }
       const reply = await runBriefCommand(args);
       if (reply.exit_code !== 0 || !reply.data) {
         pushToast("error", reply.error_info || "提取 PDF 文字失败");
         return;
       }
-      const parsed = JSON.parse(reply.data) as { text?: string; page_count?: number };
+      const parsed = JSON.parse(reply.data) as {
+        text?: string;
+        page_count?: number;
+        ocr_pages?: number;
+        ocr_engine?: string;
+      };
       setExtractedText(parsed.text ?? "");
-      pushToast("success", `已提取 ${parsed.page_count ?? 0} 页文本`);
+      const ocrNote =
+        typeof parsed.ocr_pages === "number" && parsed.ocr_pages > 0
+          ? `（含 ${parsed.ocr_pages} 页 ${formatPdfOcrUsedEngine(parsed.ocr_engine)}）`
+          : "";
+      pushToast("success", `已提取 ${parsed.page_count ?? 0} 页文本${ocrNote}`);
     } catch (error) {
       pushToast("error", String(error));
     } finally {
@@ -959,9 +1076,16 @@ export function PdfToTextPage() {
       const args = ["pdf", "to-text", slot.pdfPath, "--output", outPath];
       if (pagesSpec.trim()) args.push("--pages", pagesSpec.trim());
       if (slot.password) args.push("--password", slot.password);
+      if (ocrEnabled) {
+        args.push("--ocr", "--ocr-engine", ocrEngine);
+      }
       await launchTask({
         title: displayLeafName(slot.pdfPath),
-        verb: "提取文字",
+        verb: ocrEnabled
+          ? ocrEngine === "builtin"
+            ? "提取文字 (PP-OCRv5)"
+            : "提取文字 (系统 OCR)"
+          : "提取文字",
         summarizeKind: "pdf-tools",
         args,
         workingDir: folder,
@@ -977,7 +1101,7 @@ export function PdfToTextPage() {
     return (
       <EmptyDropHero
         title="拖入 PDF 提取纯文本"
-        description="按页提取文字内容，支持在线预览、一键复制到剪贴板或直接导出为 TXT 文件"
+        description="按页提取文字内容，扫描图片页支持内置 PaddleOCR v5 离线识字，可在线预览复制或导出 TXT"
         fileLabel="选择 PDF…"
         onPickFiles={() => void pickPdf(() => setExtractedText(""))}
       />
@@ -1012,6 +1136,33 @@ export function PdfToTextPage() {
             className={`${INPUT_CLASS} w-[180px] font-mono`}
           />
         </OpenSettingRow>
+        <OpenSettingRow label="扫描件识字" hint="默认调用内置 PP-OCRv5 离线识别">
+          <Switch
+            checked={ocrEnabled}
+            onCheckedChange={setOcrEnabled}
+            label="对纯图片扫描页启用离线 OCR"
+          />
+        </OpenSettingRow>
+        {ocrEnabled && (
+          <SurfaceCard className="my-2 py-2.5 pl-4 pr-2.5">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+              <div className="shrink-0 text-[13px] font-medium text-[var(--foreground)]">
+                识字引擎
+              </div>
+              <div className="flex min-w-0 items-center justify-end">
+                <Select<OcrEngineChoice>
+                  ariaLabel="切换 PDF 离线 OCR 引擎"
+                  value={ocrEngine}
+                  options={ocrEngineOptions}
+                  onChange={setOcrEngine}
+                  align="end"
+                  minMenuWidth={320}
+                  className="w-full sm:w-[320px]"
+                />
+              </div>
+            </div>
+          </SurfaceCard>
+        )}
         <OpenSettingRow label="文档密码" hint="加密 PDF 才需要填写">
           <PasswordInput
             value={slot.password}
@@ -1020,7 +1171,7 @@ export function PdfToTextPage() {
             ariaLabel="文档密码"
           />
         </OpenSettingRow>
-        <OpenSettingRow label="TXT 输出位置" hint="导出文件时生效，默认原文件旁" alignTop>
+        <OpenSettingRow label="输出位置" hint="默认同目录" alignTop>
           <OutputDirField
             value={slot.outDirOverride}
             onChange={(outDirOverride) => updateSlot({ outDirOverride })}
@@ -1113,13 +1264,14 @@ export function PdfSplitPage() {
       if (slot.password) {
         args.push("--password", slot.password);
       }
+      const parentDir = await resolveParentDir(outDir);
       await launchTask({
         title: displayLeafName(slot.pdfPath),
         verb: "PDF 拆分",
         summarizeKind: "pdf-tools",
         summaryHint: parsedEvery === 1 ? "逐页拆分" : `每 ${parsedEvery} 页一份`,
         args,
-        workingDir: outDir,
+        workingDir: parentDir,
         folder: outDir,
         product: outDir,
       });
@@ -1193,7 +1345,7 @@ export function PdfSplitPage() {
           />
         </OpenSettingRow>
 
-        <OpenSettingRow label="输出位置" hint="默认在原文件旁新建 -split 文件夹" alignTop>
+        <OpenSettingRow label="输出位置" hint="默认同目录" alignTop>
           <OutputDirField
             value={slot.outDirOverride}
             onChange={(outDirOverride) => updateSlot({ outDirOverride })}

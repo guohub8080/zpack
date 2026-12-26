@@ -1276,6 +1276,90 @@ assert_equal "7z write 空输入 exit" 1 "$?"
 echo "$("$NEW_CLI" compress "$sevenz_w_empty" --output "$sevenz_w_out-empty2.7z" 2>/dev/null)" | grep -q "没有可压缩的文件" && report_pass || report_fail "7z write 空输入 error_info" "没有可压缩的文件" "缺失"
 rm -rf "$sevenz_w_src" "$sevenz_w_out"*.7z* "$sevenz_w_dest" "$sevenz_w_edest" "$sevenz_w_edest-wrong" "$sevenz_w_empty"
 
+# ── 轻量 Office / OFD / 字体 / 免 Calibre 电子书漫画 / 设计图格式 / 独立字幕门禁 ──
+fx_work="$(mktemp -d)"
+# 1. office sheet：前导零保护 + CSV -> JSON -> XLSX -> CSV 闭环 + 退化退出码
+printf 'code,title\n00123,测试项\n' > "$fx_work/items.csv"
+"$NEW_CLI" office sheet "$fx_work/items.csv" "$fx_work/items.json" >/dev/null 2>&1
+assert_equal "office sheet csv->json exit" 0 "$?"
+grep -q '"00123"' "$fx_work/items.json" && report_pass || report_fail "office sheet 前导零保留" "00123" "$(cat "$fx_work/items.json" 2>/dev/null)"
+"$NEW_CLI" office sheet "$fx_work/items.json" "$fx_work/items.xlsx" >/dev/null 2>&1
+assert_equal "office sheet json->xlsx exit" 0 "$?"
+"$NEW_CLI" office sheet "$fx_work/missing.csv" "$fx_work/out.json" >/dev/null 2>&1
+assert_equal "office sheet 缺失输入 exit" 1 "$?"
+
+# 2. office ofd / to-pdf：最小合法 OFD 包 -> 矢量 PDF 与 TXT + 退化输入
+python3 -c '
+import sys, zipfile
+p = sys.argv[1]
+with zipfile.ZipFile(p, "w") as zf:
+    zf.writestr("OFD.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ofd:OFD xmlns:ofd=\"http://www.ofdspec.org/2016\"><ofd:DocBody><ofd:DocRoot>Doc_0/Document.xml</ofd:DocRoot></ofd:DocBody></ofd:OFD>")
+    zf.writestr("Doc_0/Document.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ofd:Document xmlns:ofd=\"http://www.ofdspec.org/2016\"><ofd:CommonData><ofd:PageArea><ofd:PhysicalBox>0 0 210 297</ofd:PhysicalBox></ofd:PageArea></ofd:CommonData><ofd:Pages><ofd:Page ID=\"1\" BaseLoc=\"Pages/Page_0/Content.xml\"/></ofd:Pages></ofd:Document>")
+    zf.writestr("Doc_0/Pages/Page_0/Content.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ofd:Page xmlns:ofd=\"http://www.ofdspec.org/2016\"><ofd:Content><ofd:Layer ID=\"2\"><ofd:TextObject ID=\"3\" Boundary=\"20 30 120 10\" Size=\"4\"><ofd:TextCode X=\"0\" Y=\"4\" DeltaX=\"g 3 4\">电子发票校验</ofd:TextCode></ofd:TextObject></ofd:Layer></ofd:Content></ofd:Page>")
+' "$fx_work/sample.ofd"
+"$NEW_CLI" office to-pdf "$fx_work/sample.ofd" "$fx_work/sample-ofd.pdf" >/dev/null 2>&1
+assert_equal "office to-pdf OFD exit" 0 "$?"
+head -c 5 "$fx_work/sample-ofd.pdf" | grep -q '%PDF-' && report_pass || report_fail "office to-pdf OFD PDF 头" "%PDF-" "缺失"
+"$NEW_CLI" office ofd "$fx_work/sample.ofd" "$fx_work/sample-ofd.txt" >/dev/null 2>&1
+assert_equal "office ofd txt exit" 0 "$?"
+grep -q '电子发票校验' "$fx_work/sample-ofd.txt" && report_pass || report_fail "office ofd txt 内容" "电子发票校验" "$(cat "$fx_work/sample-ofd.txt" 2>/dev/null)"
+printf 'not-an-ofd' > "$fx_work/bad.ofd"
+"$NEW_CLI" office ofd "$fx_work/bad.ofd" "$fx_work/bad.pdf" >/dev/null 2>&1
+assert_equal "office ofd 损坏输入 exit" 1 "$?"
+
+# 3. ebook 免 Calibre FB2 + CBZ -> PDF / EPUB + 退化输入
+cat > "$fx_work/book.fb2" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<FictionBook><description><title-info><book-title>测试书</book-title></title-info></description>
+<body><section><title><p>第一章</p></title><p>正文段落</p></section></body></FictionBook>
+EOF
+"$NEW_CLI" ebook convert "$fx_work/book.fb2" "$fx_work/book.epub" >/dev/null 2>&1
+assert_equal "ebook fb2->epub exit" 0 "$?"
+"$NEW_CLI" image new "$fx_work/p1.png" 64x64 --color "#2563EB" >/dev/null 2>&1
+"$NEW_CLI" image new "$fx_work/p2.png" 64x64 --color "#10B981" >/dev/null 2>&1
+python3 -c '
+import os, sys, zipfile
+work, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w") as zf:
+    zf.write(os.path.join(work, "p2.png"), "10.png")
+    zf.write(os.path.join(work, "p1.png"), "2.png")
+' "$fx_work" "$fx_work/comic.cbz"
+"$NEW_CLI" ebook convert "$fx_work/comic.cbz" "$fx_work/comic.pdf" >/dev/null 2>&1
+assert_equal "ebook cbz->pdf exit" 0 "$?"
+assert_equal "ebook cbz->pdf 页数" "2" "$("$NEW_CLI" pdf info "$fx_work/comic.pdf" 2>/dev/null | "$NEW_CLI" json get data.page_count 2>/dev/null)"
+"$NEW_CLI" ebook convert "$fx_work/missing.fb2" "$fx_work/x.epub" >/dev/null 2>&1
+assert_equal "ebook 缺失输入 exit" 1 "$?"
+
+# 4. image 新格式（SVG -> PNG / PDF、QOI / ICNS 往返、ocr-detect）+ 退化输入
+printf '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 30"><rect width="40" height="30" fill="#2563eb"/></svg>' > "$fx_work/vec.svg"
+"$NEW_CLI" image convert "$fx_work/vec.svg" "$fx_work/vec.png" >/dev/null 2>&1
+assert_equal "image svg->png exit" 0 "$?"
+"$NEW_CLI" image convert "$fx_work/vec.svg" "$fx_work/vec.pdf" >/dev/null 2>&1
+assert_equal "image svg->pdf exit" 0 "$?"
+"$NEW_CLI" image convert "$fx_work/p1.png" "$fx_work/p1.qoi" >/dev/null 2>&1
+assert_equal "image png->qoi exit" 0 "$?"
+"$NEW_CLI" image convert "$fx_work/p1.qoi" "$fx_work/p1.icns" >/dev/null 2>&1
+assert_equal "image qoi->icns exit" 0 "$?"
+"$NEW_CLI" image ocr-detect 2>/dev/null | "$NEW_CLI" json ok
+assert_equal "image ocr-detect 信封 exit" 0 "$?"
+printf 'not-svg' > "$fx_work/bad.svg"
+"$NEW_CLI" image convert "$fx_work/bad.svg" "$fx_work/bad.png" >/dev/null 2>&1
+assert_equal "image 损坏 svg exit" 1 "$?"
+
+# 5. subtitle 独立字幕与歌词互转 + 时间轴偏移 + 退化输入
+printf '1\n00:00:01,000 --> 00:00:03,000\n你好字幕\n\n' > "$fx_work/sub.srt"
+"$NEW_CLI" subtitle "$fx_work/sub.srt" "$fx_work/sub.lrc" --offset-ms 500 >/dev/null 2>&1
+assert_equal "subtitle srt->lrc exit" 0 "$?"
+grep -q '\[00:01.50\]你好字幕' "$fx_work/sub.lrc" && report_pass || report_fail "subtitle lrc 偏移内容" "[00:01.50]你好字幕" "$(cat "$fx_work/sub.lrc" 2>/dev/null)"
+"$NEW_CLI" subtitle "$fx_work/sub.lrc" "$fx_work/sub.vtt" >/dev/null 2>&1
+assert_equal "subtitle lrc->vtt exit" 0 "$?"
+printf 'invalid-sub' > "$fx_work/bad.srt"
+"$NEW_CLI" subtitle "$fx_work/bad.srt" "$fx_work/bad.ass" >/dev/null 2>&1
+assert_equal "subtitle 非法输入 exit" 1 "$?"
+"$NEW_CLI" media hls "$fx_work/missing.m3u8" "$fx_work/out.mp4" >/dev/null 2>&1
+assert_equal "media hls 缺失清单 exit" 1 "$?"
+rm -rf "$fx_work"
+
 # ---------- 汇总 ----------
 echo
 echo "验收结果：通过 $PASS_COUNT / 失败 $FAIL_COUNT"

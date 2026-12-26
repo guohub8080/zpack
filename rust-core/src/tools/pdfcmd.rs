@@ -19,7 +19,7 @@ use super::filecmd::{
 };
 
 /// 没给子命令、或子命令不认识时的用法提示
-const USAGE_TEXT: &str = "用法: pdf merge <1.pdf 2.pdf [3.pdf...]> <输出.pdf>\n或: pdf extract <输入.pdf> [--pages 1-3,5,8-] [--output 输出.pdf]\n或: pdf split <输入.pdf> [--every 1] [--output-dir 目录]\n或: pdf reorder <输入.pdf> --pages 3,1,2 [--output 输出.pdf]\n或: pdf rotate-left|rotate-right|rotate-180|mirror <输入.pdf> [--pages 1-3] [--output 输出.pdf]\n或: pdf from-images <图1> [图2...] <输出.pdf> [--size auto|a4|a4l|letter] [--margin 0] [--quality 90]\n或: pdf compress <输入.pdf> [输出.pdf] [--quality 75] [--no-reencode] [--output 输出.pdf]\n或: pdf encrypt <输入.pdf> [输出.pdf] --user-password <密码> [--owner-password <密码>] [--output 输出.pdf]\n或: pdf decrypt <输入.pdf> [输出.pdf] --password <密码> [--output 输出.pdf]\n或: pdf to-text <输入.pdf> [--pages 1-3] [--preview] [--output 输出.txt]\n或: pdf info <输入.pdf>";
+const USAGE_TEXT: &str = "用法: pdf merge <1.pdf 2.pdf [3.pdf...]> <输出.pdf>\n或: pdf extract <输入.pdf> [--pages 1-3,5,8-] [--output 输出.pdf]\n或: pdf split <输入.pdf> [--every 1] [--output-dir 目录]\n或: pdf reorder <输入.pdf> --pages 3,1,2 [--output 输出.pdf]\n或: pdf rotate-left|rotate-right|rotate-180|mirror <输入.pdf> [--pages 1-3] [--output 输出.pdf]\n或: pdf from-images <图1> [图2...] <输出.pdf> [--size auto|a4|a4l|letter] [--margin 0] [--quality 90]\n或: pdf extract-image <输入.pdf> [输出目录] [--min-size 5KB] [--min-kb 5] [--keep-duplicates] [--password 密码]\n或: pdf compress <输入.pdf> [输出.pdf] [--quality 75] [--no-reencode] [--output 输出.pdf]\n或: pdf encrypt <输入.pdf> [输出.pdf] --user-password <密码> [--owner-password <密码>] [--output 输出.pdf]\n或: pdf decrypt <输入.pdf> [输出.pdf] --password <密码> [--output 输出.pdf]\n或: pdf to-text <输入.pdf> [--pages 1-3] [--preview] [--ocr] [--ocr-engine auto|builtin|system] [--output 输出.txt]\n或: pdf info <输入.pdf>";
 
 /// split 的用法
 const SPLIT_USAGE_TEXT: &str =
@@ -41,7 +41,7 @@ const DECRYPT_USAGE_TEXT: &str =
 
 /// to-text 的用法
 const TO_TEXT_USAGE_TEXT: &str =
-    "用法: pdf to-text <输入.pdf> [--pages 1-3] [--output 输出.txt]";
+    "用法: pdf to-text <输入.pdf> [--pages 1-3] [--preview] [--ocr] [--ocr-engine auto|builtin|system] [--output 输出.txt]";
 
 /// merge 的用法
 const MERGE_USAGE_TEXT: &str =
@@ -102,6 +102,9 @@ pub fn run_pdf(command_args: &[String], hooks: &Hooks) -> Outcome {
         }
         "mirror" => pdf_mirror(&rest_args, hooks),
         "from-images" => pdf_from_images(&rest_args, hooks),
+        "extract-image" | "extract-images" | "images" => {
+            super::officecmd::run_office_images_for("pdf", &rest_args, hooks)
+        }
         "compress" => pdf_compress(&rest_args, hooks),
         "encrypt" => pdf_encrypt(&rest_args, hooks),
         "decrypt" => pdf_decrypt(&rest_args, hooks),
@@ -852,10 +855,12 @@ fn pdf_decrypt(command_args: &[String], hooks: &Hooks) -> Outcome {
 
 // ── to-text ──
 
-/// PDF 提取文字（加 `--preview` 仅返回内存文本不落盘）
+/// PDF 提取文字（加 `--preview` 仅返回内存文本不落盘；加 `--ocr` 对扫描图像页优先调用内置 PP-OCRv5 离线 OCR，可用 `--ocr-engine auto|builtin|system` 指定）
 fn pdf_to_text(command_args: &[String], hooks: &Hooks) -> Outcome {
     let mut pages_spec = String::new();
     let mut output_path = String::new();
+    let mut ocr_pref = crate::image::ocr::OcrEnginePreference::Auto;
+    let mut ocr_engine_explicit = false;
     let scanned = match scan_pdf_args(
         command_args,
         &[
@@ -863,22 +868,38 @@ fn pdf_to_text(command_args: &[String], hooks: &Hooks) -> Outcome {
             PAGES_FLAGS[1],
             OUTPUT_FLAGS[0],
             OUTPUT_FLAGS[1],
+            "--ocr-engine",
+            "--engine",
         ],
-        &["--preview"],
+        &["--preview", "--ocr"],
         |flag, value| {
             if PAGES_FLAGS.contains(&flag) {
                 pages_spec = value.to_string();
+            } else if flag == "--ocr-engine" || flag == "--engine" {
+                let Some(parsed) = crate::image::ocr::OcrEnginePreference::parse(value) else {
+                    return Err(Outcome::error(format!(
+                        "--ocr-engine 仅支持 auto / builtin / system（内置 PP-OCRv5），收到: {value}"
+                    )));
+                };
+                ocr_pref = parsed;
+                ocr_engine_explicit = true;
             } else {
                 output_path = value.to_string();
             }
             Ok(())
         },
-        |flag| missing_flag_outcome(flag, ROTATE_PAGES_MISSING_TEXT),
+        |flag| match flag {
+            "--ocr-engine" | "--engine" => {
+                Outcome::error("--ocr-engine 缺少值（auto / builtin / system）")
+            }
+            _ => missing_flag_outcome(flag, ROTATE_PAGES_MISSING_TEXT),
+        },
     ) {
         Ok(scanned) => scanned,
         Err(scan_outcome) => return scan_outcome,
     };
     let preview_only = scanned.flags.iter().any(|flag| flag == "--preview");
+    let enable_ocr = ocr_engine_explicit || scanned.flags.iter().any(|flag| flag == "--ocr");
     let (input_path, positional_output) = match scanned.positional.as_slice() {
         [single] => (single.as_str(), ""),
         [first, second] if !preview_only && output_path.is_empty() => {
@@ -895,10 +916,12 @@ fn pdf_to_text(command_args: &[String], hooks: &Hooks) -> Outcome {
     }
     let log = logger(hooks, scanned.quiet);
     if preview_only {
-        return match pdf::extras::to_text_preview(
+        return match pdf::extras::to_text_preview_with_ocr_engine(
             &absolute_input,
             &pages_spec,
             &scanned.password,
+            enable_ocr,
+            ocr_pref,
             &log,
         ) {
             Ok(report) => Outcome::success_json(&report.to_json()),
@@ -907,11 +930,13 @@ fn pdf_to_text(command_args: &[String], hooks: &Hooks) -> Outcome {
     }
     let absolute_output = absolute(&default_output(&absolute_input, ".txt", &output_path));
     let before = snapshot(&absolute_output);
-    match pdf::extras::to_text(
+    match pdf::extras::to_text_with_ocr_engine(
         &absolute_input,
         &pages_spec,
         &absolute_output,
         &scanned.password,
+        enable_ocr,
+        ocr_pref,
         &log,
     ) {
         Ok(report) => Outcome::success_json(&report.to_json()),

@@ -1,8 +1,8 @@
 import { humanSize } from "@/lib/format";
 import type { EngineReply } from "@/types/app";
 
-/** 内容清单最多渲染条数（十万条归档也只绘前 500 条，其余靠筛选查找） */
-export const ARCHIVE_ROW_CAP = 500;
+/** 内容清单每页固定展示条数 */
+export const ARCHIVE_PAGE_SIZE = 100;
 
 /** 校验未通过时最多展示的失败明细条数 */
 export const ARCHIVE_FAILURES_SHOWN = 3;
@@ -51,11 +51,17 @@ export type ArchiveCheckState =
   | { status: "passed"; testedEntries: number }
   | { status: "failed"; message: string; failures: string[] };
 
-export interface VisibleArchiveEntries {
+export interface PaginatedArchiveEntries {
   rows: ArchiveEntry[];
   matching: number;
-  hidden: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  startIndex: number;
+  endIndex: number;
 }
+
+export type PaginationToken = number | "ellipsis-left" | "ellipsis-right";
 
 function failedListing(error: string): ArchiveListing {
   return {
@@ -223,37 +229,75 @@ export function formatArchiveEntrySize(entry: ArchiveEntry): string {
   return entry.isDir ? "" : humanSize(entry.size);
 }
 
-/** 按关键词过滤并封顶前 500 条 */
-export function filterVisibleEntries(
+/** 按关键词过滤匹配条目（不截断，供分页切片复用） */
+export function filterArchiveEntries(
   entries: ArchiveEntry[],
   query: string,
-): VisibleArchiveEntries {
+): ArchiveEntry[] {
   const normalized = query.trim().toLowerCase();
-  const matched =
-    normalized.length === 0
-      ? entries
-      : entries.filter((entry) => entry.name.toLowerCase().includes(normalized));
-  const hidden = Math.max(0, matched.length - ARCHIVE_ROW_CAP);
+  if (normalized.length === 0) {
+    return entries;
+  }
+  return entries.filter((entry) => entry.name.toLowerCase().includes(normalized));
+}
+
+/** 对已过滤条目做分页切片（每页固定 100 条，自动将越界页码钳制到合法区间 `[1, totalPages]`） */
+export function paginateArchiveEntries(
+  matched: ArchiveEntry[],
+  requestedPage: number,
+  pageSize: number = ARCHIVE_PAGE_SIZE,
+): PaginatedArchiveEntries {
+  const safePageSize = Math.max(1, Math.trunc(pageSize));
+  const matching = matched.length;
+  if (matching === 0) {
+    return {
+      rows: [],
+      matching: 0,
+      page: 1,
+      pageSize: safePageSize,
+      totalPages: 1,
+      startIndex: 0,
+      endIndex: 0,
+    };
+  }
+  const totalPages = Math.max(1, Math.ceil(matching / safePageSize));
+  const page = Math.min(totalPages, Math.max(1, Math.trunc(requestedPage) || 1));
+  const sliceStart = (page - 1) * safePageSize;
+  const sliceEnd = Math.min(matching, sliceStart + safePageSize);
   return {
-    rows: hidden > 0 ? matched.slice(0, ARCHIVE_ROW_CAP) : matched,
-    matching: matched.length,
-    hidden,
+    rows: matched.slice(sliceStart, sliceEnd),
+    matching,
+    page,
+    pageSize: safePageSize,
+    totalPages,
+    startIndex: sliceStart + 1,
+    endIndex: sliceEnd,
   };
 }
 
-/** 清单封顶时的脚注说明 */
-export function formatVisibleFootnote(
-  visible: VisibleArchiveEntries,
-  query: string,
-): string | null {
-  if (visible.hidden === 0) {
-    return null;
+/** 生成紧凑页码序列（例如 `1 … 14 15 16 … 29`） */
+export function buildPaginationTokens(
+  currentPage: number,
+  totalPages: number,
+): PaginationToken[] {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, idx) => idx + 1);
   }
-  const trimmed = query.trim();
-  if (trimmed.length === 0) {
-    return `…仅显示前 ${ARCHIVE_ROW_CAP} 条，共 ${visible.matching} 条（可使用上方筛选框查找其余条目）`;
+  const tokens: PaginationToken[] = [1];
+  const windowStart = Math.max(2, Math.min(currentPage - 1, totalPages - 4));
+  const windowEnd = Math.min(totalPages - 1, Math.max(currentPage + 1, 5));
+
+  if (windowStart > 2) {
+    tokens.push("ellipsis-left");
   }
-  return `…还有 ${visible.hidden} 条符合「${trimmed}」`;
+  for (let pageNum = windowStart; pageNum <= windowEnd; pageNum += 1) {
+    tokens.push(pageNum);
+  }
+  if (windowEnd < totalPages - 1) {
+    tokens.push("ellipsis-right");
+  }
+  tokens.push(totalPages);
+  return tokens;
 }
 
 /** 超过展示上限的校验失败明细提示 */

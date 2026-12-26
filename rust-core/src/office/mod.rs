@@ -33,10 +33,18 @@ use crate::contract::gopath;
 
 mod builtin;
 mod content;
+pub mod extract;
+pub mod font;
+mod font_areas;
+pub mod images;
 pub mod libreoffice;
+pub mod ofd;
+pub mod ooxml;
 pub(crate) mod process;
-mod staged;
+pub mod sheet;
+pub(crate) mod staged;
 mod suite;
+pub(crate) mod xml_lite;
 
 /// 外部套件最多等多久：文档再大、机器再慢也够转完；到点没结束多半是弹了个看不见的对话框
 const SUITE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -324,6 +332,24 @@ pub fn convert_to_pdf(
     picks: &[Pick],
     log: Log<'_>,
 ) -> Result<ConvertResult, String> {
+    // OFD 版式文档直接走纯 Rust 矢量渲染转 PDF，零外部阅读器或套件依赖
+    if gopath::ext(input).eq_ignore_ascii_case(".ofd")
+        && gopath::ext(output).eq_ignore_ascii_case(".pdf")
+    {
+        let ofd_rep = ofd::convert_ofd(input, output)?;
+        log(format!(
+            "内置 OFD 矢量引擎完成渲染（共 {} 页）",
+            ofd_rep.page_count
+        ));
+        return Ok(ConvertResult {
+            input: ofd_rep.input,
+            output: ofd_rep.output,
+            engine: None,
+            source_format: "ofd".to_string(),
+            target_format: "pdf".to_string(),
+            size_bytes: ofd_rep.size_bytes,
+        });
+    }
     let default_picks = [
         Pick {
             engine: MSOFFICE,
@@ -356,6 +382,12 @@ pub fn convert(
     picks: &[Pick],
     log: Log<'_>,
 ) -> Result<ConvertResult, String> {
+    // OOXML 宏/模板变体（docm/dotx/xlsm/xltx/pptm/ppsx/potx 等）直接走纯 Rust ZIP 包清洗
+    let in_ext_lower = gopath::ext(input).to_lowercase();
+    if ooxml::is_ooxml_variant_ext(&in_ext_lower) {
+        let (result, _) = ooxml::normalize_ooxml(input, output, log)?;
+        return Ok(result);
+    }
     if picks.is_empty() {
         let default = [Pick {
             engine: BUILTIN,
