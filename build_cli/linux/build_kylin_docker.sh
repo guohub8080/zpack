@@ -51,6 +51,11 @@ if ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1 || [ "${REBUILD_IMAGE:-0}
     "$HERE"
 fi
 
+if [ "$MODE" != "deps" ] && [ ! -f "$ROOT/gui-tauri/dist/index.html" ]; then
+  echo "── 构建前端 dist/（供 zpack-kylin 编译期内嵌，零散文件）──"
+  (cd "$ROOT/gui-tauri" && pnpm build)
+fi
+
 mkdir -p "$ROOT/dev_temp/cargo-linux-cache"
 echo "── 在 Ubuntu 20.04 (linux/amd64) 容器中执行 build_cli/linux/build.sh ${MODE} ──"
 docker run --rm --platform linux/amd64 \
@@ -68,13 +73,9 @@ if [ "$MODE" = "deps" ]; then
   exit 0
 fi
 
-echo "── 组装银河麒麟 V10 SP1 刻盘发行目录：dev_temp/zpack-kylin/ ──"
-if [ ! -f "$ROOT/gui-tauri/dist/index.html" ]; then
-  (cd "$ROOT/gui-tauri" && pnpm build)
-fi
-
+echo "── 组装银河麒麟 V10 SP1 极简发行目录与单文件压缩包 ──"
 rm -rf "$BUNDLE_DIR"
-mkdir -p "$BUNDLE_DIR/dist" "$BUNDLE_DIR/Debug"
+mkdir -p "$BUNDLE_DIR/Debug"
 
 cp "$LINUX_OUT/zpack" "$BUNDLE_DIR/zpack"
 chmod +x "$BUNDLE_DIR/zpack"
@@ -82,7 +83,12 @@ if [ -x "$LINUX_OUT/zpack-kylin" ]; then
   cp "$LINUX_OUT/zpack-kylin" "$BUNDLE_DIR/zpack-kylin"
   chmod +x "$BUNDLE_DIR/zpack-kylin"
 fi
-cp -R "$ROOT/gui-tauri/dist/." "$BUNDLE_DIR/dist/"
+# zpack-kylin 已通过 rust-gui-engine/build.rs 内嵌 gui-tauri/dist（>10MB）；仅在未内嵌时才回落复制 dist/
+kylin_bytes="$(wc -c < "$BUNDLE_DIR/zpack-kylin" 2>/dev/null | tr -d ' ' || echo 0)"
+if [ "$kylin_bytes" -lt 8000000 ] && [ -d "$ROOT/gui-tauri/dist" ]; then
+  mkdir -p "$BUNDLE_DIR/dist"
+  cp -R "$ROOT/gui-tauri/dist/." "$BUNDLE_DIR/dist/"
+fi
 if [ -f "$ROOT/gui-tauri/src-tauri/icons/icon.png" ]; then
   cp "$ROOT/gui-tauri/src-tauri/icons/icon.png" "$BUNDLE_DIR/zpack.png"
 fi
@@ -94,5 +100,25 @@ if [ -d "$ROOT/gui-kylin" ]; then
   chmod +x "$BUNDLE_DIR/kylin_dialog.py" "$BUNDLE_DIR/start-zpack.sh" "$BUNDLE_DIR/install.sh"
 fi
 
-echo "✓ 银河麒麟 V10 SP1 发行包已就绪：$BUNDLE_DIR"
+TARBALL="$ROOT/dev_temp/zpack-kylin-linux-x86_64.tar.gz"
+SHA_FILE="${TARBALL}.sha256"
+rm -f "$TARBALL" "$SHA_FILE"
+TAR_EXTRA_FLAGS=()
+if tar --help 2>&1 | grep -q -- '--no-xattrs'; then
+  TAR_EXTRA_FLAGS+=(--no-xattrs)
+fi
+if tar --help 2>&1 | grep -q -- '--no-mac-metadata'; then
+  TAR_EXTRA_FLAGS+=(--no-mac-metadata)
+fi
+COPYFILE_DISABLE=1 tar "${TAR_EXTRA_FLAGS[@]}" -czf "$TARBALL" -C "$ROOT/dev_temp" zpack-kylin
+if command -v sha256sum >/dev/null 2>&1; then
+  (cd "$ROOT/dev_temp" && sha256sum "$(basename "$TARBALL")" > "$(basename "$SHA_FILE")")
+else
+  (cd "$ROOT/dev_temp" && shasum -a 256 "$(basename "$TARBALL")" > "$(basename "$SHA_FILE")")
+fi
+
+echo "✓ 银河麒麟 V10 SP1 发行目录与单包已就绪："
+echo "  目录: ${BUNDLE_DIR}（共 $(find "$BUNDLE_DIR" -type f | wc -l | tr -d ' ') 个文件）"
 du -sh "$BUNDLE_DIR" "$BUNDLE_DIR"/* | awk '{print " ", $2 ": " $1}'
+echo "  单包: $TARBALL ($(du -h "$TARBALL" | cut -f1))"
+echo "  校验: $(cat "$SHA_FILE")"

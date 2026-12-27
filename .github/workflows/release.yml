@@ -1,0 +1,242 @@
+# 多端全静态发版流水线：推送 v* 标签或手动触发后，构建并打包 macOS / Linux / 银河麒麟 / Windows 归档与 SHA256SUMS.txt，
+# 统一发布至 GitHub Releases，供 scripts/install.sh 与 scripts/install.ps1 一行命令直拉校验安装。
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '可选：发布标签名（例如 v0.1.0；留空则仅验证构建与打包，不发布 Release）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-linux-kylin:
+    name: Linux x86_64 + 银河麒麟 V10 SP1 (Ubuntu 20.04 / glibc 2.31)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 准备 pnpm 并构建前端 dist（供 zpack-kylin 编译期内嵌）
+        run: |
+          node -v
+          corepack enable
+          corepack prepare pnpm@latest --activate
+          pnpm --dir gui-tauri install --frozen-lockfile
+          pnpm --dir gui-tauri build
+
+      - name: 缓存 Linux 静态 C/C++ 底座（7-Zip + FFmpeg n9.0 + ffprobe）
+        uses: actions/cache@v6
+        with:
+          path: build_cli/linux/prefix
+          key: linux-kylin-prefix-${{ hashFiles('build_cli/linux/Dockerfile.kylin', 'build_cli/linux/sevenzip_static.sh', 'build_cli/linux/ffmpeg_static.sh', 'build_cli/linux/ffprobe_static.sh') }}
+
+      - name: 缓存 PP-OCRv5-mobile 离线 OCR 权重
+        uses: actions/cache@v6
+        with:
+          path: build_cli/ocr/prefix/ppocrv5-mobile
+          key: ocr-ppocrv5-mobile-${{ hashFiles('build_cli/ocr/fetch_models.sh') }}
+
+      - name: 缓存容器内 Cargo 索引与编译缓存
+        uses: actions/cache@v6
+        with:
+          path: |
+            dev_temp/cargo-linux-cache
+            dev_temp/target-linux-amd64
+          key: linux-kylin-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            linux-kylin-cargo-
+
+      - name: 在 Ubuntu 20.04 容器内全静态构建并做 ABI/DLL 审计
+        run: bash build_cli/linux/build_kylin_docker.sh all
+
+      - name: 打包纯 CLI 单文件归档并做 Ubuntu 20.04 实机冒烟
+        run: |
+          tar -czf dev_temp/zpack-linux-x86_64.tar.gz -C dev_temp/linux-x86_64 zpack
+          docker run --rm --platform linux/amd64 -v "$PWD:/workspace" -w /workspace zpack-kylin-builder:20.04 bash -euo pipefail -c '
+            dev_temp/zpack-kylin/zpack --version
+            dev_temp/zpack-kylin/zpack ffmpeg -version | head -n 1
+            ocr_out="$(dev_temp/zpack-kylin/zpack image ocr dev_temp/zpack-kylin/zpack.png --engine builtin)"
+            echo "$ocr_out" | grep -q "\"engine\":\"builtin-ppocrv5\""
+          '
+          ls -lh dev_temp/zpack-linux-x86_64.tar.gz dev_temp/zpack-kylin-linux-x86_64.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-linux
+          path: |
+            dev_temp/zpack-linux-x86_64.tar.gz
+            dev_temp/zpack-kylin-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: macOS arm64 全静态单文件
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 准备 Rust 工具链与构建依赖
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          brew install cmake nasm yasm pkg-config
+
+      - name: 缓存 macOS 静态底座（7-Zip + FFmpeg n9.0 + ffprobe）
+        uses: actions/cache@v6
+        with:
+          path: build_cli/mac/prefix
+          key: mac-arm64-prefix-${{ hashFiles('build_cli/mac/sevenzip_static.sh', 'build_cli/mac/ffmpeg_static.sh', 'build_cli/mac/ffprobe_static.sh') }}
+
+      - name: 缓存 PP-OCRv5-mobile 离线 OCR 权重
+        uses: actions/cache@v6
+        with:
+          path: build_cli/ocr/prefix/ppocrv5-mobile
+          key: ocr-ppocrv5-mobile-${{ hashFiles('build_cli/ocr/fetch_models.sh') }}
+
+      - name: 缓存 Cargo 依赖
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/deps
+            target/release/build
+          key: mac-arm64-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            mac-arm64-cargo-
+
+      - name: 构建 macOS 全静态单文件（含零 brew 动态库审计）
+        run: bash build_cli/mac/build.sh
+
+      - name: 实机冒烟并打包 zpack-macos-arm64.tar.gz
+        run: |
+          ./bin/zpack --version
+          ./bin/zpack ffmpeg -version | head -n 1
+          ocr_out="$(./bin/zpack image ocr gui-tauri/src-tauri/icons/icon.png --engine builtin)"
+          echo "$ocr_out" | grep -q '"engine":"builtin-ppocrv5"'
+          mkdir -p dev_temp
+          COPYFILE_DISABLE=1 tar -czf dev_temp/zpack-macos-arm64.tar.gz -C bin zpack
+          ls -lh dev_temp/zpack-macos-arm64.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-macos
+          path: dev_temp/zpack-macos-arm64.tar.gz
+          if-no-files-found: error
+
+  build-windows-x86_64:
+    name: Windows x86_64 MSVC 单文件（7-Zip + PP-OCRv5）
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 准备 Rust MSVC 工具链
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+
+      - name: 缓存官方 7-Zip 25.01 静态库（zpack_7zcli.lib）
+        uses: actions/cache@v6
+        with:
+          path: build_cli/windows/prefix/lib/zpack_7zcli.lib
+          key: win-sevenz-25.01-${{ hashFiles('build_cli/windows/sevenzip_static.sh', 'build_cli/windows/sevenzip_patch.pl', 'build_cli/windows/sevenzip_host/**') }}
+
+      - name: 缓存 PP-OCRv5-mobile 离线 OCR 权重
+        uses: actions/cache@v6
+        with:
+          path: build_cli/ocr/prefix/ppocrv5-mobile
+          key: ocr-ppocrv5-mobile-${{ hashFiles('build_cli/ocr/fetch_models.sh') }}
+
+      - name: 缓存 Cargo 依赖
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/x86_64-pc-windows-msvc/release/deps
+            target/x86_64-pc-windows-msvc/release/build
+          key: win-cargo-msvc-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            win-cargo-msvc-
+
+      - name: 构建 Windows 单文件并审计 PE 导入表
+        run: |
+          bash build_cli/windows/build.sh deps
+          bash build_cli/windows/build.sh build
+
+      - name: 冒烟并打包 zpack-windows-x86_64.zip
+        run: |
+          ./bin/zpack.exe --version
+          ocr_out="$(./bin/zpack.exe image ocr gui-tauri/src-tauri/icons/icon.png --engine builtin)"
+          echo "$ocr_out" | grep -q '"engine":"builtin-ppocrv5"'
+          mkdir -p dev_temp
+          powershell -NoProfile -Command "Compress-Archive -Force -Path 'bin/zpack.exe' -DestinationPath 'dev_temp/zpack-windows-x86_64.zip'"
+          ls -lh dev_temp/zpack-windows-x86_64.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: dev_temp/zpack-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: 生成 SHA256SUMS 并发布 GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-linux-kylin, build-macos-arm64, build-windows-x86_64]
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: release-staging
+          merge-multiple: true
+
+      - name: 生成统一 SHA256SUMS.txt
+        working-directory: release-staging
+        run: |
+          sha256sum zpack-*.tar.gz zpack-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zpack-release-bundle
+          path: release-staging/*
+
+      - name: 发布或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG=""
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "未指定发布标签，已完成多端构建打包与校验（仅保留 Workflow Artifact）"
+            exit 0
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-staging/* --clobber
+          else
+            gh release create "$TAG" release-staging/* \
+              --title "zpack ${TAG}" \
+              --generate-notes
+          fi

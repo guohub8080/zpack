@@ -10,6 +10,33 @@
 - **音视频与 Office**：视频/音频格式转换、目标体积压缩、预设、旋转/bake、截帧、封面、插帧、剪辑、合并、变速与内置 `zpack ffmpeg` 全量透传；Office 旧格式（doc/wps/xls/et/ppt/dps → docx/xlsx/pptx）内置与本机套件引擎调度。
 - **工具与光盘**：文件哈希校验（含 `shasum -c` 互操作）、Base64、RSA 密钥/加解密、密码与 UUID 生成、JSON 管道提取、光盘镜像制作与刻录。
 
+## 一行安装（从 GitHub Releases 自动拉取并校验 SHA256）
+
+```bash
+# macOS / Linux 默认安装（CLI 落盘至 ~/.local/bin/zpack）
+curl -fsSL https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.sh | sh
+
+# 自定义安装目录（环境变量或 --dir 参数二选一）
+ZPACK_INSTALL_DIR=/opt/zpack curl -fsSL https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.sh | sh -s -- --dir ~/my-tools/zpack
+
+# 银河麒麟 V10 SP1 完整版（含内嵌前端桌面桥接与桌面图标，支持自定义目录）
+curl -fsSL https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.sh | sh -s -- --edition kylin --dir ~/zpack-kylin
+
+# 仅拉取单文件离线压缩包到指定目录（不安装，方便直接刻光盘带进内网）
+curl -fsSL https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.sh | sh -s -- --download-only --edition kylin --dir ~/Desktop
+```
+
+Windows（PowerShell）：
+
+```powershell
+# 默认安装到 %LOCALAPPDATA%\zpack\bin 并写入用户 PATH
+irm https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.ps1 | iex
+
+# 自定义安装目录
+$env:ZPACK_INSTALL_DIR="D:\Tools\zpack"; irm https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.ps1 | iex
+```
+
 ## 构建与验收
 
 ```bash

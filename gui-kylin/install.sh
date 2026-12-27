@@ -17,6 +17,8 @@ mkdir -p "$INSTALL_DIR" "$APPS_DIR" "$LOCAL_BIN"
 if [ "$SRC_DIR" != "$INSTALL_DIR" ]; then
   rm -rf "$INSTALL_DIR/dist"
   cp -a "$SRC_DIR/." "$INSTALL_DIR/"
+  # 若直接从只读光盘挂载路径安装，恢复本机目录与文件的用户写权限，确保 Debug/ 日志与后续覆盖升级顺畅
+  chmod -R u+w "$INSTALL_DIR"
 fi
 chmod +x "$INSTALL_DIR/zpack" "$INSTALL_DIR/zpack-kylin" "$INSTALL_DIR/kylin_dialog.py" "$INSTALL_DIR/start-zpack.sh" "$INSTALL_DIR/install.sh"
 mkdir -p "$INSTALL_DIR/Debug"
