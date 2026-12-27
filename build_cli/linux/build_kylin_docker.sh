@@ -98,8 +98,9 @@ if [ -d "$ROOT/gui-kylin" ]; then
   cp "$ROOT/gui-kylin/kylin_dialog.py" "$BUNDLE_DIR/kylin_dialog.py"
   cp "$ROOT/gui-kylin/start-zpack.sh" "$BUNDLE_DIR/start-zpack.sh"
   cp "$ROOT/gui-kylin/install.sh" "$BUNDLE_DIR/install.sh"
+  cp "$ROOT/gui-kylin/uninstall.sh" "$BUNDLE_DIR/uninstall.sh"
   cp "$ROOT/gui-kylin/README.md" "$BUNDLE_DIR/使用说明-麒麟版.md"
-  chmod +x "$BUNDLE_DIR/kylin_dialog.py" "$BUNDLE_DIR/start-zpack.sh" "$BUNDLE_DIR/install.sh"
+  chmod +x "$BUNDLE_DIR/kylin_dialog.py" "$BUNDLE_DIR/start-zpack.sh" "$BUNDLE_DIR/install.sh" "$BUNDLE_DIR/uninstall.sh"
 fi
 
 TARBALL="$ROOT/dev_temp/zpack-kylin-linux-x86_64.tar.gz"
