@@ -39,8 +39,8 @@ const DEV_DIR: &str = "/dev";
 /// 没装 xorriso 时的安装引导
 const XORRISO_MISSING: &str = "未找到 xorriso（Linux 刻录引擎）——请安装：sudo apt install xorriso / sudo dnf install xorriso / sudo pacman -S xorriso";
 
-/// 纯 UDF 光盘（不含 ISO9660 目录树）拒绝混写续刻的提示文案
-const PURE_UDF_APPEND_DENIED: &str = "当前光盘原有内容为纯 UDF 格式（不含 ISO9660 目录树，如 Windows「类似于 U 盘」模式），Linux 无法向纯 UDF 光盘混写续刻（强行写入会导致目录失效变空）；请在 Windows 中继续追加，或换空白盘用 zpack 刻录";
+/// 纯 UDF 光盘（Windows 类似于 U 盘模式，不含 ISO9660 目录树）拒绝混写续刻的提示文案
+const PURE_UDF_APPEND_DENIED: &str = "这张盘是 Windows 类似于 U 盘格式，只能在 Windows 资源管理器里继续写入，其他系统只能读取不能续刻，强行写入会导致整盘变空。";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct XorrisoInvokeMode {

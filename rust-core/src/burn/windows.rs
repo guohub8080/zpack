@@ -1908,7 +1908,7 @@ fn translate_imapi_hresult(code: HRESULT) -> Option<&'static str> {
     {
         Some("当前光盘介质不可擦除（仅 CD-RW / DVD-RW / BD-RE 等可擦写光盘支持 --blank）")
     } else if code == IMAPI_E_INCOMPATIBLE_PREVIOUS_SESSION {
-        Some("光盘原有区段的文件系统不兼容，无法多区段追加")
+        Some("这张盘可能是 Windows 类似于 U 盘私有格式，仅支持在 Windows 资源管理器中继续写入，跨系统通用追加请换空白盘用 zpack 刻录")
     } else if code == IMAPI_E_DUP_NAME {
         Some("光盘目录中存在重名条目")
     } else if code == IMAPI_E_WORKING_DIRECTORY_SPACE {
