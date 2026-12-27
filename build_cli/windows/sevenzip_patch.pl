@@ -81,9 +81,20 @@ patch_file('7zip/UI/Console/Main.cpp', '命令行来源钩子', qr/ZpackTakeHost
     ],
 ]);
 
-patch_file('7zip/UI/Console/Console.mak', '入口对象进清单', qr/\$O\\ZpackEntry\.obj/, [[
+patch_file('7zip/UI/Console/Console.mak', '入口对象进清单 (MSVC)', qr/\$O\\ZpackEntry\.obj/, [[
     '  $O\MainAr.obj \\' . "\n",
     '  $O\MainAr.obj \\' . "\n" . '  $O\ZpackEntry.obj \\' . "\n",
+]]);
+
+patch_file('7zip/Bundles/Alone2/makefile.gcc', '入口对象进清单 (MinGW GCC)', qr/\$O\/ZpackEntry\.o/, [[
+    '  $O/MainAr.o \\' . "\n",
+    '  $O/MainAr.o \\' . "\n" . '  $O/ZpackEntry.o \\' . "\n",
+]]);
+
+patch_file('7zip/7zip_gcc.mak', '入口对象编译规则 (MinGW GCC)', qr/\$O\/ZpackEntry\.o:/, [[
+    "\$O/MainAr.o: ../../UI/Console/MainAr.cpp\n\t\$(CXX) \$(CXXFLAGS) \$<\n",
+    "\$O/MainAr.o: ../../UI/Console/MainAr.cpp\n\t\$(CXX) \$(CXXFLAGS) \$<\n" .
+    "\$O/ZpackEntry.o: ../../UI/Console/ZpackEntry.cpp\n\t\$(CXX) \$(CXXFLAGS) \$<\n",
 ]]);
 
 # 宿主入口源文件每次覆盖拷贝（它是仓库里的文件，不是补丁）。

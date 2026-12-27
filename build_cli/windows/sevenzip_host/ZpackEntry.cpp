@@ -22,16 +22,19 @@
 #include "../../../Common/StringConvert.h"
 #include "../Common/ExitCode.h"
 
+#ifdef _MSC_VER
 #ifndef Z7_REDEFINE_OPERATOR_NEW
-#error "zpack: 必须定义 Z7_REDEFINE_OPERATOR_NEW——否则标量 new 也走 msvcprt.lib（MSVCP140.dll）"
+#error "zpack: MSVC 构建必须定义 Z7_REDEFINE_OPERATOR_NEW——否则标量 new 也走 msvcprt.lib（MSVCP140.dll）"
+#endif
 #endif
 
 extern "C" int Z7_CDECL zpack_7z_main_impl(void);
 
 extern "C" int zpack_7z_main(int argc, const char * const *argv);
 
-// 数组 new/delete 的 malloc 版（标量版见 NewHandler.cpp）：失败抛 CNewException——
-// 7z 入口的 catch 按它报「内存不足」
+#ifdef _MSC_VER
+// 数组 new/delete 的 malloc 版（仅 MSVC /MD 需要，标量版见 NewHandler.cpp）：失败抛 CNewException——
+// 7z 入口的 catch 按它报「内存不足」；MinGW/UCRT64 产线静态链入 libstdc++.a，直接复用标准 std::bad_alloc
 void * __cdecl operator new[](size_t size)
 {
   if (size == 0)
@@ -51,6 +54,7 @@ void __cdecl operator delete[](void *block, size_t) throw()
 {
   ::free(block);
 }
+#endif
 
 namespace {
 

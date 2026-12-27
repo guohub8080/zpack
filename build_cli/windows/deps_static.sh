@@ -29,12 +29,37 @@ if [ -z "${https_proxy:-}" ]; then
   echo "ℹ 未设 https_proxy——若下载慢可 export https_proxy=http://127.0.0.1:7897"
 fi
 
-fetch() { # 参数：目标目录 / git-url branch | tarball-url
+fetch() { # 参数：目标目录 / git-url branch | tarball-url [备用 tarball-url]
   local dest="$1" src="$2" branch="${3:-}"
-  if [ "$src" = "${src%%.tar.*}" ]; then
-    git clone --depth 1 ${branch:+--branch "$branch"} --recursive "$src" "$dest"
+  if [ "$src" = "${src%%.tar.*}" ] && [ "$src" = "${src%%/download}" ]; then
+    local attempt
+    for attempt in 1 2 3; do
+      rm -rf "$dest"
+      if git clone --depth 1 ${branch:+--branch "$branch"} --recursive "$src" "$dest"; then
+        return 0
+      fi
+      echo "! git clone $dest 第 ${attempt}/3 次失败，5 秒后重试…" >&2
+      sleep 5
+    done
+    echo "✗ git clone $dest 失败: $src" >&2
+    return 1
   else
-    curl -sL --retry 3 -o src.tar.xz "$src" && mkdir -p "$dest" && tar -xf src.tar.xz -C "$dest" --strip-components=1
+    shift 1
+    local url
+    for url in "$@"; do
+      [ -n "$url" ] || continue
+      rm -f src_archive.tar
+      if curl -fSL --retry 3 --connect-timeout 20 --max-time 300 -o src_archive.tar "$url" \
+         && tar -tf src_archive.tar >/dev/null 2>&1; then
+        rm -rf "$dest"
+        mkdir -p "$dest"
+        tar -xf src_archive.tar -C "$dest" --strip-components=1
+        rm -f src_archive.tar
+        return 0
+      fi
+    done
+    echo "✗ 归档下载或校验失败: $dest" >&2
+    return 1
   fi
 }
 
@@ -112,14 +137,24 @@ else echo "✓ x264（缓存跳过）"; fi
 echo "═══ 4/8 libx265（GPL；Bitbucket 正源 master——GitHub 镜像停更 2020、code.videolan.org 要认证）═══"
 if [ ! -f "$PREFIX/lib/libx265.a" ]; then
   # 陷阱 #27 三连（Windows 专属）：
-  # a) Git Bash 的 git 走 schannel 对 bitbucket 握手失败——切 openssl 后端；
+  # a) Git Bash 的 git 走 schannel 对 bitbucket 握手失败——优先切 openssl 后端并带 3 次重试；
   # b) Version.cmake 用 git describe 推版本，MinGW 有 windres 才走 RC 版本块——depth-1 无
   #    tag 推出空串 → cmake list(GET) 崩（mac 无 RC 编译器故未踩）；-D 传值会被 git 推导覆盖。
   #    治本：rm -rf .git + 手写 x265Version.txt（Version.cmake 的 tarball 路径，读显式版本）；
   # c) 稳定 tag 3.6 的 cmake_policy(SET CMP0054 OLD) 被 MSYS2 cmake 4.x 拒（policy 已删除，
   #    CMAKE_POLICY_VERSION_MINIMUM 逃生阀管不到 SET）——故用 master（已适配 cmake 4）。
-  git -c http.sslBackend=openssl clone --depth 1 \
-    https://bitbucket.org/multicoreware/x265_git.git x265
+  x265_cloned=""
+  for attempt in 1 2 3; do
+    rm -rf x265
+    if git -c http.sslBackend=openssl clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git x265 \
+       || git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git x265; then
+      x265_cloned=1
+      break
+    fi
+    echo "! x265 克隆第 ${attempt}/3 次失败，5 秒后重试…" >&2
+    sleep 5
+  done
+  [ -n "$x265_cloned" ] || { echo "✗ x265 源码克隆失败" >&2; exit 1; }
   rm -rf x265/.git
   printf 'releasetag: 4.1\nreleasetagdistance: 0\nrepositorychangeset: zpackbuild\n' \
     > x265/x265Version.txt
@@ -137,7 +172,9 @@ fi
 
 echo "═══ 5/8 lame 3.100 ═══"
 if [ ! -f "$PREFIX/lib/libmp3lame.a" ]; then
-  fetch lame "https://sourceforge.net/projects/lame/files/lame/3.100/lame-3.100.tar.gz/download"
+  fetch lame \
+    "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz" \
+    "https://sourceforge.net/projects/lame/files/lame/3.100/lame-3.100.tar.gz/download"
   # 陷阱 #28：frontend 老代码撞 gcc 14+ 隐式声明默认错误化——只要 libmp3lame 库，
   # --disable-frontend 跳过（同 x264 --disable-cli 哲学）
   (cd lame && ./configure --prefix="$PREFIX" --disable-shared --enable-static --disable-dependency-tracking \
@@ -164,15 +201,40 @@ if [ ! -f "$PREFIX/lib/libvpx.a" ]; then
   echo "✓ libvpx"
 else echo "✓ libvpx（缓存跳过）"; fi
 
-echo "═══ 8/8 FFmpeg n9.0（库 + fftools 直调库）═══"
+# 陷阱 #32：GNU ld 按序解析 + 多 pc 展开顺序不可控 → jxl 全家跨库互引（libjxl 引用 libjxl_cms 的
+# JxlGetDefaultCms）必挂——在编译 FFmpeg 与 ffprobe 冒烟前先物理合并为单一 libjxl_merged.a。
+mkdir -p "$PREFIX/lib"
+if [ -f "$PREFIX/lib/libjxl.a" ] && [ ! -f "$PREFIX/lib/libjxl_merged.a" ]; then
+  MERGE_DIR="$(mktemp -d -t zpack-jxl-merge-XXXX)"
+  for jxllib in libjxl libjxl_cms libhwy libbrotlienc libbrotlidec libbrotlicommon; do
+    (cd "$MERGE_DIR" && ar x "$PREFIX/lib/$jxllib.a")
+  done
+  # cmake 系对象后缀可能是 .obj 或 .o——两种都收（nullglob：空 glob 不传字面量给 ar）
+  (cd "$MERGE_DIR" && shopt -s nullglob && ar rcs "$PREFIX/lib/libjxl_merged.a" *.obj *.o)
+  rm -rf "$MERGE_DIR"
+  sed -i 's/^Libs: .*$//' "$PREFIX/lib/pkgconfig/libjxl.pc" && \
+    echo "Libs: -L\${libdir} -ljxl_merged -lstdc++ -lm" >> "$PREFIX/lib/pkgconfig/libjxl.pc"
+  sed -i 's/-ljxl /-ljxl_merged /g; s/-ljxl$/-ljxl_merged/' "$PREFIX/lib/pkgconfig/libjxl_threads.pc"
+fi
+
+# 拷入 MSYS2/UCRT64 静态运行库（.a）到 prefix/lib，供 rust-core/build.rs 与 ffprobe 冒烟直接静态链入，
+# 彻底杜绝 zlib1.dll / libbz2-1.dll / liblzma-5.dll / libiconv-2.dll / libstdc++-6.dll / libwinpthread-1.dll 入链
+for libname in z bz2 lzma iconv stdc++ winpthread pthread atomic; do
+  STATIC_LIB="$(gcc -print-file-name=lib${libname}.a)"
+  if [ -f "$STATIC_LIB" ]; then
+    cp -f "$STATIC_LIB" "$PREFIX/lib/lib${libname}.a"
+  fi
+done
+
+echo "═══ 8/8 FFmpeg n9.0（库 + ffmpeg/ffprobe 进程内直调库）═══"
 # 多源回退（Windows 陷阱 #35）：ffmpeg.org 经部分代理节点 TLS 中断（curl exit 35）、
-# body 传输可能停滞——逐源尝试，tar 完整性校验通过才算数；GitHub tag 归档目录名
+# body 传输可能停滞——逐源尝试，tar -tf（自动识别 xz/gz）完整性校验通过才算数；GitHub tag 归档目录名
 # FFmpeg-n9.0 与官方 tarball 不同，strip-components=1 已抹平。
 FFMPEG_TARBALLS=(
   "https://ffmpeg.org/releases/ffmpeg-9.0.tar.xz"
   "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.0.tar.gz"
 )
-if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ ! -f "$PREFIX/lib/libzpack_ffmpeg_cli.a" ]; then
+if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ ! -f "$PREFIX/lib/libzpack_ffmpeg_cli.a" ] || [ ! -f "$PREFIX/lib/libzpack_ffprobe_cli.a" ]; then
   # 本地种子优先（ZPACK_FFMPEG_SEED 指向现成 tarball）：代理把归档下载通道堵死时，
   # 用 git 协议通道（同产线其余配料同路，实测畅通）clone 后打包旁路注入。
   ffmpeg_fetched=""
@@ -182,68 +244,61 @@ if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ ! -f "$PREFIX/lib/libzpack_ffmpeg_cl
     mkdir -p ffmpeg && tar -xf "$seed_tar" -C ffmpeg --strip-components=1 && ffmpeg_fetched=1
   fi
   if [ -z "$ffmpeg_fetched" ]; then
-
-  for src in "${FFMPEG_TARBALLS[@]}"; do
-    echo "尝试下载: $src"
-    if curl -sL --retry 2 --connect-timeout 20 --max-time 600 -o src.tar.xz "$src" \
-       && tar -tzf src.tar.xz >/dev/null 2>&1 \
-       && mkdir -p ffmpeg && tar -xf src.tar.xz -C ffmpeg --strip-components=1; then
+    for src in "${FFMPEG_TARBALLS[@]}"; do
+      echo "尝试下载: $src"
+      if curl -fSL --retry 2 --connect-timeout 20 --max-time 600 -o ffmpeg_src.tar "$src" \
+         && tar -tf ffmpeg_src.tar >/dev/null 2>&1 \
+         && mkdir -p ffmpeg && tar -xf ffmpeg_src.tar -C ffmpeg --strip-components=1; then
+        ffmpeg_fetched=1
+        rm -f ffmpeg_src.tar
+        break
+      fi
+      rm -rf ffmpeg ffmpeg_src.tar
+    done
+  fi
+  if [ -z "$ffmpeg_fetched" ]; then
+    echo "归档下载未通，回退 git 协议拉取 FFmpeg n9.0…"
+    if git clone --depth 1 --branch n9.0 https://github.com/FFmpeg/FFmpeg.git ffmpeg; then
       ffmpeg_fetched=1
-      break
     fi
-    rm -f src.tar.xz
-  done
   fi
   [ -n "$ffmpeg_fetched" ] || { echo "ffmpeg 全源下载失败" >&2; exit 1; }
   # ⚠️ 进程内直调补丁（版本无关；Windows 陷阱 #17）：cmdutils.c 的 prepare_app_arguments
   # 在 _WIN32 下用 GetCommandLineW() 重取宿主命令行——直调拿到的是 zpack.exe 的参数。
   sed -i 's|prepare_app_arguments(&argc, &argv);|/* zpack: 直调禁用 Win32 argv 重取 */|g' \
     ffmpeg/fftools/cmdutils.c
-  cd ffmpeg
-  export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" # mac 陷阱 #1：configure 探测全靠它，必须前置
-  ./configure --prefix="$PREFIX" --target-os=mingw32 --arch=x86_64 \
-    --disable-shared --enable-static --disable-debug --disable-doc --disable-ffplay \
-    --disable-xlib --disable-libxcb \
-    --enable-libjxl --enable-libaom \
-    --enable-gpl --enable-libx264 --enable-libx265 --enable-libmp3lame --enable-libopus --enable-libvpx \
-    --enable-iconv --extra-libs=-liconv \
-    --extra-cflags="-I$PREFIX/include -O2" --extra-ldflags="-L$PREFIX/lib"
-  make -j "$JOBS" && make install
-  # GNU ld 按序解析（Windows 陷阱 #18）：libavcodec 引用 libiconv 须在其后——注入 pc
-  sed -i 's/^Libs: \(.*\)$/Libs: \1 -liconv/' "$PREFIX/lib/pkgconfig/libavcodec.pc"
-  # 陷阱 #33：ffmpeg 9 的 pc 把依赖闭包散装直写 Libs（8.x 走 Requires.private），cgo 的
-  # pkg-config 展开还会重排——jxl 全家顺序失控（JxlGetDefaultCms 必挂）；jxl 符号统一由
-  # merged 兜底库紧跟 -lav* 注入（散装残留无害——多余静态库不报错）
-  for avpc in libavcodec.pc libavformat.pc libavfilter.pc; do
-    if ! grep -q -- "-ljxl_merged" "$PREFIX/lib/pkgconfig/$avpc" 2>/dev/null; then
-      sed -i "s|^Libs: \(.*-lav[a-z]*\)|Libs: \1 -L$PREFIX/lib -ljxl_merged|" "$PREFIX/lib/pkgconfig/$avpc"
-    fi
-  done
-  # fftools 直调库（陷阱 #15/#16：-Dmain 被 _WIN32 的 #undef 取消；C main 入链=randinit
-  # twice 段错误）——治本：正常编译后 objcopy 目标文件层符号改名（主构建树内完成，同配置）
-  gcc -O2 -I. -Ifftools -Wno-error=missing-prototypes -c fftools/ffmpeg.c -o ffmpeg_cli_main.o
-  objcopy --redefine-sym main=zpack_ffmpeg_cli_main ffmpeg_cli_main.o
-  ar rcs libzpack_ffmpeg_cli.a ffmpeg_cli_main.o \
-    $(find fftools -name '*.o' | grep -Ev '/(ffmpeg|ffprobe|ffplay)\.o$')
-  cp libzpack_ffmpeg_cli.a "$PREFIX/lib/"
-  echo "✓ ffmpeg 库族 + 直调库"
-else echo "✓ ffmpeg 库族 + 直调库（缓存跳过）"; fi
-
-# 陷阱 #32：GNU ld 按序解析 + pkg-config 多 pc 展开顺序不可控 → jxl 全家跨库互引
-#（libjxl 引用 libjxl_cms 的 JxlGetDefaultCms）在 cgo 终链必挂——物理合并为单一 .a 消解
-#（mac ld64 两遍扫描无此问题）。合并幂等：产物存在即跳过。
-if [ -f "$PREFIX/lib/libjxl.a" ] && [ ! -f "$PREFIX/lib/libjxl_merged.a" ]; then
-  MERGE_DIR="$(mktemp -d -t zpack-jxl-merge-XXXX)"
-  for jxllib in libjxl libjxl_cms libhwy libbrotlienc libbrotlidec libbrotlicommon; do
-    (cd "$MERGE_DIR" && ar x "$PREFIX/lib/$jxllib.a")
-  done
-  # cmake 系对象后缀是 .obj（非 .o）——两种都收（nullglob：空 glob 不传字面量给 ar）
-  (cd "$MERGE_DIR" && shopt -s nullglob && ar rcs "$PREFIX/lib/libjxl_merged.a" *.obj *.o)
-  rm -rf "$MERGE_DIR"
-  sed -i 's/^Libs: .*$//' "$PREFIX/lib/pkgconfig/libjxl.pc" && \
-    echo "Libs: -L\${libdir} -ljxl_merged -lstdc++ -lm" >> "$PREFIX/lib/pkgconfig/libjxl.pc"
-  sed -i 's/-ljxl /-ljxl_merged /g; s/-ljxl$/-ljxl_merged/' "$PREFIX/lib/pkgconfig/libjxl_threads.pc"
-fi
+  (
+    cd ffmpeg
+    export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" # mac 陷阱 #1：configure 探测全靠它，必须前置
+    ./configure --prefix="$PREFIX" --target-os=mingw32 --arch=x86_64 \
+      --disable-shared --enable-static --disable-debug --disable-doc --disable-ffplay \
+      --disable-xlib --disable-libxcb \
+      --enable-libjxl --enable-libaom \
+      --enable-gpl --enable-libx264 --enable-libx265 --enable-libmp3lame --enable-libopus --enable-libvpx \
+      --enable-iconv --extra-libs=-liconv \
+      --extra-cflags="-I$PREFIX/include -O2" --extra-ldflags="-L$PREFIX/lib"
+    make -j "$JOBS" && make install
+    # GNU ld 按序解析（Windows 陷阱 #18）：libavcodec 引用 libiconv 须在其后——注入 pc
+    sed -i 's/^Libs: \(.*\)$/Libs: \1 -liconv/' "$PREFIX/lib/pkgconfig/libavcodec.pc"
+    # 陷阱 #33：ffmpeg 9 的 pc 把依赖闭包散装直写 Libs（8.x 走 Requires.private）——jxl 符号统一由
+    # merged 兜底库紧跟 -lav* 注入
+    for avpc in libavcodec.pc libavformat.pc libavfilter.pc; do
+      if ! grep -q -- "-ljxl_merged" "$PREFIX/lib/pkgconfig/$avpc" 2>/dev/null; then
+        sed -i "s|^Libs: \(.*-lav[a-z]*\)|Libs: \1 -L$PREFIX/lib -ljxl_merged|" "$PREFIX/lib/pkgconfig/$avpc"
+      fi
+    done
+    # 1) ffmpeg CLI 直调库（陷阱 #15/#16：objcopy 目标文件层符号改名）
+    gcc -O2 -I. -Ifftools -Wno-error=missing-prototypes -c fftools/ffmpeg.c -o ffmpeg_cli_main.o
+    objcopy --redefine-sym main=zpack_ffmpeg_cli_main ffmpeg_cli_main.o
+    rm -f libzpack_ffmpeg_cli.a
+    ar rcs libzpack_ffmpeg_cli.a ffmpeg_cli_main.o \
+      $(find fftools -name '*.o' | grep -Ev '/(ffmpeg|ffprobe|ffplay)\.o$|ffplay_renderer|_zpack\.o$' | sort)
+    cp libzpack_ffmpeg_cli.a "$PREFIX/lib/"
+    # 2) ffprobe CLI 直调库（私有闭包 + objcopy 前缀隔离 + 三条链接与单进程双调冒烟自检）
+    FORCE=1 FFMPEG_SRC="$PWD" bash "$HERE/ffprobe_static.sh"
+  )
+  echo "✓ ffmpeg 库族 + ffmpeg/ffprobe 双直调库"
+else echo "✓ ffmpeg 库族 + ffmpeg/ffprobe 双直调库（缓存跳过）"; fi
 
 # MSYS2 运行库静态钉正（Windows 陷阱 #19）：pc 里 -lXXX 一律替换为 .a 绝对路径——
 # ld 见 .a 即静态链，MSYS2 的 DLL 一律不得进 import 表（铁律 2）。
@@ -252,9 +307,10 @@ for libname in z stdc++ bz2 lzma iconv pthread; do
   STATIC_LIB="$(gcc -print-file-name=lib${libname}.a)"
   [ -f "$STATIC_LIB" ] || continue
   for pcfile in "$PREFIX/lib/pkgconfig/"*.pc; do
+    [ -f "$pcfile" ] || continue
     sed -i "s| -l${libname} | $STATIC_LIB |g; s| -l${libname}$| $STATIC_LIB|g" "$pcfile"
   done
 done
 
-echo "═══ 编码器产线就绪 ═══"
-ls "$PREFIX/lib/"lib{x264,x265,mp3lame,opus,vpx,jxl,aom,avcodec}.a 2>/dev/null | sed 's/^/  /'
+echo "═══ 编码器 + FFmpeg/FFprobe 静态产线就绪 ═══"
+ls "$PREFIX/lib/"lib{x264,x265,mp3lame,opus,vpx,jxl_merged,aom,avcodec,zpack_ffmpeg_cli,zpack_ffprobe_cli}.a | sed 's/^/  /'
