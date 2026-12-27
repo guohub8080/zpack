@@ -8,7 +8,7 @@
 //! - `burn <镜像.iso|目录|文件...>`：一个镜像文件原样刻进去；目录与文件先做成镜像（[`crate::burn::master`]）
 //! - `--temp-dir <目录>`：临时镜像的落点，缺省系统临时目录（镜像与数据一样大，系统盘空间紧时指到别的盘）
 
-use crate::burn::{self, BurnDevice, BurnFlags, BurnMode};
+use crate::burn::{self, BurnConflictPolicy, BurnDevice, BurnFlags, BurnMode};
 use crate::contract::Hooks;
 use crate::contract::Outcome;
 use crate::contract::args;
@@ -29,6 +29,9 @@ const SPEED_RANGE: &str = "--speed 需要正整数（如 8），收到: ";
 
 /// `--mode` 的值不认识
 const MODE_VALUES: &str = "--mode 取值 multi / mastered / live，收到: ";
+
+/// `--on-conflict` 的值不认识
+const CONFLICT_VALUES: &str = "--on-conflict 取值 rename / skip / overwrite / fail，收到: ";
 
 /// `zpack burn devices | burn <镜像.iso|目录|文件...> [--device 0] …`
 pub fn run_burn(command_args: &[String], hooks: &Hooks) -> Outcome {
@@ -112,6 +115,13 @@ fn parse_flags(rest: &[String]) -> Result<(BurnFlags, Option<String>), String> {
                 if let Some(value_text) = value {
                     flags.mode = BurnMode::parse(value_text)
                         .ok_or_else(|| format!("{MODE_VALUES}{value_text}"))?;
+                    arg_idx += 1;
+                }
+            }
+            "--on-conflict" => {
+                if let Some(value_text) = value {
+                    flags.on_conflict = BurnConflictPolicy::parse(value_text)
+                        .ok_or_else(|| format!("{CONFLICT_VALUES}{value_text}"))?;
                     arg_idx += 1;
                 }
             }

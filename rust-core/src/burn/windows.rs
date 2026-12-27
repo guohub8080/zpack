@@ -65,7 +65,9 @@ use windows::Win32::System::Variant::{
 use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows::core::{BSTR, GUID, HRESULT, IUnknown, Interface, PCWSTR, implement};
 
-use super::{AppendJob, BurnDevice, BurnFlags, BurnJob, BurnMode, BurnOutcome, Log};
+use super::{
+    AppendJob, BurnConflictPolicy, BurnDevice, BurnFlags, BurnJob, BurnMode, BurnOutcome, Log,
+};
 use crate::archive::cancel;
 use crate::archive::common::{format_bytes, format_duration_secs, render_progress_bar};
 use crate::contract::help::APP_NAME;
@@ -618,7 +620,7 @@ pub(super) fn burn_append(
 
     // 若待续刻的输入位于 SMB / 网络共享，先将网络输入暂存到本机临时目录，
     // 防止激光烧录途中网络抖动断流废盘，也避免在整个刻录周期内同时占住大量远端 SMB 句柄
-    let staged_inputs = super::staging::stage_append_inputs_if_needed(
+    let staged_inputs = super::staging::stage_data_inputs_if_needed(
         job.inputs,
         supports_large_files,
         ISO_SINGLE_FILE_LIMIT,
@@ -633,8 +635,15 @@ pub(super) fn burn_append(
         &root,
         &staged_inputs.resolved_inputs,
         supports_large_files,
+        job.flags.on_conflict,
         log,
     )?;
+    if added_files == 0 && job.flags.on_conflict == BurnConflictPolicy::Skip {
+        return Err(
+            "待追加的文件在光盘中均已存在（当前策略为「跳过同名文件」），无需重复刻录"
+                .to_string(),
+        );
+    }
 
     if cancel::is_cancel_requested() {
         return Err(cancel::CANCEL_MESSAGE.to_string());
@@ -952,11 +961,12 @@ fn emit_burn_start(
 // ── 向 IMAPI2FS 虚拟根目录添加输入文件 / 目录 ──
 
 /// 把本次要追加的输入按与 `master::build_tree` 一致的规则挂进 `root`：
-/// 单个目录输入展开内容到根；多个输入或单个文件各自以文件名落在根下；遇到原盘已有同名文件自动加 `-2` 后缀，不覆盖旧数据。
+/// 单个目录输入展开内容到根；多个输入或单个文件各自以文件名落在根下；遇到原盘已有同名文件按 `on_conflict` 处理。
 fn add_inputs_to_fsi(
     root: &IFsiDirectoryItem,
     inputs: &[String],
     supports_large_files: bool,
+    on_conflict: BurnConflictPolicy,
     log: &Log,
 ) -> Result<usize, String> {
     let mut added_files = 0usize;
@@ -965,6 +975,7 @@ fn add_inputs_to_fsi(
             root,
             Path::new(&inputs[0]),
             supports_large_files,
+            on_conflict,
             &mut added_files,
             log,
         )?;
@@ -978,16 +989,24 @@ fn add_inputs_to_fsi(
         let source_path = Path::new(input);
         let raw_name = crate::contract::gopath::base(input);
         if source_path.is_dir() {
-            let target_dir = open_or_create_fsi_dir(root, &raw_name, log)?;
-            add_directory_contents_to_fsi(
-                &target_dir,
-                source_path,
-                supports_large_files,
-                &mut added_files,
-                log,
-            )?;
-        } else {
-            add_file_to_fsi(root, source_path, &raw_name, supports_large_files, log)?;
+            if let Some(target_dir) = open_or_create_fsi_dir(root, &raw_name, on_conflict, log)? {
+                add_directory_contents_to_fsi(
+                    &target_dir,
+                    source_path,
+                    supports_large_files,
+                    on_conflict,
+                    &mut added_files,
+                    log,
+                )?;
+            }
+        } else if add_file_to_fsi(
+            root,
+            source_path,
+            &raw_name,
+            supports_large_files,
+            on_conflict,
+            log,
+        )? {
             added_files += 1;
         }
     }
@@ -999,6 +1018,7 @@ fn add_directory_contents_to_fsi(
     target_dir: &IFsiDirectoryItem,
     host_dir: &Path,
     supports_large_files: bool,
+    on_conflict: BurnConflictPolicy,
     added_files: &mut usize,
     log: &Log,
 ) -> Result<(), String> {
@@ -1039,34 +1059,41 @@ fn add_directory_contents_to_fsi(
             )
         })?;
         if metadata.is_dir() {
-            let sub_dir = open_or_create_fsi_dir(target_dir, &entry_name, log)?;
-            add_directory_contents_to_fsi(
-                &sub_dir,
-                &child_path,
-                supports_large_files,
-                added_files,
-                log,
-            )?;
-        } else if metadata.is_file() {
-            add_file_to_fsi(
+            if let Some(sub_dir) =
+                open_or_create_fsi_dir(target_dir, &entry_name, on_conflict, log)?
+            {
+                add_directory_contents_to_fsi(
+                    &sub_dir,
+                    &child_path,
+                    supports_large_files,
+                    on_conflict,
+                    added_files,
+                    log,
+                )?;
+            }
+        } else if metadata.is_file()
+            && add_file_to_fsi(
                 target_dir,
                 &child_path,
                 &entry_name,
                 supports_large_files,
+                on_conflict,
                 log,
-            )?;
+            )?
+        {
             *added_files += 1;
         }
     }
     Ok(())
 }
 
-/// 在 IMAPI2FS 虚拟目录中打开已有同名子目录（合并）或创建新子目录；若同名位置已是文件则自动加 `-2` 后缀
+/// 在 IMAPI2FS 虚拟目录中打开已有同名子目录（合并）或创建新子目录；若同名位置已是文件则按冲突策略处理
 fn open_or_create_fsi_dir(
     parent: &IFsiDirectoryItem,
     raw_name: &str,
+    on_conflict: BurnConflictPolicy,
     log: &Log,
-) -> Result<IFsiDirectoryItem, String> {
+) -> Result<Option<IFsiDirectoryItem>, String> {
     let mut candidate = raw_name.to_string();
     let mut suffix = 2usize;
     loop {
@@ -1075,11 +1102,26 @@ fn open_or_create_fsi_dir(
         match unsafe { parent.get_Item(&bstr_name) } {
             Ok(existing) => {
                 if let Ok(existing_dir) = existing.cast::<IFsiDirectoryItem>() {
-                    return Ok(existing_dir);
+                    return Ok(Some(existing_dir));
                 }
-                // 同名项是个文件：改名避让，不破坏原有文件
-                candidate = format!("{raw_name}-{suffix}");
-                suffix += 1;
+                match on_conflict {
+                    BurnConflictPolicy::Fail => {
+                        return Err(format!(
+                            "光盘中已存在同名文件 `{raw_name}`（与待追加文件夹同名，当前策略为「遇同名报错」），已取消刻录"
+                        ));
+                    }
+                    BurnConflictPolicy::Skip => {
+                        crate::contract::emit_log(
+                            log.as_ref(),
+                            format!("跳过与光盘已有文件同名的目录: {raw_name}"),
+                        );
+                        return Ok(None);
+                    }
+                    BurnConflictPolicy::Rename | BurnConflictPolicy::Overwrite => {
+                        candidate = format!("{raw_name}-{suffix}");
+                        suffix += 1;
+                    }
+                }
             }
             Err(_) => {
                 if candidate != raw_name {
@@ -1089,26 +1131,30 @@ fn open_or_create_fsi_dir(
                     );
                 }
                 // SAFETY: 在父目录下新建子目录
-                unsafe { parent.AddDirectory(&bstr_name) }
-                    .map_err(|err| format_imapi_error(&format!("创建光盘目录 {candidate} 失败"), &err))?;
-                let created = unsafe { parent.get_Item(&bstr_name) }
-                    .map_err(|err| format_imapi_error(&format!("打开光盘目录 {candidate} 失败"), &err))?;
-                return created
+                unsafe { parent.AddDirectory(&bstr_name) }.map_err(|err| {
+                    format_imapi_error(&format!("创建光盘目录 {candidate} 失败"), &err)
+                })?;
+                let created = unsafe { parent.get_Item(&bstr_name) }.map_err(|err| {
+                    format_imapi_error(&format!("打开光盘目录 {candidate} 失败"), &err)
+                })?;
+                let dir_item = created
                     .cast::<IFsiDirectoryItem>()
-                    .map_err(|err| format_imapi_error("转换光盘目录对象失败", &err));
+                    .map_err(|err| format_imapi_error("转换光盘目录对象失败", &err))?;
+                return Ok(Some(dir_item));
             }
         }
     }
 }
 
-/// 把单个主机文件加入 IMAPI2FS 虚拟目录（遇到原盘已有同名项自动加 `-2` 后缀，保护旧数据）
+/// 把单个主机文件加入 IMAPI2FS 虚拟目录（按 `on_conflict` 执行改名、跳过、覆盖入口或报错）
 fn add_file_to_fsi(
     parent: &IFsiDirectoryItem,
     host_path: &Path,
     raw_name: &str,
     supports_large_files: bool,
+    on_conflict: BurnConflictPolicy,
     log: &Log,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let file_size = std::fs::metadata(host_path)
         .map_err(|err| {
             format!(
@@ -1126,26 +1172,63 @@ fn add_file_to_fsi(
         ));
     }
 
-    let extension = crate::contract::gopath::ext(raw_name);
-    let stem = raw_name.strip_suffix(extension).unwrap_or(raw_name);
+    let raw_bstr = BSTR::from(raw_name);
     let mut candidate = raw_name.to_string();
-    let mut suffix = 2usize;
-    // SAFETY: 避让已有同名条目
-    while unsafe { parent.get_Item(&BSTR::from(candidate.as_str())) }.is_ok() {
-        candidate = format!("{stem}-{suffix}{extension}");
-        suffix += 1;
-    }
-    if candidate != raw_name {
-        crate::contract::emit_log(
-            log.as_ref(),
-            format!("光盘已有同名条目，本次追加改名为: {raw_name} -> {candidate}"),
-        );
+    // SAFETY: 检查是否存在同名项
+    if let Ok(existing) = unsafe { parent.get_Item(&raw_bstr) } {
+        let existing_is_dir = existing.cast::<IFsiDirectoryItem>().is_ok();
+        match on_conflict {
+            BurnConflictPolicy::Fail => {
+                let kind_label = if existing_is_dir {
+                    "文件夹"
+                } else {
+                    "文件"
+                };
+                return Err(format!(
+                    "光盘中已存在同名{kind_label} `{raw_name}`（当前策略为「遇同名报错」），已取消刻录"
+                ));
+            }
+            BurnConflictPolicy::Skip => {
+                crate::contract::emit_log(
+                    log.as_ref(),
+                    format!("跳过光盘已有同名条目: {raw_name}"),
+                );
+                return Ok(false);
+            }
+            BurnConflictPolicy::Overwrite if !existing_is_dir => {
+                // SAFETY: 在新区段目录表中移除旧文件指向（原版物理扇区在盘上仍保留）
+                unsafe { parent.Remove(&raw_bstr) }.map_err(|err| {
+                    format_imapi_error(&format!("替换光盘同名文件 {raw_name} 失败"), &err)
+                })?;
+                crate::contract::emit_log(
+                    log.as_ref(),
+                    format!(
+                        "覆盖光盘同名文件目录入口（原版占用的旧物理扇区仍保留）: {raw_name}"
+                    ),
+                );
+            }
+            BurnConflictPolicy::Rename | BurnConflictPolicy::Overwrite => {
+                let extension = crate::contract::gopath::ext(raw_name);
+                let stem = raw_name.strip_suffix(extension).unwrap_or(raw_name);
+                let mut suffix = 2usize;
+                candidate = format!("{stem}-{suffix}{extension}");
+                while unsafe { parent.get_Item(&BSTR::from(candidate.as_str())) }.is_ok() {
+                    suffix += 1;
+                    candidate = format!("{stem}-{suffix}{extension}");
+                }
+                crate::contract::emit_log(
+                    log.as_ref(),
+                    format!("光盘已有同名条目，本次追加改名为: {raw_name} -> {candidate}"),
+                );
+            }
+        }
     }
 
     let stream = open_file_stream(host_path)?;
     // SAFETY: IMAPI2FS 会对 `stream` 增加引用计数并持有到写入完成
     unsafe { parent.AddFile(&BSTR::from(candidate.as_str()), &stream) }
-        .map_err(|err| format_imapi_error(&format!("添加文件 {candidate} 失败"), &err))
+        .map_err(|err| format_imapi_error(&format!("添加文件 {candidate} 失败"), &err))?;
+    Ok(true)
 }
 
 /// 用 Win32 `SHCreateStreamOnFileEx` 打开只读 COM `IStream`

@@ -95,6 +95,41 @@ impl BurnMode {
     }
 }
 
+/// 多区段续刻遇到光盘已有同名文件时的处理策略（同名文件夹始终自动合并子项）
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BurnConflictPolicy {
+    /// 自动改名并存（如 `报告.pdf` -> `报告-2.pdf`，保留原盘旧文件与新文件）
+    #[default]
+    Rename,
+    /// 跳过同名文件（仅刻录光盘里尚不存在的新文件）
+    Skip,
+    /// 在新区段目录表中覆盖同名文件入口（打开光盘看到新版，但旧版占用的物理扇区仍保留、不释放空间）
+    Overwrite,
+    /// 开刻前检测到任何同名文件立即报错中止，不动激光
+    Fail,
+}
+
+impl BurnConflictPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BurnConflictPolicy::Rename => "rename",
+            BurnConflictPolicy::Skip => "skip",
+            BurnConflictPolicy::Overwrite => "overwrite",
+            BurnConflictPolicy::Fail => "fail",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "rename" => Some(BurnConflictPolicy::Rename),
+            "skip" => Some(BurnConflictPolicy::Skip),
+            "overwrite" => Some(BurnConflictPolicy::Overwrite),
+            "fail" => Some(BurnConflictPolicy::Fail),
+            _ => None,
+        }
+    }
+}
+
 /// 刻录旗标
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BurnFlags {
@@ -105,6 +140,8 @@ pub struct BurnFlags {
     /// 卷标；None = 按输入所在目录的名字定
     pub volume_id: Option<String>,
     pub mode: BurnMode,
+    /// 多区段续刻时的同名文件冲突策略
+    pub on_conflict: BurnConflictPolicy,
     /// 烧完封盘（`--close`，或 `--mode mastered`）
     pub close: bool,
     /// 先擦除（RW 介质）
@@ -169,7 +206,7 @@ const BACKEND: Backend = Backend {
     list_devices: linux::list_devices,
     preflight: None,
     burn_image: linux::burn_image,
-    burn_append: None,
+    burn_append: Some(linux::burn_append),
 };
 
 #[cfg(target_os = "windows")]
@@ -196,7 +233,7 @@ struct BurnJob<'a> {
 }
 
 /// 交给平台引擎的一次多区段续刻（把新增文件 / 目录直接追加到可追加光盘的现有会话）
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
 struct AppendJob<'a> {
     inputs: &'a [String],
     volume_id: Option<&'a str>,
@@ -326,7 +363,11 @@ fn burn_with(
                     ),
                 );
             }
-            let image = master_image(inputs, &volume.id, temp_dir, log)?;
+            // 网络共享（SMB / NFS / Linux GVFS FUSE）输入先完整暂存到本机临时目录：
+            // 既防止激光烧录途中网络抖动断流废盘，也规避 GVFS FUSE 虚拟 inode 干扰 hadris 树构建
+            let staged_data =
+                staging::stage_data_inputs_if_needed(inputs, true, u64::MAX, temp_dir, log)?;
+            let image = master_image(&staged_data.resolved_inputs, &volume.id, temp_dir, log)?;
             crate::contract::emit_log(
                 log.as_ref(),
                 format!(
@@ -427,7 +468,12 @@ fn resolve_volume_id(inputs: &[String], flags: &BurnFlags) -> VolumeId {
             crate::contract::gopath::dir(&inputs[0])
         };
         let raw_leaf = crate::contract::gopath::base(&named_dir);
-        let candidate_label = if raw_leaf.is_empty()
+        let gvfs_share = crate::contract::gopath::gvfs_share_name(&named_dir);
+        let candidate_label = if let Some(ref share_label) = gvfs_share
+            && !share_label.is_empty()
+        {
+            share_label.as_str()
+        } else if raw_leaf.is_empty()
             || raw_leaf == "."
             || raw_leaf == "/"
             || raw_leaf == "\\"

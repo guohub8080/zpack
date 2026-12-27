@@ -545,6 +545,14 @@ pub fn unc_share_name(_raw: &str) -> Option<&str> {
     None
 }
 
+/// 若路径本身是 Linux GVFS SMB 共享挂载根目录（如 `/run/user/1000/gvfs/smb-share:server=192.168.1.5,share=财务库`），
+/// 提取干净的共享目录名（如 `财务库`），避免生成光盘卷标或暂存顶层目录名时带入 `smb-share:server=...` 前缀。
+pub fn gvfs_share_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['/', '\\']);
+    let leaf = base(trimmed);
+    parse_gvfs_smb_dir_name(&leaf).map(|(_, share)| share)
+}
+
 /// URL 百分号解码（`%20`、UTF-8 多字节序列等）；遇到非十六进制的 `%` 原样保留字节以免误伤合法文件名
 fn percent_decode_utf8(input: &str) -> Result<String, String> {
     let bytes = input.as_bytes();
@@ -668,7 +676,8 @@ pub fn parse_smb_uri(raw: &str) -> Result<Option<ParsedSmbUri>, String> {
     }))
 }
 
-/// 在已知挂载表 `[(host, share, mount_point)]` 中匹配 `ParsedSmbUri` 并用 `PathBuf::push` 拼接子路径
+/// 在已知挂载表 `[(host, share, mount_point)]` 中匹配 `ParsedSmbUri` 并用 `PathBuf::push` 拼接子路径。
+/// 若主机名因 IP 与 NetBIOS 名称写法不同未精确命中，且当前系统中仅挂载了**唯一一个**同名 `share`，则自动回退至该唯一共享。
 pub fn resolve_smb_against_mounts(
     parsed: &ParsedSmbUri,
     mounts: &[(String, String, PathBuf)],
@@ -683,6 +692,22 @@ pub fn resolve_smb_against_mounts(
             }
             return Some(full);
         }
+    }
+    let mut unique_share_root: Option<&PathBuf> = None;
+    for (_, mounted_share, mount_root) in mounts {
+        if mounted_share.eq_ignore_ascii_case(&parsed.share) {
+            if unique_share_root.is_some() {
+                return None;
+            }
+            unique_share_root = Some(mount_root);
+        }
+    }
+    if let Some(mount_root) = unique_share_root {
+        let mut full = mount_root.clone();
+        for segment in &parsed.segments {
+            full.push(segment);
+        }
+        return Some(full);
     }
     None
 }
@@ -717,7 +742,6 @@ fn parse_mount_source_host_share(source: &str) -> Option<(String, String)> {
 }
 
 /// 解析 Linux GVFS 目录名（如 `smb-share:server=192.168.1.10,share=docs` 或带 `domain=`、`user=`）的 `(host, share)`
-#[cfg(any(target_os = "linux", test))]
 fn parse_gvfs_smb_dir_name(dir_name: &str) -> Option<(String, String)> {
     let body = dir_name.strip_prefix("smb-share:")?;
     let mut server: Option<String> = None;
@@ -830,6 +854,12 @@ pub fn resolve_smb_uri(raw: &str) -> Result<Option<String>, String> {
     {
         let mounts = collect_linux_smb_mounts();
         if let Some(resolved) = resolve_smb_against_mounts(&parsed, &mounts) {
+            return Ok(Some(resolved.to_string_lossy().into_owned()));
+        }
+        // 若系统已装 gio 且 gnome-keyring 保存了凭据，静默无交互激活一次 GVFS 挂载后再查
+        try_noninteractive_gio_mount_smb(&parsed.host, &parsed.share);
+        let refreshed_mounts = collect_linux_smb_mounts();
+        if let Some(resolved) = resolve_smb_against_mounts(&parsed, &refreshed_mounts) {
             return Ok(Some(resolved.to_string_lossy().into_owned()));
         }
         Err(format!(
@@ -1083,23 +1113,45 @@ fn is_macos_network_path(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn try_noninteractive_gio_mount_smb(host: &str, share: &str) {
+    use std::process::{Command, Stdio};
+    let share_uri = format!("smb://{host}/{share}");
+    let _ = Command::new("gio")
+        .args(["mount", &share_uri])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "linux")]
+fn is_gvfs_or_kio_network_str(text: &str) -> bool {
+    text.contains("/gvfs/smb-share:")
+        || text.contains("/gvfs/dav:")
+        || text.contains("/gvfs/davs:")
+        || text.contains("/gvfs/sftp:")
+        || text.contains("/gvfs/ftp:")
+        || text.contains("/gvfs/afp-volume:")
+        || text.contains("/gvfs/nfs:")
+        || (text.contains("/kio-fuse-") && text.contains("/smb/"))
+}
+
+#[cfg(target_os = "linux")]
 fn is_linux_network_path(path: &Path, raw: &str) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if raw.contains("/gvfs/smb-share:")
-        || raw.contains("/gvfs/dav:")
-        || raw.contains("/gvfs/sftp:")
-        || raw.contains("/gvfs/ftp:")
-        || raw.contains("/gvfs/afp-volume:")
-        || raw.contains("/gvfs/nfs:")
-        || (raw.contains("/kio-fuse-") && raw.contains("/smb/"))
-    {
+    if is_gvfs_or_kio_network_str(raw) {
         return true;
     }
     let Some(existing) = nearest_existing_ancestor(path) else {
         return false;
     };
+    if let Ok(canon) = std::fs::canonicalize(&existing)
+        && is_gvfs_or_kio_network_str(&canon.to_string_lossy())
+    {
+        return true;
+    }
     let Ok(c_path) = CString::new(existing.as_os_str().as_bytes()) else {
         return false;
     };

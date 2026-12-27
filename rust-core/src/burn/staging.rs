@@ -1,12 +1,15 @@
 //! 光盘刻录的网络源本机暂存保护：
-//! - 现成镜像（`.iso` / `.img` / `.bin`）位于 SMB / NFS 等网络共享时，先带进度与取消检查流式缓存到
+//! - 现成镜像（`.iso` / `.img` / `.bin`）位于 SMB / NFS / GVFS 等网络共享时，先带进度与取消检查流式缓存到
 //!   本机临时目录，再喂给各平台刻录引擎（IMAPI2 / `hdiutil` / `xorriso`），刻完或失败立即自动删除；
-//! - Windows IMAPI2 多区段续刻（`burn_append`）的输入若含网络共享路径，同样仅把网络路径暂存到本机
-//!   临时子目录（本地输入原位直读不浪费空间），彻底避免刻录途中 Wi-Fi / SMB 抖动触发
-//!   `E_IMAPI_LOSS_OF_STREAMING` 烧废一次性光盘，也避免同时占住成百上千个远端 SMB 文件句柄。
+//! - 全平台数据刻录与多区段续刻（`master_image` / `burn_append`）的输入若含网络共享路径，同样仅把网络路径暂存到
+//!   本机临时子目录（本地输入原位直读不浪费空间），既彻底杜绝刻录途中 Wi-Fi / SMB 抖动断流废盘，
+//!   也一并规避 Linux `fuse.gvfsd-fuse` 虚拟 inode 导致 `hadris` 误判硬链接环以及 `sudo xorriso`（UID 0）
+//!   访问用户私有 GVFS FUSE 挂载点触发 `Permission denied` 的内核限制。
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -27,12 +30,15 @@ const STAGE_PROGRESS_BAR_WIDTH: usize = 30;
 /// 临时目录权限位
 const STAGE_TEMP_DIR_MODE: u32 = 0o755;
 
+/// 暂存普通文件权限位（确保 Linux 下走 `sudo -n xorriso` 时 root 亦可读取）
+#[cfg(unix)]
+const STAGE_TEMP_FILE_MODE: u32 = 0o644;
+
 /// 暂存现成镜像文件名前缀
 const STAGE_IMAGE_PREFIX: &str = "zpack-burn-netimg-";
 
-/// 暂存续刻目录名前缀
-#[cfg(any(target_os = "windows", test))]
-const STAGE_APPEND_DIR_PREFIX: &str = "zpack-burn-netdir-";
+/// 暂存数据刻录/续刻目录名前缀
+const STAGE_DATA_DIR_PREFIX: &str = "zpack-burn-netdir-";
 
 /// 同名规避最大尝试次数
 const STAGE_MAX_ATTEMPTS: u32 = 100;
@@ -55,17 +61,15 @@ impl Drop for StagedImageFile {
     }
 }
 
-/// 本机暂存的多区段续刻输入集合（RAII：离开作用域自动递归删除暂存目录）
-#[cfg(any(target_os = "windows", test))]
+/// 本机暂存的数据刻录 / 多区段续刻输入集合（RAII：离开作用域自动递归删除暂存目录）
 #[derive(Debug)]
-pub(super) struct StagedAppendInputs {
+pub(super) struct StagedDataInputs {
     /// 替换了网络路径后的输入列表（本地输入保持原路径，网络输入指向本机暂存副本且保留原末段名）
     pub(super) resolved_inputs: Vec<String>,
     stage_root: Option<PathBuf>,
 }
 
-#[cfg(any(target_os = "windows", test))]
-impl Drop for StagedAppendInputs {
+impl Drop for StagedDataInputs {
     fn drop(&mut self) {
         if let Some(root) = &self.stage_root {
             let _ = std::fs::remove_dir_all(root);
@@ -134,27 +138,32 @@ pub(super) fn stage_network_image(
         )
     })?;
 
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(
+        guard.path(),
+        std::fs::Permissions::from_mode(STAGE_TEMP_FILE_MODE),
+    );
+
     Ok(guard)
 }
 
-/// 为 Windows IMAPI2 多区段续刻按需暂存网络输入：
+/// 为全平台数据刻录与多区段续刻按需暂存网络输入：
 /// - 若全部输入都在本机磁盘，零拷贝原样返回；
-/// - 若存在网络路径，仅将网络输入拷入 `<temp>/zpack-burn-netdir-<pid>-<n>/slot-<idx>/<原名>`，
-///   同时在开拷前校验单文件 `> 4 GiB` 与光盘 UDF 支持，避免白拷超大文件。
-#[cfg(target_os = "windows")]
-pub(super) fn stage_append_inputs_if_needed(
+/// - 若存在网络路径（SMB / CIFS / NFS / Linux GVFS FUSE），仅将网络输入拷入
+///   `<temp>/zpack-burn-netdir-<pid>-<n>/slot-<idx>/<原名>`，并在开拷前校验单文件 `> 4 GiB` 与光盘 UDF 支持。
+pub(super) fn stage_data_inputs_if_needed(
     inputs: &[String],
     supports_large_files: bool,
     single_file_limit: u64,
     temp_dir: &str,
     log: &Log,
-) -> Result<StagedAppendInputs, String> {
+) -> Result<StagedDataInputs, String> {
     let network_flags: Vec<bool> = inputs
         .iter()
         .map(|item| gopath::is_network_path_str(item))
         .collect();
     if !network_flags.iter().any(|&flag| flag) {
-        return Ok(StagedAppendInputs {
+        return Ok(StagedDataInputs {
             resolved_inputs: inputs.to_vec(),
             stage_root: None,
         });
@@ -169,7 +178,6 @@ pub(super) fn stage_append_inputs_if_needed(
     )
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn stage_selected_inputs(
     inputs: &[String],
     network_flags: &[bool],
@@ -177,7 +185,7 @@ fn stage_selected_inputs(
     single_file_limit: u64,
     temp_dir: &str,
     log: &Log,
-) -> Result<StagedAppendInputs, String> {
+) -> Result<StagedDataInputs, String> {
     // 第一遍扫描统计需要拉取的网络文件总字节，并提前拦截超 4 GiB 且无 UDF 的单文件
     let mut total_bytes: u64 = 0;
     let mut total_files: usize = 0;
@@ -196,7 +204,7 @@ fn stage_selected_inputs(
 
     let base_dir = ensure_temp_base(temp_dir)?;
     let stage_root = create_unique_stage_dir(&base_dir)?;
-    let mut guard = StagedAppendInputs {
+    let mut guard = StagedDataInputs {
         resolved_inputs: Vec::with_capacity(inputs.len()),
         stage_root: Some(stage_root.clone()),
     };
@@ -204,13 +212,13 @@ fn stage_selected_inputs(
     crate::contract::emit_log(
         log.as_ref(),
         format!(
-            "检测到待续刻内容含网络共享文件（共 {} 个文件，{}），先缓存到本机临时目录以防断流废盘…",
+            "检测到待刻录内容含网络共享文件（共 {} 个文件，{}），先缓存到本机临时目录以防断流废盘…",
             total_files,
             format_bytes(total_bytes as i64)
         ),
     );
 
-    let mut tracker = CopyProgressTracker::new("缓存续刻文件中", total_bytes, log);
+    let mut tracker = CopyProgressTracker::new("缓存网络文件中", total_bytes, log);
 
     for (idx, input) in inputs.iter().enumerate() {
         if cancel::is_cancel_requested() {
@@ -228,6 +236,11 @@ fn stage_selected_inputs(
                 gopath::go_io_error_text(&mkdir_err)
             )
         })?;
+        #[cfg(unix)]
+        let _ = std::fs::set_permissions(
+            &slot_dir,
+            std::fs::Permissions::from_mode(STAGE_TEMP_DIR_MODE),
+        );
         let leaf_name = safe_stage_leaf_name(input, idx);
         let staged_target = slot_dir.join(leaf_name);
         let source_path = Path::new(input);
@@ -251,8 +264,12 @@ fn stage_selected_inputs(
     Ok(guard)
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn safe_stage_leaf_name(input: &str, fallback_idx: usize) -> String {
+    if let Some(gvfs_share) = gopath::gvfs_share_name(input)
+        && !gvfs_share.is_empty()
+    {
+        return gvfs_share;
+    }
     let raw_base = gopath::base(input);
     if raw_base.is_empty() || raw_base == "." || raw_base == "/" || raw_base == "\\" {
         if let Some(share_name) = gopath::unc_share_name(input) {
@@ -263,7 +280,6 @@ fn safe_stage_leaf_name(input: &str, fallback_idx: usize) -> String {
     raw_base
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn scan_tree_bytes(
     root: &Path,
     supports_large_files: bool,
@@ -337,7 +353,6 @@ fn scan_tree_bytes(
     Ok(())
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn copy_dir_recursive(
     source_dir: &Path,
     target_dir: &Path,
@@ -350,6 +365,11 @@ fn copy_dir_recursive(
             gopath::go_io_error_text(&mkdir_err)
         )
     })?;
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(
+        target_dir,
+        std::fs::Permissions::from_mode(STAGE_TEMP_DIR_MODE),
+    );
     let entries = std::fs::read_dir(source_dir).map_err(|read_err| {
         format!(
             "读取网络目录失败 {}: {}",
@@ -388,7 +408,6 @@ fn copy_dir_recursive(
     Ok(())
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn copy_single_file(
     source_file: &Path,
     target_file: &Path,
@@ -415,7 +434,13 @@ fn copy_single_file(
             target_file.display(),
             gopath::go_io_error_text(&flush_err)
         )
-    })
+    })?;
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(
+        target_file,
+        std::fs::Permissions::from_mode(STAGE_TEMP_FILE_MODE),
+    );
+    Ok(())
 }
 
 fn create_unique_stage_file(base_dir: &Path, ext: &str) -> Result<(PathBuf, File), String> {
@@ -441,13 +466,19 @@ fn create_unique_stage_file(base_dir: &Path, ext: &str) -> Result<(PathBuf, File
     Err("创建本机缓存镜像失败: 临时文件名均已被占用".to_string())
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn create_unique_stage_dir(base_dir: &Path) -> Result<PathBuf, String> {
     let pid = std::process::id();
     for attempt in 0..STAGE_MAX_ATTEMPTS {
-        let candidate = base_dir.join(format!("{STAGE_APPEND_DIR_PREFIX}{pid}-{attempt}"));
+        let candidate = base_dir.join(format!("{STAGE_DATA_DIR_PREFIX}{pid}-{attempt}"));
         match std::fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => {
+                #[cfg(unix)]
+                let _ = std::fs::set_permissions(
+                    &candidate,
+                    std::fs::Permissions::from_mode(STAGE_TEMP_DIR_MODE),
+                );
+                return Ok(candidate);
+            }
             Err(io_err) if io_err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(io_err) => {
                 return Err(format!(
