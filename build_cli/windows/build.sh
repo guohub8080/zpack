@@ -161,8 +161,8 @@ smoke_full_cli() {
   rm -rf "$smoke_dir"
   mkdir -p "$smoke_dir"
   printf 'zpack windows full static smoke\n' > "$smoke_dir/hello.txt"
-  "$exe" compress "$smoke_dir/hello.txt" -o "$smoke_dir/out.7z" >/dev/null
-  "$exe" test "$smoke_dir/out.7z" >/dev/null
+  "$exe" compress "$smoke_dir/hello.txt" --output "$smoke_dir/out.7z"
+  "$exe" test "$smoke_dir/out.7z"
 
   local ocr_out
   ocr_out="$("$exe" image ocr "$ROOT/gui-tauri/src-tauri/icons/icon.png" --engine builtin)"
@@ -302,10 +302,15 @@ run_installer() {
 }
 EOF
 
+  local bundle_cfg_arg="$bundle_cfg"
+  if command -v cygpath >/dev/null 2>&1; then
+    bundle_cfg_arg="$(cygpath -m "$bundle_cfg")"
+  fi
+
   (
     cd "$ROOT/gui-tauri"
     pnpm install --frozen-lockfile || pnpm install
-    pnpm tauri build --bundles nsis --config ../dev_temp/tauri-windows-bundle.json
+    pnpm tauri build --bundles nsis --config "$bundle_cfg_arg"
   )
 
   local nsis_exe=""
