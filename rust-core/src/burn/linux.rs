@@ -27,8 +27,11 @@ const ISO_SINGLE_FILE_LIMIT: u64 = u32::MAX as u64;
 /// 进度条字符宽度
 const PROGRESS_BAR_WIDTH: usize = 30;
 
-/// Linux sysfs 块设备目录（用于无权限时仍能识别 `/dev/sr*` 物理光驱）
+/// Linux sysfs 块设备目录（用于零子进程识别 `/dev/sr*` 物理光驱及配对 `sg*`）
 const SYS_BLOCK_DIR: &str = "/sys/block";
+
+/// Linux sysfs SCSI 通用字符设备目录（用于由 `/dev/sg*` 反查配对 `/dev/sr*` 块设备）
+const SYS_CLASS_SG_DIR: &str = "/sys/class/scsi_generic";
 
 /// Linux 设备节点目录
 const DEV_DIR: &str = "/dev";
@@ -36,42 +39,95 @@ const DEV_DIR: &str = "/dev";
 /// 没装 xorriso 时的安装引导
 const XORRISO_MISSING: &str = "未找到 xorriso（Linux 刻录引擎）——请安装：sudo apt install xorriso / sudo dnf install xorriso / sudo pacman -S xorriso";
 
-#[derive(Clone, Copy)]
+/// 纯 UDF 光盘（不含 ISO9660 目录树）拒绝混写续刻的提示文案
+const PURE_UDF_APPEND_DENIED: &str = "当前光盘原有内容为纯 UDF 格式（不含 ISO9660 目录树，如 Windows「类似于 U 盘」模式），Linux 无法向纯 UDF 光盘混写续刻（强行写入会导致目录失效变空）；请在 Windows 中继续追加，或换空白盘用 zpack 刻录";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct XorrisoInvokeMode {
     use_sudo: bool,
     use_sg_family: bool,
 }
 
-impl XorrisoInvokeMode {
-    fn encode_selector(self, device_path: &str) -> String {
-        match (self.use_sudo, self.use_sg_family) {
-            (false, false) => device_path.to_owned(),
-            (false, true) => format!("sg:{device_path}"),
-            (true, false) => format!("sudo:{device_path}"),
-            (true, true) => format!("sudo+sg:{device_path}"),
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct XorrisoAccessTarget {
+    mode: XorrisoInvokeMode,
+    dev_node: String,
+}
+
+impl XorrisoAccessTarget {
+    fn encode_selector(&self) -> String {
+        match (self.mode.use_sudo, self.mode.use_sg_family) {
+            (false, false) => format!("sr:{}", self.dev_node),
+            (false, true) => format!("sg:{}", self.dev_node),
+            (true, false) => format!("sudo:{}", self.dev_node),
+            (true, true) => format!("sudo+sg:{}", self.dev_node),
         }
     }
 
-    fn from_selector(selector: &str) -> Option<Self> {
-        if selector.starts_with("sudo+sg:") {
-            Some(Self {
-                use_sudo: true,
-                use_sg_family: true,
-            })
-        } else if selector.starts_with("sudo:") {
-            Some(Self {
-                use_sudo: true,
-                use_sg_family: false,
-            })
-        } else if selector.starts_with("sg:") {
-            Some(Self {
-                use_sudo: false,
-                use_sg_family: true,
-            })
-        } else {
-            None
+    fn decode_selector(selector: &str) -> Option<Self> {
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
+            return None;
         }
+        if let Some(node) = trimmed.strip_prefix("sudo+sg:") {
+            return (!node.is_empty()).then(|| Self {
+                mode: XorrisoInvokeMode {
+                    use_sudo: true,
+                    use_sg_family: true,
+                },
+                dev_node: node.to_owned(),
+            });
+        }
+        if let Some(node) = trimmed.strip_prefix("sudo:") {
+            return (!node.is_empty()).then(|| Self {
+                mode: XorrisoInvokeMode {
+                    use_sudo: true,
+                    use_sg_family: false,
+                },
+                dev_node: node.to_owned(),
+            });
+        }
+        if let Some(node) = trimmed.strip_prefix("sg:") {
+            return (!node.is_empty()).then(|| Self {
+                mode: XorrisoInvokeMode {
+                    use_sudo: false,
+                    use_sg_family: true,
+                },
+                dev_node: node.to_owned(),
+            });
+        }
+        if let Some(node) = trimmed.strip_prefix("sr:") {
+            return (!node.is_empty()).then(|| Self {
+                mode: XorrisoInvokeMode {
+                    use_sudo: false,
+                    use_sg_family: false,
+                },
+                dev_node: node.to_owned(),
+            });
+        }
+        if trimmed.starts_with('/') {
+            let is_sg = Path::new(trimmed)
+                .file_name()
+                .and_then(|os| os.to_str())
+                .is_some_and(is_sg_device_name);
+            return Some(Self {
+                mode: XorrisoInvokeMode {
+                    use_sudo: false,
+                    use_sg_family: is_sg,
+                },
+                dev_node: trimmed.to_owned(),
+            });
+        }
+        None
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SysfsOpticalDrive {
+    block_path: String,
+    sg_path: Option<String>,
+    vendor: String,
+    product: String,
 }
 
 fn build_xorriso_command(
@@ -102,39 +158,272 @@ fn build_xorriso_command(
     }
 }
 
-/// 枚举刻录机：`xorriso -devices` 一行一台，再逐台 `-toc` 问介质（问不到留空，不挡枚举）。
-/// 探测顺序：
-/// 1. 普通权限 `xorriso -devices`；
-/// 2. 普通权限 `xorriso -scsi_dev_family sg -devices`；
-/// 3. 若检测到宿主机存在 `/dev/sr*` 物理光驱且配置了 `install.sh` 的免密 sudoers，则自动走非阻塞 `sudo -n xorriso`；
-/// 4. 若宿主机确实无 `/dev/sr*` 光驱，返回空列表 `Ok([])`（不报错、不刷 Debug 日志）。
+/// 枚举刻录机（sysfs 直查优先，每台物理光驱仅执行 1 次 `xorriso -toc`，对外恒暴露 `/dev/srN` 块设备路径）：
+/// 1. 直接扫描 `/sys/block/sr*` 获取厂商、型号及配对 `/dev/sg*` 节点；若宿主机无任何 `sr*` 光驱，0.1ms 直接返回 `Ok([])`；
+/// 2. 若 `/dev/srN` 已被文件管理器自动挂载（内核块层占 `FMODE_EXCL`），优先走配对 `/dev/sgM` 只读查 `-toc`，彻底省去两次缓慢的全总线 `-devices` 扫描；
+/// 3. 普通权限不足时按需回退 `install.sh` 配置的免密 `sudo -n xorriso`。
 pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
     let Some(xorriso_bin) = program_on_path("xorriso") else {
         return Err(XORRISO_MISSING.to_string());
     };
 
+    let sys_block_path = Path::new(SYS_BLOCK_DIR);
+    let dev_dir_path = Path::new(DEV_DIR);
+    if sys_block_path.is_dir() {
+        let sysfs_drives = discover_sysfs_optical_drives(sys_block_path, dev_dir_path);
+        if sysfs_drives.is_empty() {
+            return Ok(Vec::new());
+        }
+        return probe_sysfs_drives(&xorriso_bin, &sysfs_drives);
+    }
+
+    // 极少数未挂载 `/sys/block` 的特殊容器环境才回退旧式 `xorriso -devices`
+    list_devices_via_xorriso_scan(&xorriso_bin)
+}
+
+fn probe_sysfs_drives(
+    xorriso_bin: &Path,
+    sysfs_drives: &[SysfsOpticalDrive],
+) -> Result<Vec<BurnDevice>, String> {
+    let mounted_sources = read_mounted_device_sources();
+    let mut sudo_checked: Option<bool> = None;
+    let mut devices = Vec::with_capacity(sysfs_drives.len());
+    let mut denied_labels = Vec::new();
+
+    for drive in sysfs_drives {
+        let is_mounted = mounted_sources.iter().any(|src| src == &drive.block_path);
+        let sr_rw = has_device_rw_permission(&drive.block_path);
+        let sg_rw = drive
+            .sg_path
+            .as_deref()
+            .is_some_and(has_device_rw_permission);
+
+        let mut candidates = build_direct_access_candidates(drive, is_mounted, sr_rw, sg_rw);
+        if candidates.is_empty() {
+            let can_sudo =
+                *sudo_checked.get_or_insert_with(|| can_run_noninteractive_sudo_xorriso(xorriso_bin));
+            if can_sudo {
+                candidates = build_sudo_access_candidates(drive, is_mounted);
+            }
+        }
+
+        let mut probed_device: Option<BurnDevice> = None;
+        for candidate in &candidates {
+            if let Some(toc_text) = run_xorriso_toc(xorriso_bin, candidate) {
+                probed_device = Some(build_burn_device_from_toc(
+                    devices.len(),
+                    drive,
+                    candidate,
+                    &toc_text,
+                ));
+                break;
+            }
+        }
+
+        // 若普通权限节点因挂载锁等原因未能打开，最后尝试一次免密 sudo 兜底
+        if probed_device.is_none() && !candidates.iter().any(|c| c.mode.use_sudo) {
+            let can_sudo =
+                *sudo_checked.get_or_insert_with(|| can_run_noninteractive_sudo_xorriso(xorriso_bin));
+            if can_sudo {
+                for candidate in &build_sudo_access_candidates(drive, is_mounted) {
+                    if let Some(toc_text) = run_xorriso_toc(xorriso_bin, candidate) {
+                        probed_device = Some(build_burn_device_from_toc(
+                            devices.len(),
+                            drive,
+                            candidate,
+                            &toc_text,
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(dev) = probed_device {
+            devices.push(dev);
+        } else {
+            denied_labels.push(format_sysfs_drive_label(drive));
+        }
+    }
+
+    if devices.is_empty() && !denied_labels.is_empty() {
+        return Err(format_permission_denied_drives(&denied_labels));
+    }
+    Ok(devices)
+}
+
+fn build_direct_access_candidates(
+    drive: &SysfsOpticalDrive,
+    is_mounted: bool,
+    sr_rw: bool,
+    sg_rw: bool,
+) -> Vec<XorrisoAccessTarget> {
+    let mut out = Vec::with_capacity(2);
+    let sr_target = sr_rw.then(|| XorrisoAccessTarget {
+        mode: XorrisoInvokeMode {
+            use_sudo: false,
+            use_sg_family: false,
+        },
+        dev_node: drive.block_path.clone(),
+    });
+    let sg_target = sg_rw
+        .then_some(drive.sg_path.as_ref())
+        .flatten()
+        .map(|sg| XorrisoAccessTarget {
+            mode: XorrisoInvokeMode {
+                use_sudo: false,
+                use_sg_family: true,
+            },
+            dev_node: sg.clone(),
+        });
+
+    if is_mounted {
+        if let Some(sg) = sg_target {
+            out.push(sg);
+        }
+        if let Some(sr) = sr_target {
+            out.push(sr);
+        }
+    } else {
+        if let Some(sr) = sr_target {
+            out.push(sr);
+        }
+        if let Some(sg) = sg_target {
+            out.push(sg);
+        }
+    }
+    out
+}
+
+fn build_sudo_access_candidates(
+    drive: &SysfsOpticalDrive,
+    is_mounted: bool,
+) -> Vec<XorrisoAccessTarget> {
+    let mut out = Vec::with_capacity(2);
+    let sr_target = XorrisoAccessTarget {
+        mode: XorrisoInvokeMode {
+            use_sudo: true,
+            use_sg_family: false,
+        },
+        dev_node: drive.block_path.clone(),
+    };
+    let sg_target = drive.sg_path.as_ref().map(|sg| XorrisoAccessTarget {
+        mode: XorrisoInvokeMode {
+            use_sudo: true,
+            use_sg_family: true,
+        },
+        dev_node: sg.clone(),
+    });
+
+    if is_mounted {
+        if let Some(sg) = sg_target {
+            out.push(sg);
+        }
+        out.push(sr_target);
+    } else {
+        out.push(sr_target);
+        if let Some(sg) = sg_target {
+            out.push(sg);
+        }
+    }
+    out
+}
+
+fn run_xorriso_toc(xorriso_bin: &Path, target: &XorrisoAccessTarget) -> Option<String> {
+    let toc_args = vec![
+        "-abort_on".to_owned(),
+        "NEVER".to_owned(),
+        "-dev".to_owned(),
+        target.dev_node.clone(),
+        "-toc".to_owned(),
+    ];
+    let (mut toc_cmd, _) = build_xorriso_command(xorriso_bin, target.mode, &toc_args);
+    let output = run_with_lines(&mut toc_cmd, "xorriso", None, |_| {}).ok()?;
+    let combined = combined_output_text(&output);
+    if combined.contains("Drive current:")
+        && !combined.contains("Failed to open device")
+        && !combined.contains("Permission denied")
+        && !combined.contains("Device or resource busy")
+    {
+        Some(combined)
+    } else {
+        None
+    }
+}
+
+fn build_burn_device_from_toc(
+    index: usize,
+    drive: &SysfsOpticalDrive,
+    target: &XorrisoAccessTarget,
+    toc_text: &str,
+) -> BurnDevice {
+    let (fallback_vendor, fallback_product) = parse_drive_vendor_product_from_toc(toc_text);
+    let mut device = BurnDevice {
+        index,
+        selector: target.encode_selector(),
+        path: drive.block_path.clone(),
+        vendor: if drive.vendor.is_empty() {
+            fallback_vendor
+        } else {
+            drive.vendor.clone()
+        },
+        product: if drive.product.is_empty() {
+            fallback_product
+        } else {
+            drive.product.clone()
+        },
+        media: String::new(),
+        status: String::new(),
+        total_bytes: None,
+        used_bytes: None,
+        free_bytes: None,
+    };
+    apply_media_lines(&mut device, toc_text);
+    device
+}
+
+fn parse_drive_vendor_product_from_toc(toc_text: &str) -> (String, String) {
+    for line in toc_text.lines() {
+        let Some(rest) = toc_field(line, "Drive type") else {
+            continue;
+        };
+        if let Some((_, after_vendor)) = rest.split_once("vendor")
+            && let Some((vendor, tail)) = quoted(after_vendor.trim_start())
+        {
+            let product = tail
+                .split_once("product")
+                .and_then(|(_, after_prod)| quoted(after_prod.trim_start()))
+                .map(|(prod, _)| prod)
+                .unwrap_or_default();
+            return (vendor.trim().to_owned(), product.trim().to_owned());
+        }
+    }
+    (String::new(), String::new())
+}
+
+fn list_devices_via_xorriso_scan(xorriso_bin: &Path) -> Result<Vec<BurnDevice>, String> {
     let primary_mode = XorrisoInvokeMode {
         use_sudo: false,
         use_sg_family: false,
     };
-    let (mut command, _) = build_xorriso_command(&xorriso_bin, primary_mode, &["-devices".to_owned()]);
+    let (mut command, _) =
+        build_xorriso_command(xorriso_bin, primary_mode, &["-devices".to_owned()]);
     let output = run_with_lines(&mut command, "xorriso", None, |_| {})
         .map_err(|reason| format!("xorriso -devices 失败: {reason}"))?;
-    let mut combined = combined_output_text(&output);
-    let mut devices = collect_devices_from_output(&xorriso_bin, &combined, primary_mode);
+    let combined = combined_output_text(&output);
+    let mut devices = collect_devices_from_output(xorriso_bin, &combined, primary_mode);
 
     if devices.is_empty() && (is_no_drives_found(&combined) || output.exit_code == 0) {
         let sg_mode = XorrisoInvokeMode {
             use_sudo: false,
             use_sg_family: true,
         };
-        let (mut sg_cmd, _) = build_xorriso_command(&xorriso_bin, sg_mode, &["-devices".to_owned()]);
+        let (mut sg_cmd, _) = build_xorriso_command(xorriso_bin, sg_mode, &["-devices".to_owned()]);
         if let Ok(sg_output) = run_with_lines(&mut sg_cmd, "xorriso", None, |_| {}) {
             let sg_combined = combined_output_text(&sg_output);
-            let sg_devices = collect_devices_from_output(&xorriso_bin, &sg_combined, sg_mode);
+            let sg_devices = collect_devices_from_output(xorriso_bin, &sg_combined, sg_mode);
             if !sg_devices.is_empty() {
                 devices = sg_devices;
-                combined = sg_combined;
             }
         }
     }
@@ -142,38 +431,10 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
     if !devices.is_empty() {
         return Ok(devices);
     }
-
-    let detected_hw = discover_optical_block_devices(Path::new(SYS_BLOCK_DIR), Path::new(DEV_DIR));
-    if !detected_hw.is_empty() && can_run_noninteractive_sudo_xorriso(&xorriso_bin) {
-        for sudo_sg in [false, true] {
-            let sudo_mode = XorrisoInvokeMode {
-                use_sudo: true,
-                use_sg_family: sudo_sg,
-            };
-            let (mut sudo_cmd, _) =
-                build_xorriso_command(&xorriso_bin, sudo_mode, &["-devices".to_owned()]);
-            if let Ok(sudo_output) = run_with_lines(&mut sudo_cmd, "xorriso", None, |_| {}) {
-                let sudo_combined = combined_output_text(&sudo_output);
-                let sudo_devices =
-                    collect_devices_from_output(&xorriso_bin, &sudo_combined, sudo_mode);
-                if !sudo_devices.is_empty() {
-                    return Ok(sudo_devices);
-                }
-            }
-        }
-    }
-
     if is_no_drives_found(&combined) || output.exit_code == 0 {
-        if detected_hw.is_empty() {
-            return Ok(Vec::new());
-        }
-        return Err(format_permission_denied_drives(&detected_hw));
+        return Ok(Vec::new());
     }
-
-    Err(format!(
-        "xorriso -devices 失败: {}",
-        failure_reason(&output)
-    ))
+    Err(format!("xorriso -devices 失败: {}", failure_reason(&output)))
 }
 
 fn can_run_noninteractive_sudo_xorriso(xorriso_bin: &Path) -> bool {
@@ -198,13 +459,18 @@ fn collect_devices_from_output(
 ) -> Vec<BurnDevice> {
     let mut devices = Vec::new();
     for line in combined.lines() {
-        let Some((path, vendor, product)) = parse_device_line(line) else {
+        let Some((raw_path, vendor, product)) = parse_device_line(line) else {
             continue;
         };
+        let target = XorrisoAccessTarget {
+            mode,
+            dev_node: raw_path.clone(),
+        };
+        let canonical_block = resolve_block_device_for_optical(&raw_path);
         let mut device = BurnDevice {
             index: devices.len(),
-            selector: mode.encode_selector(&path),
-            path,
+            selector: target.encode_selector(),
+            path: canonical_block,
             vendor,
             product,
             media: String::new(),
@@ -213,14 +479,8 @@ fn collect_devices_from_output(
             used_bytes: None,
             free_bytes: None,
         };
-        let toc_args = vec![
-            "-dev".to_owned(),
-            device.path.clone(),
-            "-toc".to_owned(),
-        ];
-        let (mut toc_cmd, _) = build_xorriso_command(xorriso_bin, mode, &toc_args);
-        if let Ok(toc_output) = run_with_lines(&mut toc_cmd, "xorriso", None, |_| {}) {
-            apply_media_lines(&mut device, &combined_output_text(&toc_output));
+        if let Some(toc_text) = run_xorriso_toc(xorriso_bin, &target) {
+            apply_media_lines(&mut device, &toc_text);
         }
         devices.push(device);
     }
@@ -244,8 +504,8 @@ fn is_no_drives_found(combined: &str) -> bool {
     combined.contains("No drives found")
 }
 
-/// 扫描 `/sys/block/sr*` 与 `/dev/sr*` 识别宿主机物理光驱（不要求对 `/dev/sr*` 具备写权限）
-fn discover_optical_block_devices(sys_block_dir: &Path, dev_dir: &Path) -> Vec<String> {
+/// 扫描 `/sys/block/sr*` 识别宿主机物理光驱及其配对 `/dev/sg*` 节点（全程微秒级纯文件属性读取，不要求写权限）
+fn discover_sysfs_optical_drives(sys_block_dir: &Path, dev_dir: &Path) -> Vec<SysfsOpticalDrive> {
     let mut names: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(sys_block_dir) {
         for entry in entries.flatten() {
@@ -272,30 +532,136 @@ fn discover_optical_block_devices(sys_block_dir: &Path, dev_dir: &Path) -> Vec<S
 
     names
         .into_iter()
-        .map(|name| {
-            let dev_path = dev_dir.join(&name);
+        .filter_map(|name| {
+            let block_node = dev_dir.join(&name);
+            if !block_node.exists() {
+                return None;
+            }
             let device_meta_dir = sys_block_dir.join(&name).join("device");
             let vendor = fs::read_to_string(device_meta_dir.join("vendor"))
                 .ok()
                 .map(|raw| raw.trim().to_owned())
                 .unwrap_or_default();
-            let model = fs::read_to_string(device_meta_dir.join("model"))
+            let product = fs::read_to_string(device_meta_dir.join("model"))
                 .ok()
                 .map(|raw| raw.trim().to_owned())
                 .unwrap_or_default();
-            let label = format!("{vendor} {model}").trim().to_owned();
-            if label.is_empty() {
-                dev_path.display().to_string()
-            } else {
-                format!("{}（{label}）", dev_path.display())
-            }
+            let sg_path = find_paired_sg_node(&device_meta_dir, dev_dir);
+            Some(SysfsOpticalDrive {
+                block_path: block_node.to_string_lossy().into_owned(),
+                sg_path,
+                vendor,
+                product,
+            })
         })
         .collect()
+}
+
+fn find_paired_sg_node(device_meta_dir: &Path, dev_dir: &Path) -> Option<String> {
+    if let Ok(entries) = fs::read_dir(device_meta_dir.join("scsi_generic")) {
+        let mut sg_names: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter(|name| is_sg_device_name(name))
+            .collect();
+        sg_names.sort();
+        for sg_name in sg_names {
+            let candidate = dev_dir.join(&sg_name);
+            if candidate.exists() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Ok(link_target) = fs::read_link(device_meta_dir.join("generic"))
+        && let Some(sg_name) = link_target.file_name().and_then(|os| os.to_str())
+        && is_sg_device_name(sg_name)
+    {
+        let candidate = dev_dir.join(sg_name);
+        if candidate.exists() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// 若传入的是 `/dev/sgM`，反查 `/sys/class/scsi_generic/sgM/device/block/srN` 归一为 `/dev/srN`
+fn resolve_block_device_for_optical(device_path: &str) -> String {
+    let Some(leaf) = Path::new(device_path).file_name().and_then(|os| os.to_str()) else {
+        return device_path.to_owned();
+    };
+    if !is_sg_device_name(leaf) {
+        return device_path.to_owned();
+    }
+    let block_dir = Path::new(SYS_CLASS_SG_DIR)
+        .join(leaf)
+        .join("device")
+        .join("block");
+    if let Ok(entries) = fs::read_dir(block_dir) {
+        for entry in entries.flatten() {
+            if let Some(sr_name) = entry.file_name().to_str()
+                && is_sr_device_name(sr_name)
+            {
+                let sr_path = Path::new(DEV_DIR).join(sr_name);
+                if sr_path.exists() {
+                    return sr_path.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    device_path.to_owned()
+}
+
+fn format_sysfs_drive_label(drive: &SysfsOpticalDrive) -> String {
+    let label = format!("{} {}", drive.vendor, drive.product).trim().to_owned();
+    if label.is_empty() {
+        drive.block_path.clone()
+    } else {
+        format!("{}（{label}）", drive.block_path)
+    }
 }
 
 fn is_sr_device_name(name: &str) -> bool {
     name.strip_prefix("sr")
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_sg_device_name(name: &str) -> bool {
+    name.strip_prefix("sg")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn has_device_rw_permission(device_path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let Ok(c_path) = CString::new(Path::new(device_path).as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` 以 NUL 结尾；`libc::access` 仅向内核查询 R_OK|W_OK 权限位及 udev ACL，不打开设备亦不触发光驱旋转
+        unsafe { libc::access(c_path.as_ptr(), libc::R_OK | libc::W_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(device_path)
+            .is_ok()
+    }
+}
+
+fn read_mounted_device_sources() -> Vec<String> {
+    let Ok(proc_mounts) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    proc_mounts
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|src| src.starts_with("/dev/"))
+        .map(str::to_owned)
+        .collect()
 }
 
 fn format_permission_denied_drives(hardware_drives: &[String]) -> String {
@@ -305,34 +671,50 @@ fn format_permission_denied_drives(hardware_drives: &[String]) -> String {
     )
 }
 
-/// 刻录前尝试通过 `udisksctl` 安全卸载被桌面文件管理器（如麒麟 Peony）自动挂载的光盘卷，避免 `/dev/sr*` 报 busy
+/// 刻录前若目标 `/dev/sr*` 正被桌面文件管理器（如麒麟 Peony）自动挂载，先通过 `udisksctl` 安全卸载，避免 `/dev/sr*` 报 busy
 fn try_unmount_automounted_disc(device_path: &str) {
-    if device_path.is_empty() || program_on_path("udisksctl").is_none() {
+    if device_path.is_empty() {
+        return;
+    }
+    let block_path = resolve_block_device_for_optical(device_path);
+    let mounted = read_mounted_device_sources();
+    if !mounted.iter().any(|src| src == &block_path) {
+        return;
+    }
+    if program_on_path("udisksctl").is_none() {
         return;
     }
     let mut cmd = Command::new("udisksctl");
-    cmd.args(["unmount", "-b", device_path, "--no-user-interaction"]);
+    cmd.args(["unmount", "-b", &block_path, "--no-user-interaction"]);
     let _ = run_with_lines(&mut cmd, "udisksctl", None, |_| {});
 }
 
-fn resolve_burn_invoke_mode(
+fn resolve_burn_access_target(
     xorriso_bin: &Path,
     device_path: &str,
     selector: &str,
-) -> XorrisoInvokeMode {
-    if let Some(decoded) = XorrisoInvokeMode::from_selector(selector) {
+) -> XorrisoAccessTarget {
+    if let Some(decoded) = XorrisoAccessTarget::decode_selector(selector) {
         return decoded;
     }
-    let direct_rw_denied = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(device_path)
-        .err()
-        .is_some_and(|err| err.kind() == ErrorKind::PermissionDenied);
+    let direct_rw_denied = !has_device_rw_permission(device_path)
+        && OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(device_path)
+            .err()
+            .is_some_and(|err| err.kind() == ErrorKind::PermissionDenied);
     let use_sudo = direct_rw_denied && can_run_noninteractive_sudo_xorriso(xorriso_bin);
-    XorrisoInvokeMode {
-        use_sudo,
-        use_sg_family: false,
+    let is_sg = Path::new(device_path)
+        .file_name()
+        .and_then(|os| os.to_str())
+        .is_some_and(is_sg_device_name);
+    XorrisoAccessTarget {
+        mode: XorrisoInvokeMode {
+            use_sudo,
+            use_sg_family: is_sg,
+        },
+        dev_node: device_path.to_owned(),
     }
 }
 
@@ -356,13 +738,13 @@ pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
     };
 
     try_unmount_automounted_disc(&device_path);
-    let invoke_mode = resolve_burn_invoke_mode(&xorriso_bin, &device_path, &selector);
+    let target = resolve_burn_access_target(&xorriso_bin, &device_path, &selector);
 
     let mut tail_args = vec![
         "-as".to_string(),
         "cdrecord".to_string(),
         "-v".to_string(),
-        format!("dev={device_path}"),
+        format!("dev={}", target.dev_node),
     ];
     if job.flags.speed > 0 {
         tail_args.push(format!("speed={}", job.flags.speed));
@@ -379,7 +761,7 @@ pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
     }
     tail_args.push(job.image_path.to_string_lossy().into_owned());
 
-    let (mut command, logged_args) = build_xorriso_command(&xorriso_bin, invoke_mode, &tail_args);
+    let (mut command, logged_args) = build_xorriso_command(&xorriso_bin, target.mode, &tail_args);
     let output = run_logged(&mut command, &logged_args, log)?;
     if output.exit_code != 0 {
         return Err(format!("xorriso 刻录失败: {}", failure_reason(&output)));
@@ -398,6 +780,7 @@ struct ExistingIsoNode {
 struct ExistingDiscProbe {
     status: String,
     free_bytes: Option<u64>,
+    no_iso9660_image: bool,
     existing_files: usize,
     existing_dirs: usize,
     nodes: BTreeMap<String, ExistingIsoNode>,
@@ -446,9 +829,9 @@ pub(super) fn burn_append(
     };
 
     try_unmount_automounted_disc(&device_path);
-    let invoke_mode = resolve_burn_invoke_mode(&xorriso_bin, &device_path, &selector);
+    let target = resolve_burn_access_target(&xorriso_bin, &device_path, &selector);
 
-    let probe = probe_existing_disc_tree(&xorriso_bin, &device_path, invoke_mode)?;
+    let probe = probe_existing_disc_tree(&xorriso_bin, &target.dev_node, target.mode)?;
     if probe.status == "blank" {
         return Ok(None);
     }
@@ -457,6 +840,9 @@ pub(super) fn burn_append(
     }
     if probe.status == "full" {
         return Err("这张光盘已封盘定稿，无法继续写入；请更换空白或可追加光盘".to_string());
+    }
+    if probe.no_iso9660_image {
+        return Err(PURE_UDF_APPEND_DENIED.to_string());
     }
 
     // 先将网络共享（SMB / Linux GVFS FUSE）输入缓存到本机 0755/0644 临时目录，
@@ -496,7 +882,7 @@ pub(super) fn burn_append(
     let should_close = job.flags.close || job.flags.mode == BurnMode::Mastered;
     let mut tail_args = vec![
         "-dev".to_string(),
-        device_path.clone(),
+        target.dev_node.clone(),
         "-joliet".to_string(),
         "on".to_string(),
         "-rockridge".to_string(),
@@ -556,7 +942,7 @@ pub(super) fn burn_append(
         ),
     );
 
-    let (mut command, logged_args) = build_xorriso_command(&xorriso_bin, invoke_mode, &tail_args);
+    let (mut command, logged_args) = build_xorriso_command(&xorriso_bin, target.mode, &tail_args);
     let output = run_logged(&mut command, &logged_args, log)?;
     if output.exit_code != 0 {
         return Err(format!("xorriso 续刻失败: {}", failure_reason(&output)));
@@ -662,9 +1048,11 @@ fn parse_existing_disc_probe(combined: &str) -> ExistingDiscProbe {
     }
 
     apply_media_lines(&mut temp_dev, &cleaned_toc);
+    let no_iso9660_image = cleaned_toc.contains("No ISO 9660 image");
     ExistingDiscProbe {
         status: temp_dev.status,
         free_bytes: temp_dev.free_bytes,
+        no_iso9660_image,
         existing_files,
         existing_dirs,
         nodes,
@@ -1379,9 +1767,35 @@ R:1: drwxr-xr-x    1 0        0               0 Dec 27 13:47 '/照片 2026'\n\
 R:1: -rw-r--r--    1 0        0              13 Dec 27 13:47 '/照片 2026/图1.jpg'\n";
         let probe = parse_existing_disc_probe(sample);
         assert_eq!(probe.status, "appendable");
+        assert!(!probe.no_iso9660_image);
         assert_eq!(probe.existing_files, 2);
         assert_eq!(probe.existing_dirs, 1);
         assert_eq!(probe.free_bytes, Some(100_000 * DISC_SECTOR_BYTES));
+
+        let pure_udf_sample = "\
+M:1: xorriso : NOTE : Loading ISO image tree from LBA 0\n\
+M:1: libisoburn: WARNING : No ISO 9660 image at LBA 0. Creating blank image.\n\
+I:1: Media current: DVD-R sequential recording\n\
+I:1: Media status : is written , is appendable\n\
+I:1: Media summary: 1 session, 65264 data blocks,  127m data, 4305m free\n\
+I:1: Volume id    : 'ISOIMAGE'\n\
+R:1: drwxr-xr-x    1 0        0               0 Dec 27 22:30 '/'\n";
+        let udf_probe = parse_existing_disc_probe(pure_udf_sample);
+        assert_eq!(udf_probe.status, "appendable");
+        assert!(udf_probe.no_iso9660_image);
+        assert_eq!(udf_probe.existing_files, 0);
+
+        let sg_target = XorrisoAccessTarget {
+            mode: XorrisoInvokeMode {
+                use_sudo: false,
+                use_sg_family: true,
+            },
+            dev_node: "/dev/sg1".to_owned(),
+        };
+        assert_eq!(
+            XorrisoAccessTarget::decode_selector(&sg_target.encode_selector()),
+            Some(sg_target)
+        );
 
         let scratch =
             std::env::temp_dir().join(format!("zpack-linux-append-plan-{}", std::process::id()));
