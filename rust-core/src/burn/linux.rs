@@ -6,16 +6,27 @@
 //! 这一段没有在真机上跑过（开发机是 mac，也没有光驱）：输出格式照 xorriso 的文档与 Go 版的正则移植，
 //! 解析函数有单测（喂的是 xorriso 实际输出的样子）。
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
 use super::{BurnDevice, BurnJob, DISC_SECTOR_BYTES, Log};
 use crate::process::{RunOutput, run_with_lines};
 
+/// Linux sysfs 块设备目录（用于无权限时仍能识别 `/dev/sr*` 物理光驱）
+const SYS_BLOCK_DIR: &str = "/sys/block";
+
+/// Linux 设备节点目录
+const DEV_DIR: &str = "/dev";
+
 /// 没装 xorriso 时的安装引导
 const XORRISO_MISSING: &str = "未找到 xorriso（Linux 刻录引擎）——请安装：sudo apt install xorriso / sudo dnf install xorriso / sudo pacman -S xorriso";
 
-/// 枚举刻录机：`xorriso -devices` 一行一台，再逐台 `-toc` 问介质（问不到留空，不挡枚举）
+/// 枚举刻录机：`xorriso -devices` 一行一台，再逐台 `-toc` 问介质（问不到留空，不挡枚举）。
+/// 当无任何可访问光驱时，`xorriso -devices` 会返回退出码 32 与 `No drives found`：
+/// - 若宿主机确实没有 `/dev/sr*` 物理光驱，按 macOS/Windows 一致约定返回空列表 `Ok([])`，不报错也不刷 Debug 日志；
+/// - 若存在 `/dev/sr*` 但被权限或麒麟 `kysec` 设备管控拦住，则返回带设备节点与放行命令的中文引导。
 pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
     if program_on_path("xorriso").is_none() {
         return Err(XORRISO_MISSING.to_string());
@@ -24,14 +35,44 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
     command.arg("-devices");
     let output = run_with_lines(&mut command, "xorriso", None, |_| {})
         .map_err(|reason| format!("xorriso -devices 失败: {reason}"))?;
-    if output.exit_code != 0 {
-        return Err(format!(
-            "xorriso -devices 失败: {}",
-            failure_reason(&output)
-        ));
+    let mut combined = combined_output_text(&output);
+    let mut devices = collect_devices_from_output(&combined, false);
+
+    // 部分 Linux / 麒麟机型默认 `sr` 驱动探测不到或被挂载占用，自动尝试 SCSI generic (`sg`) 设备族再扫一次
+    if devices.is_empty() && (is_no_drives_found(&combined) || output.exit_code == 0) {
+        let mut sg_command = Command::new("xorriso");
+        sg_command.args(["-scsi_dev_family", "sg", "-devices"]);
+        if let Ok(sg_output) = run_with_lines(&mut sg_command, "xorriso", None, |_| {}) {
+            let sg_combined = combined_output_text(&sg_output);
+            let sg_devices = collect_devices_from_output(&sg_combined, true);
+            if !sg_devices.is_empty() {
+                devices = sg_devices;
+                combined = sg_combined;
+            }
+        }
     }
+
+    if !devices.is_empty() {
+        return Ok(devices);
+    }
+
+    if is_no_drives_found(&combined) || output.exit_code == 0 {
+        let detected_hw = discover_optical_block_devices(Path::new(SYS_BLOCK_DIR), Path::new(DEV_DIR));
+        if detected_hw.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(format_permission_denied_drives(&detected_hw));
+    }
+
+    Err(format!(
+        "xorriso -devices 失败: {}",
+        failure_reason(&output)
+    ))
+}
+
+fn collect_devices_from_output(combined: &str, use_sg_family: bool) -> Vec<BurnDevice> {
     let mut devices = Vec::new();
-    for line in output.stdout_text().lines() {
+    for line in combined.lines() {
         let Some((path, vendor, product)) = parse_device_line(line) else {
             continue;
         };
@@ -48,13 +89,94 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
             free_bytes: None,
         };
         let mut toc = Command::new("xorriso");
+        if use_sg_family {
+            toc.args(["-scsi_dev_family", "sg"]);
+        }
         toc.args(["-dev", &device.path, "-toc"]);
         if let Ok(toc_output) = run_with_lines(&mut toc, "xorriso", None, |_| {}) {
-            apply_media_lines(&mut device, &toc_output.stdout_text());
+            apply_media_lines(&mut device, &combined_output_text(&toc_output));
         }
         devices.push(device);
     }
-    Ok(devices)
+    devices
+}
+
+/// 合并 stdout 与 stderr（xorriso 会把设备信息与 `-toc` 的 `Media current`/`Media status`/`Media blocks` 分散输出在两个流）
+fn combined_output_text(output: &RunOutput) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.stderr.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+    }
+    text
+}
+
+/// 判断 `xorriso -devices` 输出是否表示「未发现可读写光驱」
+fn is_no_drives_found(combined: &str) -> bool {
+    combined.contains("No drives found")
+}
+
+/// 扫描 `/sys/block/sr*` 与 `/dev/sr*` 识别宿主机物理光驱（不要求对 `/dev/sr*` 具备写权限）
+fn discover_optical_block_devices(sys_block_dir: &Path, dev_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(sys_block_dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && is_sr_device_name(name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    if names.is_empty()
+        && let Ok(entries) = fs::read_dir(dev_dir)
+    {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && is_sr_device_name(name)
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names.sort();
+    names.dedup();
+
+    names
+        .into_iter()
+        .map(|name| {
+            let dev_path = dev_dir.join(&name);
+            let device_meta_dir = sys_block_dir.join(&name).join("device");
+            let vendor = fs::read_to_string(device_meta_dir.join("vendor"))
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .unwrap_or_default();
+            let model = fs::read_to_string(device_meta_dir.join("model"))
+                .ok()
+                .map(|raw| raw.trim().to_owned())
+                .unwrap_or_default();
+            let label = format!("{vendor} {model}").trim().to_owned();
+            if label.is_empty() {
+                dev_path.display().to_string()
+            } else {
+                format!("{}（{label}）", dev_path.display())
+            }
+        })
+        .collect()
+}
+
+fn is_sr_device_name(name: &str) -> bool {
+    name.strip_prefix("sr")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn format_permission_denied_drives(hardware_drives: &[String]) -> String {
+    let joined = hardware_drives.join("、");
+    format!(
+        "系统已发现光驱 {joined}，但当前用户无权直接读写设备（xorriso 未能打开）——请将当前用户加入 cdrom 组（sudo usermod -aG cdrom $USER 后重新登录），或检查银河麒麟安全中心外设/光驱写权限"
+    )
 }
 
 /// 把镜像写进光盘：xorriso 的 cdrecord 外壳（不封盘加 -multi，以后还能追加；--close 不加）
@@ -232,7 +354,7 @@ fn normalize_status(raw: &str) -> &str {
 }
 
 /// PATH 上有没有这个程序
-fn program_on_path(name: &str) -> Option<std::path::PathBuf> {
+fn program_on_path(name: &str) -> Option<PathBuf> {
     let search_path = std::env::var_os("PATH")?;
     std::env::split_paths(&search_path).find_map(|directory| {
         let candidate = directory.join(name);
@@ -357,6 +479,25 @@ mod tests {
             Some("2295104 readable")
         );
         assert_eq!(toc_field("Drive current : /dev/sr0", "Media current"), None);
+        assert!(is_no_drives_found(
+            "xorriso : SORRY : No drives found\nxorriso : NOTE : -return_with SORRY 32"
+        ));
+        assert!(is_sr_device_name("sr0"));
+        assert!(is_sr_device_name("sr12"));
+        assert!(!is_sr_device_name("sr"));
+        assert!(!is_sr_device_name("sda1"));
+
+        let combined = combined_output_text(&RunOutput {
+            exit_code: 0,
+            stdout: b"Media current : DVD-R\n".to_vec(),
+            stderr: b"Media status : is blank\n".to_vec(),
+        });
+        assert!(combined.contains("Media current : DVD-R"));
+        assert!(combined.contains("Media status : is blank"));
+
+        let perm_msg = format_permission_denied_drives(&["/dev/sr0（HL-DT-ST DVDRAM）".to_owned()]);
+        assert!(perm_msg.contains("/dev/sr0"));
+        assert!(perm_msg.contains("cdrom"));
     }
 
     /// 跑外部程序的那一层：命令行先记进过程日志，输出逐行跟上；失败原因取末几行
