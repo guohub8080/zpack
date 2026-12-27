@@ -107,7 +107,7 @@ readonly_specs:
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| macos | `<待 macOS 实跑>` | `HEAD` | `rc=?` | PENDING |
+| macos | `darwin/arm64`（macOS Apple Silicon + 静态 7-Zip 25.01） | `HEAD` | `exdevai verify rust`（`clippy --workspace --all-targets -- -D warnings` 0 告警、`rust-core` 613+27 含 `sevenz_write` 全绿、`zpack` 29/29 `rc=0`）；`exdevai verify e2e` 902/902 `rc=0`；修复 `build_cli/windows/build.sh` 双 `case` 坠落 Bug 并对齐 MSVC + 7-Zip + PP-OCRv5 + PE 导入表审计（`bash -n` 通过） | PASS |
 | windows | `windows/amd64`（MSVC `stable-x86_64-pc-windows-msvc` + VS 14.44 `cl.exe`/`nmake`/`lib.exe`） | `HEAD` | `archive-002` 改动模块单测 46/46 `rc=0`；`sevenz_write` 12/12（真调 `zpack_7zcli.lib`）`rc=0`；`bench_clean` 1/1 `rc=0`；`clippy --all-targets` 改动文件 0 新增告警（`rc=0`）；生产代码 0 处 `.unwrap()`；`release` 构建 `rc=0`；`zpack.exe bench --size 50MB` 12 行全绿 `rc=0`；PE 导入表仅 19 个 Windows/UCRT 系统 DLL（零第三方/零 `MSVCP140.dll`）；全量 `--lib archive` 155/172（17 处均为基线未改动模块的 Windows 平台性失败，见下方说明） | PASS |
 | linux | `<待 Linux 实跑>` | `HEAD` | `rc=?` | PENDING |
 
