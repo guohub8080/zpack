@@ -442,11 +442,16 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
     } else {
         String::new()
     };
-    let filesystem = if vol_ok {
+    let mut filesystem = if vol_ok {
         utf16_nul_to_string(&fs_buf)
     } else {
         String::new()
     };
+    if filesystem.eq_ignore_ascii_case("UDF")
+        && win32_drive_has_iso9660_pvd(&root_path) == Some(true)
+    {
+        filesystem = "ISO9660+UDF".to_owned();
+    }
 
     let (entries, total_count, visible_files_bytes) =
         collect_mounted_root_entries(std::slice::from_ref(&root_path))?;
@@ -459,6 +464,29 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
         session_count: None,
         visible_files_bytes,
     })
+}
+
+/// Windows 下只读检查光驱扇区 16 是否含 ISO9660 `CD001`，用于区分纯 UDF（Windows 类似于 U 盘）与 ISO9660+UDF 桥接盘
+#[cfg(windows)]
+fn win32_drive_has_iso9660_pvd(root_path: &Path) -> Option<bool> {
+    use std::path::Component;
+
+    let Some(Component::Prefix(prefix)) = root_path.components().next() else {
+        return None;
+    };
+    let drive_str = prefix.as_os_str().to_str()?;
+    if drive_str.len() != 2 || !drive_str.ends_with(':') {
+        return None;
+    }
+    let raw_volume = format!(r"\\.\{drive_str}");
+    let mut file = std::fs::File::open(raw_volume).ok()?;
+    let mut sector = [0u8; ISO_SECTOR_BYTES];
+    file.seek(SeekFrom::Start(
+        ISO_FIRST_DESCRIPTOR_SECTOR * ISO_SECTOR_BYTES as u64,
+    ))
+    .ok()?;
+    file.read_exact(&mut sector).ok()?;
+    Some(&sector[1..6] == ISO_STANDARD_ID)
 }
 
 #[cfg(windows)]
@@ -519,6 +547,10 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
     if mount_roots.is_empty() {
         return None;
     }
+    if filesystem == "UDF" && raw_posix_device_has_iso9660_pvd(Path::new(device_path)) == Some(true)
+    {
+        filesystem = "ISO9660+UDF".to_owned();
+    }
     let (entries, total_count, visible_files_bytes) = collect_mounted_root_entries(&mount_roots)?;
     Some(DiscExistingSummary {
         has_content: total_count > 0,
@@ -529,6 +561,16 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
         session_count: None,
         visible_files_bytes,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn raw_posix_device_has_iso9660_pvd(device_path: &Path) -> Option<bool> {
+    let mut file = std::fs::File::open(device_path).ok()?;
+    let mut probe_buf = [0u8; 8];
+    let offset = ISO_FIRST_DESCRIPTOR_SECTOR * ISO_SECTOR_BYTES as u64;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    file.read_exact(&mut probe_buf).ok()?;
+    Some(&probe_buf[1..6] == ISO_STANDARD_ID)
 }
 
 #[cfg(target_os = "macos")]

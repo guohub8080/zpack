@@ -54,15 +54,15 @@ const EMPTY_DISC_SUMMARY: DiscExistingSummary = {
 const CONFLICT_POLICY_OPTIONS: SelectOption<BurnConflictPolicy>[] = [
   {
     value: "rename",
-    label: "自动改名并存（如 文件-2.ext，保留新旧两版）",
+    label: "自动改名并存，保留新旧两版",
   },
   {
     value: "skip",
-    label: "跳过同名文件（保留盘内旧文件）",
+    label: "跳过同名文件，保留盘内旧版",
   },
   {
     value: "overwrite",
-    label: "覆盖目录入口（显示新版，旧扇区仍占空间）",
+    label: "覆盖为新版，旧版仍继续占用盘面空间",
   },
   {
     value: "fail",
@@ -162,18 +162,24 @@ function deviceCaution(
   blankBeforeBurn: boolean,
   holdsDiscImage: boolean,
   isMacHost: boolean,
-  pureUdfAppendBlocked: boolean,
+  isWindowsHost: boolean,
+  windowsLiveUdfBlocked: boolean,
 ): string | null {
   if (!device) {
     return null;
   }
   if (device.status === "no-media") {
-    return "未检测到光盘，放盘合舱后点「刷新」";
+    return "未检测到光盘，放盘合舱后点刷新";
   }
   if (device.status === "full" && !overwritable && !(erasable && blankBeforeBurn)) {
     return erasable
-      ? "光盘已满，请勾选「先擦空再烧」或换盘"
-      : "光盘已封盘，请更换光盘";
+      ? "光盘已写满，请勾选先擦空再烧或更换光盘"
+      : "光盘已封盘，不可再追加或修改，请更换光盘";
+  }
+  if (windowsLiveUdfBlocked) {
+    return isWindowsHost
+      ? "这张盘是 Windows 类似于 U 盘私有格式，只能在 Windows 资源管理器里读写，其他系统无法续刻。如需跨系统通用追加，请换空白盘用 zpack 刻录。"
+      : "这张盘是 Windows 类似于 U 盘格式，只能在 Windows 资源管理器里继续写入，其他系统只能读取不能续刻，强行写入会导致整盘变空。";
   }
   if (
     isMacHost &&
@@ -182,11 +188,8 @@ function deviceCaution(
     !(erasable && blankBeforeBurn)
   ) {
     return erasable
-      ? "macOS 不支持续刻，请勾选「先擦空再烧」或换空白盘"
+      ? "macOS 不支持续刻，请勾选先擦空再烧或换空白盘"
       : "macOS 不支持多区段续刻，请换空白光盘";
-  }
-  if (pureUdfAppendBlocked) {
-    return "该盘为纯 UDF（U盘模式），Linux 无法混写续刻；请在 Windows 继续追加或换空白盘";
   }
   if (
     holdsDiscImage &&
@@ -195,7 +198,7 @@ function deviceCaution(
     !(erasable && blankBeforeBurn)
   ) {
     return erasable
-      ? "刻录镜像需整盘写入，请勾选「先擦空再烧」"
+      ? "刻录镜像需整盘写入，请勾选先擦空再烧"
       : "刻录镜像需使用空白光盘";
   }
   return null;
@@ -306,6 +309,11 @@ export function BurnPage() {
     (!engineInfo?.os &&
       isBrowser() &&
       /Mac/i.test(navigator.userAgent));
+  const isWindowsHost =
+    engineInfo?.os === "windows" ||
+    (!engineInfo?.os &&
+      isBrowser() &&
+      /Win/i.test(navigator.userAgent));
   const [submitting, setSubmitting] = useState(false);
   const [hasNetworkSource, setHasNetworkSource] = useState(false);
   const [probeGeneration, setProbeGeneration] = useState(0);
@@ -469,12 +477,12 @@ export function BurnPage() {
       !overwritable &&
       !willEraseExisting,
   );
-  const pureUdfAppendBlocked = Boolean(
-    !isMacHost &&
+  const isWindowsLiveUdfDisc = discSummary.filesystem === "UDF";
+  const windowsLiveUdfBlocked = Boolean(
+    isWindowsLiveUdfDisc &&
       selectedDevice?.status === "appendable" &&
       !overwritable &&
-      !willEraseExisting &&
-      discSummary.filesystem === "UDF",
+      !willEraseExisting,
   );
   const caution = deviceCaution(
     selectedDevice,
@@ -483,7 +491,8 @@ export function BurnPage() {
     burnState.blankBeforeBurn,
     holdsDiscImage,
     isMacHost,
-    pureUdfAppendBlocked,
+    isWindowsHost,
+    windowsLiveUdfBlocked,
   );
 
   const discHasExistingContent = Boolean(
@@ -495,7 +504,7 @@ export function BurnPage() {
 
   const appendingExistingDisc =
     !isMacHost &&
-    !pureUdfAppendBlocked &&
+    !windowsLiveUdfBlocked &&
     selectedDevice?.status === "appendable" &&
     !willEraseExisting &&
     !holdsDiscImage;
@@ -653,13 +662,13 @@ export function BurnPage() {
     if (selectedDevice?.status === "full" && !overwritable && !willEraseExisting) {
       return erasable ? "光盘已满，请先勾选擦空" : "光盘已封盘，请更换光盘";
     }
+    if (windowsLiveUdfBlocked) {
+      return "Windows U盘模式不可续刻";
+    }
     if (macMultisessionBlocked) {
       return erasable
         ? "macOS 不支持续刻，请先擦空"
         : "macOS 不支持续刻，请换空白盘";
-    }
-    if (pureUdfAppendBlocked) {
-      return "纯 UDF 光盘不支持 Linux 续刻";
     }
     if (
       holdsDiscImage &&
@@ -677,7 +686,7 @@ export function BurnPage() {
       burnState.conflictPolicy === "fail" &&
       overlappingExistingInfo.fileConflicts.length > 0
     ) {
-      return "存在同名文件（已选报错中止）";
+      return "存在同名文件，已选报错中止";
     }
     return "";
   })();
@@ -766,9 +775,9 @@ export function BurnPage() {
                   {discSummary.volumeLabel}
                 </span>
               )}
-              {discSummary.filesystem === "UDF" && (
-                <span className="rounded border border-[color-mix(in_srgb,var(--warning)_38%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_10%,var(--surface))] px-1.5 py-0.5 font-mono text-[11px] text-[var(--warning)]">
-                  纯 UDF
+              {isWindowsLiveUdfDisc && (
+                <span className="rounded border border-[color-mix(in_srgb,var(--warning)_38%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_10%,var(--surface))] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--warning)]">
+                  Windows U盘模式
                 </span>
               )}
               {isNumber(discSummary.sessionCount) && discSummary.sessionCount > 0 && (
@@ -804,7 +813,9 @@ export function BurnPage() {
                   : "text-[var(--muted-foreground)]",
               )}
             >
-              {willEraseExisting ? "开刻前将擦空" : "只读"}
+              {willEraseExisting
+                ? "开刻前将整盘擦空"
+                : "已刻文件不可删除，仅支持追加或同名覆盖"}
             </span>
           </div>
 
@@ -838,9 +849,9 @@ export function BurnPage() {
                 <span className="inline-flex items-center gap-2">
                   <Disc3 className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
                   <span>
-                    {discSummary.filesystem === "UDF"
-                      ? "盘内为纯 UDF 区段（只读）"
-                      : "盘内已有历史刻录区段（点「刷新」可重读）"}
+                    {isWindowsLiveUdfDisc
+                      ? "盘内为 Windows 类似于 U 盘格式，只读不可删改"
+                      : "盘内已有历史刻录区段，点刷新可重读目录"}
                   </span>
                 </span>
                 <span className="shrink-0 rounded bg-[var(--border)]/75 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--muted-foreground)]">
@@ -907,7 +918,7 @@ export function BurnPage() {
 
             {overlappingExistingInfo.folderMerges.length > 0 && (
               <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/55 px-3 py-2 text-[12px] text-[var(--muted-foreground)]">
-                同名文件夹将自动合并：
+                同名文件夹将自动合并，包含{" "}
                 <span className="font-mono text-[var(--foreground)]">
                   {overlappingExistingInfo.folderMerges.slice(0, 3).join("、")}
                   {overlappingExistingInfo.folderMerges.length > 3
@@ -928,14 +939,14 @@ export function BurnPage() {
                       : "border-[var(--border)] bg-[var(--surface-hover)]/55 text-[var(--muted-foreground)]",
                 )}
               >
-                存在同名文件（
+                存在同名文件{" "}
                 <span className="font-mono font-medium">
                   {overlappingExistingInfo.fileConflicts.slice(0, 3).join("、")}
                   {overlappingExistingInfo.fileConflicts.length > 3
                     ? ` 等 ${overlappingExistingInfo.fileConflicts.length} 项`
                     : ""}
                 </span>
-                ），按下方「同名文件」策略处理
+                ，将按下方同名文件策略处理
               </div>
             )}
 
@@ -1100,14 +1111,14 @@ export function BurnPage() {
                             {" / "}{humanSize(discTotalBytes)}
                             {isNumber(visibleBytes) && visibleBytes > 0 && isNumber(sessionOverheadBytes) && sessionOverheadBytes > 1024 * 1024 && (
                               <span className="text-[var(--muted-foreground)]">
-                                {" "}（文件 {humanSize(visibleBytes)} · 导轨/旧版 {humanSize(sessionOverheadBytes)}）
+                                {" "}· 文件 {humanSize(visibleBytes)} · 导轨与旧扇区 {humanSize(sessionOverheadBytes)}
                               </span>
                             )}
                           </>
                         ) : (
                           <>
                             总容量 <strong className="font-medium text-[var(--foreground)]">{humanSize(discTotalBytes)}</strong>
-                            {willEraseExisting && "（擦空后全盘可用）"}
+                            {willEraseExisting && " · 擦空后全盘可用"}
                           </>
                         )}
                       </span>
@@ -1150,9 +1161,11 @@ export function BurnPage() {
                       )}
                     </div>
                     {discHasExistingContent && !willEraseExisting && (
-                      <div className="flex items-center gap-1.5 pt-0.5 text-[11px] text-[var(--muted-foreground)]">
-                        <Info className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
-                        <span>已刻扇区不可删改（覆盖仍占旧空间，每次续刻约耗 15MB 导轨开销）</span>
+                      <div className="flex items-start gap-1.5 pt-0.5 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                        <Info className="mt-0.5 h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+                        <span>
+                          光盘已刻文件不支持删除，同名覆盖后旧文件仍会继续占用物理空间，每次追加还会消耗约 15MB 导轨空间，只有可擦写光盘整盘擦空才能释放空间。
+                        </span>
                       </div>
                     )}
                   </div>
@@ -1185,11 +1198,17 @@ export function BurnPage() {
         </FieldRow>
 
         <FieldRow
-          label={appendingExistingDisc ? "追加后状态" : "封盘策略"}
+          label={appendingExistingDisc ? "追加模式" : "刻录模式"}
           hint={
             burnState.writeMode === "multi"
-              ? "刻后可继续追加"
-              : "刻完封盘，不可再追加，兼容性最好"
+              ? appendingExistingDisc
+                ? "标准多区段兼容模式，本次追加后仍可在 Windows 与麒麟的 zpack 中继续追加"
+                : isWindowsHost
+                  ? "标准跨系统兼容模式，并非 Windows 私有的类似于 U 盘格式，刻后可在 Windows 与麒麟的 zpack 中反复追加"
+                  : "刻后可在各系统的 zpack 中多次追加，跨系统传盘请勿使用 Windows 类似于 U 盘模式"
+              : appendingExistingDisc
+                ? "本次追加后立即封盘定稿，此后不可再追加或修改"
+                : "标准通用格式并立即封盘，刻完不可再追加或修改，老光驱兼容性最好"
           }
         >
           <SegmentedControl<BurnWriteMode>
@@ -1198,11 +1217,11 @@ export function BurnPage() {
             options={
               appendingExistingDisc
                 ? [
-                    { value: "multi", label: "继续可追加" },
+                    { value: "multi", label: "通用可追加，不封盘" },
                     { value: "mastered", label: "追加后封盘" },
                   ]
                 : [
-                    { value: "multi", label: "刻后不封盘（可追加）" },
+                    { value: "multi", label: "通用可追加，不封盘" },
                     { value: "mastered", label: "刻完即封盘" },
                   ]
             }
@@ -1259,7 +1278,7 @@ export function BurnPage() {
                   ? "沿用镜像卷标"
                   : appendingExistingDisc
                     ? discSummary.volumeLabel
-                      ? `沿用原盘卷标（${discSummary.volumeLabel}）`
+                      ? `沿用原盘卷标 ${discSummary.volumeLabel}`
                       : "沿用原盘卷标"
                     : "如 BACKUP_2026"
               }
@@ -1267,7 +1286,7 @@ export function BurnPage() {
             />
             {!volumeIdDisabled && mangledVol && (
               <p className="text-[11.5px] text-[var(--warning)]">
-                仅支持大写字母、数字与下划线（30 字内），实际写入：
+                仅支持 30 字内大写字母、数字与下划线，实际写入{" "}
                 <span className="font-mono font-semibold">
                   {sanitizeVolumeId(burnState.volumeId)}
                 </span>
