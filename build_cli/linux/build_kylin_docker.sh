@@ -104,13 +104,13 @@ TARBALL="$ROOT/dev_temp/zpack-kylin-linux-x86_64.tar.gz"
 SHA_FILE="${TARBALL}.sha256"
 rm -f "$TARBALL" "$SHA_FILE"
 TAR_EXTRA_FLAGS=()
-if tar --help 2>&1 | grep -q -- '--no-xattrs'; then
+if tar --no-xattrs -cf - "$BUNDLE_DIR/zpack.png" >/dev/null 2>&1; then
   TAR_EXTRA_FLAGS+=(--no-xattrs)
 fi
-if tar --help 2>&1 | grep -q -- '--no-mac-metadata'; then
+if tar --no-mac-metadata -cf - "$BUNDLE_DIR/zpack.png" >/dev/null 2>&1; then
   TAR_EXTRA_FLAGS+=(--no-mac-metadata)
 fi
-COPYFILE_DISABLE=1 tar "${TAR_EXTRA_FLAGS[@]}" -czf "$TARBALL" -C "$ROOT/dev_temp" zpack-kylin
+COPYFILE_DISABLE=1 tar ${TAR_EXTRA_FLAGS[@]+"${TAR_EXTRA_FLAGS[@]}"} -czf "$TARBALL" -C "$ROOT/dev_temp" zpack-kylin
 if command -v sha256sum >/dev/null 2>&1; then
   (cd "$ROOT/dev_temp" && sha256sum "$(basename "$TARBALL")" > "$(basename "$SHA_FILE")")
 else
