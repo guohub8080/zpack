@@ -13,6 +13,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 IMAGE_TAG="${ZPACK_KYLIN_IMAGE:-zpack-kylin-builder:20.04}"
 MODE="${1:-all}"
 LINUX_OUT="$ROOT/dev_temp/linux-x86_64"
+KYLIN_DIST="$ROOT/dev_temp/gui-kylin-dist"
 BUNDLE_DIR="$ROOT/dev_temp/zpack-kylin"
 
 case "$MODE" in
@@ -51,9 +52,9 @@ if ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1 || [ "${REBUILD_IMAGE:-0}
     "$HERE"
 fi
 
-if [ "$MODE" != "deps" ] && [ ! -f "$ROOT/gui-tauri/dist/index.html" ]; then
-  echo "── 构建前端 dist/（供 zpack-kylin 编译期内嵌，零散文件）──"
-  (cd "$ROOT/gui-tauri" && pnpm build)
+if [ "$MODE" != "deps" ]; then
+  echo "── 构建 Kylin 专用降级前端（Chrome 78 基线 → dev_temp/gui-kylin-dist/，不影响现代端 dist/）──"
+  (cd "$ROOT/gui-tauri" && pnpm build:kylin)
 fi
 
 mkdir -p "$ROOT/dev_temp/cargo-linux-cache"
@@ -62,6 +63,7 @@ docker run --rm --platform linux/amd64 \
   "${RUN_PROXY_ARGS[@]}" \
   -e "FORCE=${FORCE:-0}" \
   -e "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}" \
+  -e "ZPACK_EMBED_DIST_DIR=/workspace/dev_temp/gui-kylin-dist" \
   -v "$ROOT:/workspace" \
   -v "$ROOT/dev_temp/cargo-linux-cache:/usr/local/cargo/registry" \
   -w /workspace \
@@ -85,9 +87,9 @@ if [ -x "$LINUX_OUT/zpack-kylin" ]; then
 fi
 # zpack-kylin 已通过 rust-gui-engine/build.rs 内嵌 gui-tauri/dist（>10MB）；仅在未内嵌时才回落复制 dist/
 kylin_bytes="$(wc -c < "$BUNDLE_DIR/zpack-kylin" 2>/dev/null | tr -d ' ' || echo 0)"
-if [ "$kylin_bytes" -lt 8000000 ] && [ -d "$ROOT/gui-tauri/dist" ]; then
+if [ "$kylin_bytes" -lt 8000000 ] && [ -d "$KYLIN_DIST" ]; then
   mkdir -p "$BUNDLE_DIR/dist"
-  cp -R "$ROOT/gui-tauri/dist/." "$BUNDLE_DIR/dist/"
+  cp -R "$KYLIN_DIST/." "$BUNDLE_DIR/dist/"
 fi
 if [ -f "$ROOT/gui-tauri/src-tauri/icons/icon.png" ]; then
   cp "$ROOT/gui-tauri/src-tauri/icons/icon.png" "$BUNDLE_DIR/zpack.png"

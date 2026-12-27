@@ -27,13 +27,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: 准备 pnpm 并构建前端 dist（供 zpack-kylin 编译期内嵌）
+      - name: 准备 pnpm 并构建 Kylin 降级前端（供 zpack-kylin 编译期内嵌）
         run: |
           node -v
           corepack enable
           corepack prepare pnpm@latest --activate
           pnpm --dir gui-tauri install --frozen-lockfile
-          pnpm --dir gui-tauri build
+          pnpm --dir gui-tauri build:kylin
 
       - name: 缓存 Linux 静态 C/C++ 底座（7-Zip + FFmpeg n9.0 + ffprobe）
         uses: actions/cache@v6
