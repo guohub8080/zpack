@@ -1,16 +1,13 @@
 // zpack 任务进度窗（Bandizip 式）。
-// 运行态：标题 + 进度条（仅大任务展示）+ 明细 + 取消钮；
-// 完成态：产物摘要 + 「完成后打开文件夹」「完成后自动关闭」双对钩（UserDefaults 记忆）+ 确定（自动关闭=5s 倒计时）。
-// 对钩语义 = 「完成后」动作：勾选在任务跑完那一刻生效（完成后打开=完成即亮显；自动关闭=完成即倒计时）。
+// 运行态：标题 + 实时进度条（起初流光态，收到引擎进度即切确定百分比）+ 明细 + 随时可取消；
+// 完成态：产物/哈希摘要（可选中复制）+ 「完成后打开文件夹」「完成后自动关闭」（记忆）+ 确定（5s 倒计时）；
+// 失败态：展示引擎原因 + 提供「在 zpack 中打开…」按钮，一键移交桌面壳（如密码解压或手工调参）。
 import AppKit
 
 final class JobWindowController: NSWindowController, NSWindowDelegate {
 
-    // 大任务判定：输入 ≥64MiB 才展示进度条（小任务秒级完成，进度条只会闪一下）
-    static let progressThresholdBytes: Int64 = 64 * 1024 * 1024
     static let countdownSeconds = 5
 
-    private let showsProgress: Bool
     private var countdownTimer: Timer?
     private var secondsLeft = JobWindowController.countdownSeconds
     private var isRunning = true
@@ -22,23 +19,28 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
 
     // UI
     private let statusLabel = NSTextField(labelWithString: "")
-    private let percentLabel = NSTextField(labelWithString: "")
+    private let percentLabel = NSTextField(labelWithString: "处理中…")
     private let progressBar = NSProgressIndicator()
     private let detailLabel = NSTextField(wrappingLabelWithString: "")
     private let summaryLabel = NSTextField(wrappingLabelWithString: "")
     private let openFolderCheck = NSButton(checkboxWithTitle: "完成后打开文件夹", target: nil, action: nil)
     private let autoCloseCheck = NSButton(checkboxWithTitle: "完成后自动关闭", target: nil, action: nil)
+    private let openInAppButton = NSButton(title: "在 zpack 中打开…", target: nil, action: nil)
     private let actionButton = NSButton(title: "取消", target: nil, action: nil)
 
     /// 取消回调（App 层 terminate 进程 + 清半成品 + 退出）
     var onCancelled: (() -> Void)?
 
-    init(jobTitle: String, inputBytes: Int64) {
-        showsProgress = inputBytes >= JobWindowController.progressThresholdBytes
+    /// 移交桌面壳回调（失败或需要交互参数时，打开 /Applications/zpack.app 直达对应页）
+    var onOpenInApp: (() -> Void)?
 
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 200),
-                              styleMask: [.titled, .closable],
-                              backing: .buffered, defer: false)
+    init(jobTitle: String, inputBytes: Int64) {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 410, height: 220),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
         window.title = "zpack"
         window.isRestorable = false
         window.level = .floating
@@ -49,20 +51,28 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
         // ── 布局 ──
         statusLabel.font = .systemFont(ofSize: 14, weight: .semibold)
         statusLabel.stringValue = jobTitle
-        percentLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        percentLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         percentLabel.textColor = .secondaryLabelColor
+        if inputBytes > 0 {
+            percentLabel.stringValue = "准备中 · \(Self.formatBytes(inputBytes))"
+        }
 
+        // 始终展示进度条（初始为流光态，收到真实进度即切 0-100% 确定条，彻底避免“像卡死”）
         progressBar.style = .bar
+        progressBar.isIndeterminate = true
         progressBar.minValue = 0
         progressBar.maxValue = 100
         progressBar.doubleValue = 0
         progressBar.controlSize = .regular
+        progressBar.startAnimation(nil)
+
         detailLabel.font = .systemFont(ofSize: 11)
         detailLabel.textColor = .secondaryLabelColor
         detailLabel.maximumNumberOfLines = 2
 
         summaryLabel.font = .systemFont(ofSize: 12)
-        summaryLabel.maximumNumberOfLines = 4
+        summaryLabel.maximumNumberOfLines = 6
+        summaryLabel.isSelectable = true
         summaryLabel.isHidden = true
 
         // 对钩（记忆态；默认：打开文件夹=off，自动关闭=on——Bandizip 同款缺省）
@@ -84,30 +94,50 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
         openFolderCheck.isHidden = true
         autoCloseCheck.isHidden = true
 
+        openInAppButton.bezelStyle = .push
+        openInAppButton.keyEquivalent = ""
+        openInAppButton.target = self
+        openInAppButton.action = #selector(openInAppClicked(_:))
+        openInAppButton.isHidden = true
+
         actionButton.bezelStyle = .push
-        actionButton.keyEquivalent = "\r"   // 回车=按钮（运行态=取消不回车触发；完成态=确定）
+        actionButton.keyEquivalent = ""  // 运行态不绑回车防误取消；完成态再绑回车确认
         actionButton.target = self
         actionButton.action = #selector(actionClicked(_:))
 
-        let stack = NSStackView(views: showsProgress
-            ? [statusLabel, percentLabel, progressBar, detailLabel, NSView(), summaryLabel, checksRow(), actionButton]
-            : [statusLabel, NSView(), summaryLabel, checksRow(), actionButton])
+        let buttonsRow = NSStackView(views: [openInAppButton, NSView(), actionButton])
+        buttonsRow.orientation = .horizontal
+        buttonsRow.alignment = .centerY
+        buttonsRow.spacing = 10
+
+        let stack = NSStackView(views: [
+            statusLabel,
+            percentLabel,
+            progressBar,
+            detailLabel,
+            summaryLabel,
+            checksRow(),
+            buttonsRow,
+        ])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.setHuggingPriority(.required, for: .vertical)
 
-        let content = window.contentView!
-        content.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
-            progressBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
-            summaryLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
-        ])
+        if let content = window.contentView {
+            content.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+                stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+                stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 16),
+                stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
+                progressBar.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                detailLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                summaryLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                buttonsRow.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            ])
+        }
 
         window.center()
     }
@@ -130,8 +160,12 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
 
     // ── 运行态：进度更新（stderr 进度行解析后的值）──
     func updateProgress(percent: Double, detail: String) {
-        guard isRunning, showsProgress else { return }
+        guard isRunning else { return }
         DispatchQueue.main.async {
+            if self.progressBar.isIndeterminate {
+                self.progressBar.stopAnimation(nil)
+                self.progressBar.isIndeterminate = false
+            }
             self.progressBar.doubleValue = min(max(percent, 0), 100)
             self.percentLabel.stringValue = String(format: "%.1f%%", percent)
             self.detailLabel.stringValue = detail
@@ -139,37 +173,53 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
     }
 
     // ── 完成态 ──
-    func finish(success: Bool, title: String, body: String, revealPath: String?) {
+    func finish(
+        success: Bool,
+        title: String,
+        body: String,
+        revealPath: String?,
+        offerOpenInApp: Bool = false
+    ) {
         DispatchQueue.main.async {
             self.isRunning = false
             self.revealPath = revealPath
             self.statusLabel.stringValue = title
             self.summaryLabel.stringValue = body
             self.summaryLabel.isHidden = false
-            if self.showsProgress {
-                self.progressBar.doubleValue = success ? 100 : self.progressBar.doubleValue
-                self.percentLabel.isHidden = !success
-                if success { self.percentLabel.stringValue = "100.0%" }
-                self.detailLabel.isHidden = true
-            }
-            self.openFolderCheck.isHidden = false
-            self.autoCloseCheck.isHidden = false
+            self.progressBar.stopAnimation(nil)
+            self.progressBar.isIndeterminate = false
+            self.progressBar.doubleValue = success ? 100 : self.progressBar.doubleValue
+            self.progressBar.isHidden = !success
+            self.percentLabel.isHidden = true
+            self.detailLabel.isHidden = true
+
+            self.openFolderCheck.isHidden = (revealPath == nil)
+            self.autoCloseCheck.isHidden = !success
+            self.openInAppButton.isHidden = !(offerOpenInApp && self.onOpenInApp != nil)
+            self.actionButton.keyEquivalent = "\r"
+
             if success {
-                self.actionButton.title = "确定 (\(JobWindowController.countdownSeconds))"
-                if self.autoCloseCheck.state == .on { self.startCountdown() }
+                if self.autoCloseCheck.state == .on {
+                    self.actionButton.title = "确定 (\(JobWindowController.countdownSeconds))"
+                    self.startCountdown()
+                } else {
+                    self.actionButton.title = "确定"
+                }
             } else {
-                // 失败不自动关（用户要读原因）
+                // 失败不自动关（用户要看原因或一键转到 zpack 界面处理）
                 self.actionButton.title = "确定"
             }
-            // 完成即打开文件夹（对钩在完成时刻生效）
+
             if success, self.openFolderCheck.state == .on, let path = revealPath {
-                NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath:
-                    ((path as NSString).deletingLastPathComponent))
+                let targetURL = URL(fileURLWithPath: path)
+                NSWorkspace.shared.selectFile(
+                    targetURL.path,
+                    inFileViewerRootedAtPath: targetURL.deletingLastPathComponent().path
+                )
             }
         }
     }
 
-    // ── 倒计时（窗体非模态——default 模式即可跑）──
     private func startCountdown() {
         stopCountdown()
         secondsLeft = JobWindowController.countdownSeconds
@@ -194,7 +244,6 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
         let defaults = UserDefaults.standard
         defaults.set(openFolderCheck.state == .on, forKey: JobWindowController.openFolderKey)
         defaults.set(autoCloseCheck.state == .on, forKey: JobWindowController.autoCloseKey)
-        // 自动关闭对钩运行中切换：勾上→（已完成则）起倒计时；取消→停倒计时还原钮面
         if !isRunning {
             if autoCloseCheck.state == .on, countdownTimer == nil {
                 actionButton.title = "确定 (\(JobWindowController.countdownSeconds))"
@@ -206,9 +255,16 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
+    @objc private func openInAppClicked(_ sender: NSButton) {
+        stopCountdown()
+        let callback = onOpenInApp
+        onOpenInApp = nil
+        window?.close()
+        callback?()
+    }
+
     @objc private func actionClicked(_ sender: NSButton) {
         if isRunning {
-            // 取消：交给 App 层清场（terminate+删半成品+退出），窗口由其关闭
             let cancel = onCancelled
             onCancelled = nil
             cancel?()
@@ -219,16 +275,17 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
 
     private func confirmAndClose() {
         stopCountdown()
-        // 手动点确定也尊重「打开文件夹」对钩（取消自动关闭但保留打开文件夹的场景）
         if openFolderCheck.state == .on, let path = revealPath, !isRunning {
-            NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath:
-                ((path as NSString).deletingLastPathComponent))
+            let targetURL = URL(fileURLWithPath: path)
+            NSWorkspace.shared.selectFile(
+                targetURL.path,
+                inFileViewerRootedAtPath: targetURL.deletingLastPathComponent().path
+            )
         }
         window?.close()
         NSApp.terminate(nil)
     }
 
-    // 运行中点红钮=取消（同取消钮语义）
     func windowWillClose(_ notification: Notification) {
         if isRunning {
             let cancel = onCancelled
@@ -236,5 +293,16 @@ final class JobWindowController: NSWindowController, NSWindowDelegate {
             cancel?()
         }
         stopCountdown()
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        let units = ["B", "KB", "MB", "GB", "TB"]
+        var value = Double(bytes)
+        var unitIdx = 0
+        while value >= 1024, unitIdx < units.count - 1 {
+            value /= 1024
+            unitIdx += 1
+        }
+        return unitIdx == 0 ? "\(bytes)B" : String(format: "%.1f%@", value, units[unitIdx])
     }
 }

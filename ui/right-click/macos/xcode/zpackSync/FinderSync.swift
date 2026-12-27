@@ -1,152 +1,365 @@
-// zpack Finder 右键菜单（FinderSync 扩展）
-// 菜单：「zpack ▸ 压缩为 ZIP / 压缩为 TAR.GZ | 解压到此处 / 测试归档」
-// 引擎：调用内嵌的 zpack 二进制（Go 编译），JSON 契约消费
-
+// zpack Finder 右键菜单（FinderSync 扩展主体）
+// 接入与桌面端万能入口同源的 `zpack suggest` 引擎：
+//   - 单次进程调用即按选中文件/文件夹类型与文件头魔数生成上下文菜单（取代逐文件多次探测）
+//   - `direct` 动作交由非沙箱宿主带 Bandizip 式进度窗执行（可见进度、可取消、不卡死）
+//   - `gui` 动作经收件箱意图文件唤醒 `/Applications/zpack.app` 直达对应工具页并自动预载文件
 import FinderSync
+
+private struct SuggestEnvelope: Decodable {
+    let is_success: Bool?
+    let data: SuggestPlanData?
+}
+
+private struct SuggestPlanData: Decodable {
+    let kind_label: String
+    let headline: String
+    let primary: [SuggestActionData]
+    let more: [SuggestActionData]
+    let universal: [SuggestActionData]
+}
+
+private struct SuggestActionData: Decodable {
+    let page_id: String
+    let title: String
+    let description: String
+    let badge: String?
+    let hash_mode: String?
+    let mode: String
+    let cli_args: [String]?
+}
+
+private final class MenuActionPayload: NSObject {
+    let mode: String
+    let title: String
+    let pageId: String
+    let hashMode: String?
+    let cliArgs: [String]?
+    let paths: [String]
+
+    init(
+        mode: String,
+        title: String,
+        pageId: String,
+        hashMode: String?,
+        cliArgs: [String]?,
+        paths: [String]
+    ) {
+        self.mode = mode
+        self.title = title
+        self.pageId = pageId
+        self.hashMode = hashMode
+        self.cliArgs = cliArgs
+        self.paths = paths
+    }
+}
 
 class FinderSync: FIFinderSync {
     // 菜单构建时的选中快照（动作触发时菜单已关，selectedItemURLs 可能失效）
     private var selectionSnapshot: [String] = []
 
-    // zpack 二进制定位（内嵌 > /usr/local/bin > 项目目录）
+    // 超过此数量时加 `--no-probe` 跳过磁盘魔数探测，确保超大选区右键菜单毫秒级弹出
+    private static let fastNoProbeThreshold = 60
+
+    // 主菜单直接平铺的推荐动作上限，超出部分收入「更多工具 ▸」子菜单保持菜单克制
+    private static let maxPrimaryVisible = 7
+
+    // zpack 二进制定位（内嵌 > /usr/local/bin > 仓库产物）
     private var zpackPath: String {
         let bundle = Bundle(for: FinderSync.self)
-        // appex 在 Host.app/Contents/PlugIns/ 下，zpack 在 Host.app/Contents/Resources/
-        let hostResources = bundle.bundleURL
+        let hostResourcesURL = bundle.bundleURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Contents/Resources/zpack").path
-        if FileManager.default.isExecutableFile(atPath: hostResources) {
-            return hostResources
+            .appendingPathComponent("Contents")
+            .appendingPathComponent("Resources")
+            .appendingPathComponent("zpack")
+        if FileManager.default.isExecutableFile(atPath: hostResourcesURL.path) {
+            return hostResourcesURL.path
         }
-        if FileManager.default.isExecutableFile(atPath: "/usr/local/bin/zpack") {
-            return "/usr/local/bin/zpack"
+        let localBin = URL(fileURLWithPath: "/usr/local/bin").appendingPathComponent("zpack").path
+        if FileManager.default.isExecutableFile(atPath: localBin) {
+            return localBin
         }
-        let expand = NSString(string: "~/WebstormProjects/zpack/bin/zpack").expandingTildeInPath
-        if FileManager.default.isExecutableFile(atPath: expand) { return expand }
-        return "/usr/local/bin/zpack"
+        let repoBin = URL(fileURLWithPath: NSString(string: "~/WebstormProjects/zpack").expandingTildeInPath)
+            .appendingPathComponent("bin")
+            .appendingPathComponent("zpack").path
+        if FileManager.default.isExecutableFile(atPath: repoBin) {
+            return repoBin
+        }
+        return hostResourcesURL.path
     }
-    
+
     override init() {
         super.init()
         FIFinderSyncController.default().directoryURLs = [URL(fileURLWithPath: "/")]
     }
-    
+
     override func menu(for menuKind: FIMenuKind) -> NSMenu {
         let items = FIFinderSyncController.default().selectedItemURLs() ?? []
         guard !items.isEmpty else { return NSMenu() }
-        // 菜单构建时快照选中路径——动作触发时（菜单已关）selectedItemURLs 可能拿不回
-        selectionSnapshot = items.map(\.path)
-        diag("menu 构建：选中 \(items.count) 项")
-        
-        // 分类：归档 vs 非归档（用 zpack list 魔数判定）
-        var archives: [URL] = []
-        var plain: [URL] = []
-        for url in items {
-            var isDir: ObjCBool = false
-            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            if isDir.boolValue { plain.append(url); continue }
-            if isArchive(url) { archives.append(url) } else { plain.append(url) }
-        }
-        
-        let submenu = NSMenu()
 
-        // 子菜单纯文字（只有一级 zpack 入口挂图标——克制不喧宾夺主）
-        if !plain.isEmpty {
-            let zipItem = submenu.addItem(withTitle: "压缩为 ZIP", action: #selector(runZip(_:)), keyEquivalent: "")
-            zipItem.target = self
-            let tarItem = submenu.addItem(withTitle: "压缩为 TAR.GZ", action: #selector(runTarGz(_:)), keyEquivalent: "")
-            tarItem.target = self
+        let paths = items.map(\.path)
+        selectionSnapshot = paths
+        diag("menu 构建：选中 \(paths.count) 项")
+
+        let submenu = NSMenu()
+        if let plan = fetchSuggestPlan(for: paths) {
+            populateSubmenu(submenu, plan: plan, paths: paths)
+        } else {
+            populateFallbackSubmenu(submenu, paths: paths)
         }
-        if !plain.isEmpty && !archives.isEmpty {
-            submenu.addItem(NSMenuItem.separator())
-        }
-        if !archives.isEmpty {
-            let extractItem = submenu.addItem(withTitle: "解压到此处", action: #selector(runExtract(_:)), keyEquivalent: "")
-            extractItem.target = self
-            let testItem = submenu.addItem(withTitle: "测试归档", action: #selector(runTest(_:)), keyEquivalent: "")
-            testItem.target = self
-        }
-        
+
         let root = NSMenu()
         let zpackItem = root.addItem(withTitle: "zpack", action: nil, keyEquivalent: "")
-        // 菜单挂「透明底造型版」zpack-menu.icns（SVG 原汁原味、无底板；
-        // app 图标仍是圆角矩形版 zpack.icns——两套图各司其职）
+        // 菜单挂「透明底造型版」zpack-menu.icns（SVG 原汁原味、无底板；app 本体仍是圆角矩形 zpack.icns）
         if let iconPath = Bundle(for: FinderSync.self).path(forResource: "zpack-menu", ofType: "icns"),
            let icon = NSImage(contentsOfFile: iconPath) {
             icon.size = NSSize(width: 16, height: 16)
-            icon.isTemplate = false  // 保彩色造型（true 会变单色剪影）
+            icon.isTemplate = false
             zpackItem.image = icon
         }
         zpackItem.submenu = submenu
         return root
     }
-    
-    // MARK: - 归档判定（zpack list 退出码 = 魔数识别）
-    private func isArchive(_ url: URL) -> Bool {
+
+    // MARK: - 单次调用 `zpack suggest` 取得上下文推荐计划
+
+    private func fetchSuggestPlan(for paths: [String]) -> SuggestPlanData? {
+        let engine = zpackPath
+        guard FileManager.default.isExecutableFile(atPath: engine) else {
+            diag("zpack 引擎不可执行：\(engine)")
+            return nil
+        }
+
         let task = Process()
-        task.executableURL = URL(fileURLWithPath: zpackPath)
-        task.arguments = ["list", url.path]
-        task.standardOutput = Pipe()
+        task.executableURL = URL(fileURLWithPath: engine)
+        var arguments = ["suggest"]
+        if paths.count > Self.fastNoProbeThreshold {
+            arguments.append("--no-probe")
+        }
+        arguments.append("--")
+        arguments.append(contentsOf: paths)
+        task.arguments = arguments
+
+        let outPipe = Pipe()
+        task.standardOutput = outPipe
         task.standardError = Pipe()
-        do { try task.run(); task.waitUntilExit() } catch { return false }
-        return task.terminationStatus == 0
-    }
-    
-    // MARK: - 动作（不在沙箱扩展里干活——唤醒宿主 app 执行 + 弹窗，Bandizip 同构）
 
-    @objc func runZip(_ sender: NSMenuItem) {
-        diag("动作触发：zip")
-        dispatchToHost(verb: "zip", paths: selectedPaths())
+        do {
+            try task.run()
+        } catch {
+            diag("启动 zpack suggest 失败：\(error.localizedDescription)")
+            return nil
+        }
+
+        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        guard task.terminationStatus == 0 else {
+            diag("zpack suggest 退出码异常：\(task.terminationStatus)")
+            return nil
+        }
+        guard let envelope = try? JSONDecoder().decode(SuggestEnvelope.self, from: data),
+              envelope.is_success == true,
+              let plan = envelope.data else {
+            diag("zpack suggest JSON 解码失败")
+            return nil
+        }
+        return plan
     }
 
-    @objc func runTarGz(_ sender: NSMenuItem) {
-        diag("动作触发：targz")
-        dispatchToHost(verb: "targz", paths: selectedPaths())
+    // MARK: - 动态组装上下文二级菜单
+
+    private func populateSubmenu(_ submenu: NSMenu, plan: SuggestPlanData, paths: [String]) {
+        if !plan.kind_label.isEmpty {
+            let header = NSMenuItem(title: plan.kind_label, action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            submenu.addItem(header)
+            submenu.addItem(NSMenuItem.separator())
+        }
+
+        // 单归档场景在「解压归档」后顺手保留「测试归档」直跑项，覆盖原有全部右键能力
+        var expandedPrimary: [SuggestActionData] = []
+        for action in plan.primary {
+            expandedPrimary.append(action)
+            if action.page_id == "extract", paths.count == 1 {
+                expandedPrimary.append(SuggestActionData(
+                    page_id: "archive",
+                    title: "测试归档",
+                    description: "校验归档完整性",
+                    badge: nil,
+                    hash_mode: nil,
+                    mode: "direct",
+                    cli_args: ["test", paths[0]]
+                ))
+            }
+        }
+
+        let primaryVisible = Array(expandedPrimary.prefix(Self.maxPrimaryVisible))
+        let primaryOverflow = Array(expandedPrimary.dropFirst(Self.maxPrimaryVisible))
+
+        for action in primaryVisible {
+            submenu.addItem(makeActionMenuItem(action: action, paths: paths))
+        }
+
+        // 「更多工具 ▸」汇总溢出主推荐 + 同类扩展工具 + 通用操作 + TAR.GZ 快捷打包
+        var secondaryGroups: [[NSMenuItem]] = []
+        let moreActions = primaryOverflow + plan.more
+        if !moreActions.isEmpty {
+            secondaryGroups.append(moreActions.map { makeActionMenuItem(action: $0, paths: paths) })
+        }
+        var universalItems = plan.universal.map { makeActionMenuItem(action: $0, paths: paths) }
+        universalItems.append(makeTarGzMenuItem(paths: paths))
+        if !universalItems.isEmpty {
+            secondaryGroups.append(universalItems)
+        }
+
+        if !secondaryGroups.isEmpty {
+            submenu.addItem(NSMenuItem.separator())
+            let moreMenu = NSMenu()
+            for (groupIdx, groupItems) in secondaryGroups.enumerated() {
+                if groupIdx > 0 {
+                    moreMenu.addItem(NSMenuItem.separator())
+                }
+                for item in groupItems {
+                    moreMenu.addItem(item)
+                }
+            }
+            let moreRoot = NSMenuItem(title: "更多工具", action: nil, keyEquivalent: "")
+            moreRoot.submenu = moreMenu
+            submenu.addItem(moreRoot)
+        }
+
+        submenu.addItem(NSMenuItem.separator())
+        submenu.addItem(makeOpenHomeMenuItem(paths: paths))
     }
 
-    @objc func runExtract(_ sender: NSMenuItem) {
-        diag("动作触发：extract")
-        dispatchToHost(verb: "extract", paths: selectedPaths())
+    private func populateFallbackSubmenu(_ submenu: NSMenu, paths: [String]) {
+        let zipAction = SuggestActionData(
+            page_id: "compress",
+            title: "压缩为 ZIP",
+            description: "打包为 ZIP 归档",
+            badge: nil,
+            hash_mode: nil,
+            mode: "direct",
+            cli_args: ["compress"] + paths
+        )
+        submenu.addItem(makeActionMenuItem(action: zipAction, paths: paths))
+        submenu.addItem(makeTarGzMenuItem(paths: paths))
+        submenu.addItem(NSMenuItem.separator())
+        submenu.addItem(makeOpenHomeMenuItem(paths: paths))
     }
 
-    @objc func runTest(_ sender: NSMenuItem) {
-        diag("动作触发：test")
-        dispatchToHost(verb: "test", paths: selectedPaths())
+    private func makeActionMenuItem(action: SuggestActionData, paths: [String]) -> NSMenuItem {
+        let isGui = action.mode != "direct" || (action.cli_args?.isEmpty ?? true)
+        let displayTitle = isGui ? "\(action.title)…" : action.title
+        let item = NSMenuItem(title: displayTitle, action: #selector(triggerAction(_:)), keyEquivalent: "")
+        item.target = self
+        item.toolTip = action.description
+        item.representedObject = MenuActionPayload(
+            mode: isGui ? "gui" : "direct",
+            title: action.title,
+            pageId: action.page_id,
+            hashMode: action.hash_mode,
+            cliArgs: isGui ? nil : action.cli_args,
+            paths: paths
+        )
+        return item
+    }
+
+    private func makeTarGzMenuItem(paths: [String]) -> NSMenuItem {
+        let item = NSMenuItem(title: "压缩为 TAR.GZ", action: #selector(triggerAction(_:)), keyEquivalent: "")
+        item.target = self
+        let targetArgs: [String]
+        if let firstPath = paths.first {
+            let firstURL = URL(fileURLWithPath: firstPath)
+            let stem = firstURL.deletingPathExtension().lastPathComponent
+            let outURL = firstURL.deletingLastPathComponent().appendingPathComponent("\(stem).tar.gz")
+            targetArgs = ["compress"] + paths + ["--output", outURL.path]
+        } else {
+            targetArgs = ["compress"] + paths
+        }
+        item.representedObject = MenuActionPayload(
+            mode: "direct",
+            title: "压缩为 TAR.GZ",
+            pageId: "compress",
+            hashMode: nil,
+            cliArgs: targetArgs,
+            paths: paths
+        )
+        return item
+    }
+
+    private func makeOpenHomeMenuItem(paths: [String]) -> NSMenuItem {
+        let item = NSMenuItem(title: "在 zpack 万能入口打开…", action: #selector(triggerAction(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = MenuActionPayload(
+            mode: "gui",
+            title: "万能入口",
+            pageId: "home",
+            hashMode: nil,
+            cliArgs: nil,
+            paths: paths
+        )
+        return item
+    }
+
+    // MARK: - 动作派发（写自家沙箱容器任务文件 + 无参唤醒非沙箱宿主）
+
+    @objc private func triggerAction(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? MenuActionPayload else {
+            diag("triggerAction 缺少 representedObject")
+            return
+        }
+        let resolvedPaths = payload.paths.isEmpty ? selectedPaths() : payload.paths
+        guard !resolvedPaths.isEmpty else { return }
+
+        var job: [String: Any] = [
+            "mode": payload.mode,
+            "title": payload.title,
+            "page_id": payload.pageId,
+            "paths": resolvedPaths,
+        ]
+        if let hashMode = payload.hashMode {
+            job["hash_mode"] = hashMode
+        }
+        if let cliArgs = payload.cliArgs {
+            job["cli_args"] = cliArgs
+        }
+
+        diag("dispatch mode=\(payload.mode) page=\(payload.pageId) title=\(payload.title) count=\(resolvedPaths.count)")
+        dispatchJobToHost(job)
     }
 
     private func selectedPaths() -> [String] {
-        // 快照优先；无快照兜底现取（带诊断日志定位空路径来源）
         let live = (FIFinderSyncController.default().selectedItemURLs() ?? []).map(\.path)
-        let result = selectionSnapshot.isEmpty ? live : selectionSnapshot
-        diag("selectedPaths：snapshot=\(selectionSnapshot.count) live=\(live.count) 用 \(result.count)")
-        return result
+        return selectionSnapshot.isEmpty ? live : selectionSnapshot
     }
 
-    // 分派主通道：任务文件 + LS 拉起宿主（全可靠原语——沙箱内写自家容器 100% 合法、
-    // 宿主非沙箱可读任意路径、进程启动不走任何事件投递；GURL 在本机实测不可达）
-    private func dispatchToHost(verb: String, paths: [String]) {
-        diag("dispatch verb=\(verb) paths=\(paths)")
-        guard !paths.isEmpty else { return }
-        // 1) 任务 JSON 写进自家容器（NSHomeDirectory=沙箱容器根）
-        let jobURL = URL(fileURLWithPath: NSHomeDirectory() + "/zpack-job.json")
-        let job: [String: Any] = ["verb": verb, "paths": paths]
+    // 沙箱内写自家容器（100% 合法）→ 无参拉起非沙箱宿主（规避沙箱 LS 丢参数与 GURL 不可达）
+    private func dispatchJobToHost(_ job: [String: Any]) {
+        let homeURL = URL(fileURLWithPath: NSHomeDirectory())
+        let jobURL = homeURL.appendingPathComponent("zpack-job.json")
+        let tmpURL = homeURL.appendingPathComponent(".zpack-job.tmp")
         guard JSONSerialization.isValidJSONObject(job),
               let data = try? JSONSerialization.data(withJSONObject: job) else {
-            diag("任务 JSON 构造失败"); return
+            diag("任务 JSON 构造失败")
+            return
         }
-        do { try data.write(to: jobURL) } catch {
-            diag("任务文件写入失败：\(error.localizedDescription)"); return
+        do {
+            try data.write(to: tmpURL, options: .atomic)
+            _ = try? FileManager.default.removeItem(at: jobURL)
+            try FileManager.default.moveItem(at: tmpURL, to: jobURL)
+        } catch {
+            diag("任务文件写入失败：\(error.localizedDescription)")
+            return
         }
-        diag("任务文件已写 \(jobURL.path)")
-        // 2) 拉起宿主（不带参数——宿主自己读任务文件）
+
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         NSWorkspace.shared.openApplication(at: appHostURL(), configuration: configuration) { runningApp, error in
             if let error = error {
                 self.diag("拉起宿主失败：\(error.localizedDescription)")
             } else {
-                self.diag("宿主已拉起 \(runningApp?.bundleIdentifier ?? "?")——它会来读任务文件")
+                self.diag("宿主已拉起 \(runningApp?.bundleIdentifier ?? "?")")
             }
         }
     }
@@ -159,17 +372,18 @@ class FinderSync: FIFinderSync {
             .deletingLastPathComponent()
     }
 
-    // MARK: - 文件探针（沙箱容器内写自家=永远合法；统一日志在 appex 里不可靠）
+    // MARK: - 沙箱容器诊断日志（写自家容器永远合法）
+
     private func diag(_ message: String) {
         let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .short, timeStyle: .medium)
         let line = "\(stamp) \(message)\n"
-        let url = URL(fileURLWithPath: NSHomeDirectory() + "/zpack-diag.log")
-        if let handle = FileHandle(forWritingAtPath: url.path) {
+        let logURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("zpack-diag.log")
+        if let handle = FileHandle(forWritingAtPath: logURL.path) {
             handle.seekToEndOfFile()
             if let data = line.data(using: .utf8) { handle.write(data) }
             try? handle.close()
         } else {
-            try? line.data(using: .utf8)?.write(to: url)
+            try? line.data(using: .utf8)?.write(to: logURL)
         }
     }
 }
