@@ -115,14 +115,21 @@ fn env_candidate(
     candidates.into_iter().find(|path| is_engine(path))
 }
 
-/// 壳的同目录与应用包 Resources
+/// 壳的同目录与应用包 Resources（同时兼容 Windows/Linux Tauri 安装目录 `<exe_dir>/resources/zpack(.exe)`
+/// 与 macOS `.app/Contents/Resources/zpack`）
 fn sibling_candidate(exe_dir: &Path) -> Option<PathBuf> {
-    let sibling = exe_dir.join(ENGINE_NAME);
-    if is_engine(&sibling) {
-        return Some(sibling);
+    let mut candidates = vec![
+        exe_dir.join(ENGINE_NAME),
+        exe_dir.join("resources").join(ENGINE_NAME),
+        exe_dir.join("Resources").join(ENGINE_NAME),
+    ];
+    if let Some(parent_dir) = exe_dir.parent() {
+        candidates.push(parent_dir.join("Resources").join(ENGINE_NAME));
+        candidates.push(parent_dir.join("resources").join(ENGINE_NAME));
     }
-    let resource = exe_dir.parent()?.join("Resources").join(ENGINE_NAME);
-    is_engine(&resource).then_some(resource)
+    candidates
+        .into_iter()
+        .find(|candidate| is_engine(candidate))
 }
 
 /// 从 `start` 往上找 `<dir>/target/<profile>/zpack`
@@ -285,6 +292,16 @@ mod tests {
         let sibling = exe_dir.join(ENGINE_NAME);
         touch_executable(&sibling);
         assert_eq!(find(None, Some(&exe_dir), &current_dir), Ok(sibling));
+
+        // Windows / Linux Tauri 安装形态：`<install_dir>/zpack-tauri(.exe)` 旁边的 `<install_dir>/resources/zpack(.exe)`
+        let win_install_dir = scratch.0.join("win-app");
+        std::fs::create_dir_all(win_install_dir.join("resources")).expect("建 resources 子目录");
+        let bundled_win_engine = win_install_dir.join("resources").join(ENGINE_NAME);
+        touch_executable(&bundled_win_engine);
+        assert_eq!(
+            find(None, Some(&win_install_dir), &current_dir),
+            Ok(bundled_win_engine)
+        );
     }
 
     /// 仓库的 target：从壳所在目录往上找得到；壳不在仓库里（比如 /usr/bin）就看当前目录

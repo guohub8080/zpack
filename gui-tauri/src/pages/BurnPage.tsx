@@ -134,31 +134,20 @@ function deviceShortTarget(device: BurnDevice): string {
   return combined || `#${device.index + 1}`;
 }
 
-function deviceOverwritable(device: BurnDevice | undefined): boolean {
+function deviceRewritable(device: BurnDevice | undefined): boolean {
   if (!device) {
     return false;
   }
   return (
-    device.media === "DVD+RW" ||
-    device.media === "DVD+RW DL" ||
-    device.media === "DVD-RAM"
-  );
-}
-
-function deviceErasable(device: BurnDevice | undefined): boolean {
-  if (!device) {
-    return false;
-  }
-  return (
-    (device.media.includes("RW") || device.media.includes("RE")) &&
-    !deviceOverwritable(device)
+    device.media.includes("RW") ||
+    device.media.includes("RE") ||
+    device.media.includes("DVD-RAM")
   );
 }
 
 function deviceCaution(
   device: BurnDevice | undefined,
-  erasable: boolean,
-  overwritable: boolean,
+  rewritable: boolean,
   blankBeforeBurn: boolean,
   holdsDiscImage: boolean,
   isMacHost: boolean,
@@ -171,33 +160,29 @@ function deviceCaution(
   if (device.status === "no-media") {
     return "未检测到光盘，放盘合舱后点刷新";
   }
-  if (device.status === "full" && !overwritable && !(erasable && blankBeforeBurn)) {
-    return erasable
-      ? "光盘已写满，请勾选先擦空再烧或更换光盘"
+  const willErase = rewritable && blankBeforeBurn;
+  if (device.status === "full" && !willErase) {
+    return rewritable
+      ? "光盘已写满，请勾选先擦空再烧以整盘重写并释放空间"
       : "光盘已封盘，不可再追加或修改，请更换光盘";
   }
   if (windowsLiveUdfBlocked) {
+    if (rewritable) {
+      return isWindowsHost
+        ? "这张可重写光盘是 Windows 类似于 U 盘私有格式，zpack 无法直接续刻，请勾选先擦空再烧以改用通用格式重写。"
+        : "这张可重写光盘是 Windows 类似于 U 盘格式，其他系统无法续刻，请勾选先擦空再烧以整盘擦除后重新写入。";
+    }
     return isWindowsHost
       ? "这张盘是 Windows 类似于 U 盘私有格式，只能在 Windows 资源管理器里读写，其他系统无法续刻。如需跨系统通用追加，请换空白盘用 zpack 刻录。"
       : "这张盘是 Windows 类似于 U 盘格式，只能在 Windows 资源管理器里继续写入，其他系统只能读取不能续刻，强行写入会导致整盘变空。";
   }
-  if (
-    isMacHost &&
-    device.status === "appendable" &&
-    !overwritable &&
-    !(erasable && blankBeforeBurn)
-  ) {
-    return erasable
+  if (isMacHost && device.status === "appendable" && !willErase) {
+    return rewritable
       ? "macOS 不支持续刻，请勾选先擦空再烧或换空白盘"
       : "macOS 不支持多区段续刻，请换空白光盘";
   }
-  if (
-    holdsDiscImage &&
-    device.status === "appendable" &&
-    !overwritable &&
-    !(erasable && blankBeforeBurn)
-  ) {
-    return erasable
+  if (holdsDiscImage && device.status === "appendable" && !willErase) {
+    return rewritable
       ? "刻录镜像需整盘写入，请勾选先擦空再烧"
       : "刻录镜像需使用空白光盘";
   }
@@ -465,29 +450,25 @@ export function BurnPage() {
     };
   }, [selectedDeviceIdx, selectedDevicePath, selectedDeviceStatus, probeGeneration]);
 
-  const overwritable = deviceOverwritable(selectedDevice);
-  const erasable = deviceErasable(selectedDevice);
-  const willEraseExisting = Boolean(erasable && burnState.blankBeforeBurn);
+  const rewritable = deviceRewritable(selectedDevice);
+  const willEraseExisting = Boolean(rewritable && burnState.blankBeforeBurn);
   const holdsDiscImage =
     burnState.entries.length === 1 &&
     isDiscImageEntry(burnState.entries[0].path, burnState.entries[0].isDir);
   const macMultisessionBlocked = Boolean(
     isMacHost &&
       selectedDevice?.status === "appendable" &&
-      !overwritable &&
       !willEraseExisting,
   );
   const isWindowsLiveUdfDisc = discSummary.filesystem === "UDF";
   const windowsLiveUdfBlocked = Boolean(
     isWindowsLiveUdfDisc &&
       selectedDevice?.status === "appendable" &&
-      !overwritable &&
       !willEraseExisting,
   );
   const caution = deviceCaution(
     selectedDevice,
-    erasable,
-    overwritable,
+    rewritable,
     burnState.blankBeforeBurn,
     holdsDiscImage,
     isMacHost,
@@ -523,7 +504,7 @@ export function BurnPage() {
     if (!selectedDevice || selectedDevice.status === "no-media") {
       return null;
     }
-    if (willEraseExisting || overwritable) {
+    if (willEraseExisting) {
       return defaultTo(discTotalBytes, discFreeBytes);
     }
     if (selectedDevice.status === "blank") {
@@ -533,7 +514,7 @@ export function BurnPage() {
       return discFreeBytes;
     }
     return 0;
-  }, [discFreeBytes, discTotalBytes, overwritable, selectedDevice, willEraseExisting]);
+  }, [discFreeBytes, discTotalBytes, selectedDevice, willEraseExisting]);
 
   const exceedsDiscCapacity = Boolean(
     !isNull(effectiveAvailableBytes) &&
@@ -659,24 +640,23 @@ export function BurnPage() {
     if (selectedDevice?.status === "no-media") {
       return "未检测到光盘";
     }
-    if (selectedDevice?.status === "full" && !overwritable && !willEraseExisting) {
-      return erasable ? "光盘已满，请先勾选擦空" : "光盘已封盘，请更换光盘";
+    if (selectedDevice?.status === "full" && !willEraseExisting) {
+      return rewritable ? "光盘已满，请先勾选擦空" : "光盘已封盘，请更换光盘";
     }
     if (windowsLiveUdfBlocked) {
-      return "Windows U盘模式不可续刻";
+      return rewritable ? "请先勾选擦空再重写" : "Windows U盘模式不可续刻";
     }
     if (macMultisessionBlocked) {
-      return erasable
+      return rewritable
         ? "macOS 不支持续刻，请先擦空"
         : "macOS 不支持续刻，请换空白盘";
     }
     if (
       holdsDiscImage &&
       selectedDevice?.status === "appendable" &&
-      !overwritable &&
       !willEraseExisting
     ) {
-      return "刻录镜像需空白光盘";
+      return rewritable ? "刻录镜像请先勾选擦空" : "刻录镜像需空白光盘";
     }
     if (exceedsDiscCapacity) {
       return "超出光盘可用空间";
@@ -1295,10 +1275,10 @@ export function BurnPage() {
           </div>
         </FieldRow>
 
-        {erasable && selectedDevice && (
+        {rewritable && selectedDevice && (
           <FieldRow
             label="先擦空再烧"
-            hint={`清空这张 ${selectedDevice.media} 后重新写入`}
+            hint={`清空这张 ${selectedDevice.media} 并释放全部空间后重新写入`}
           >
             <Checkbox
               checked={burnState.blankBeforeBurn}
@@ -1308,7 +1288,7 @@ export function BurnPage() {
                   blankBeforeBurn,
                 }))
               }
-              label="写入前快速擦除可重写光盘"
+              label="写入前清空整张可重写光盘"
               className="pt-0.5"
             />
           </FieldRow>
