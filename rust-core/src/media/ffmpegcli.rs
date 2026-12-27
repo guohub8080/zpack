@@ -198,10 +198,7 @@ pub fn run_once(tool: Tool, args: &[CString]) -> Option<i32> {
         return Some(engine::run_once(tool, args));
     }
     let external_bin = tool.resolve_external()?;
-    let str_args: Vec<&str> = args
-        .iter()
-        .filter_map(|arg| arg.to_str().ok())
-        .collect();
+    let str_args: Vec<&str> = args.iter().filter_map(|arg| arg.to_str().ok()).collect();
     let status = std::process::Command::new(external_bin)
         .args(&str_args)
         .status()
@@ -229,9 +226,13 @@ mod engine {
     type CliMain = unsafe extern "C" fn(c_int, *const *mut c_char) -> c_int;
 
     unsafe extern "C" {
-        /// C 运行时的 stdout（libc crate 在 apple 目标上不导出它；符号名带前导下划线）
+        /// C 运行时的 stdout（仅 Unix：macOS 导出 `__stdoutp`；Windows UCRT 下 `stdout` 是 `__acrt_iob_func(1)` 宏而非全局数据符号）
+        #[cfg(unix)]
         #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
         static mut stdout: *mut libc::FILE;
+
+        /// 刷空全部 C stdio 输出流（传入空指针时刷新进程内所有打开的输出流）
+        fn fflush(stream: *mut c_void) -> c_int;
 
         /// libavutil 的日志回调（默认是 av_log_default_callback，写 stderr）
         fn av_log_set_callback(callback: LogCallback);
@@ -282,7 +283,7 @@ mod engine {
             }
         };
         unsafe {
-            libc::fflush(std::ptr::null_mut());
+            fflush(std::ptr::null_mut());
         }
         exit_code
     }
@@ -298,7 +299,21 @@ mod engine {
         }
     }
 
-    /// 调 C main：stdout 钉成行缓冲（管道 / 重定向下 C stdio 不 flush 的防御），
+    #[cfg(unix)]
+    unsafe fn pin_stdout_line_buffered() {
+        // SAFETY: Unix libc 支持对 `stdout` 设行缓冲（size=0 由运行时分配默认缓冲）
+        unsafe {
+            libc::setvbuf(stdout, std::ptr::null_mut(), libc::_IOLBF, 0);
+        }
+    }
+
+    #[cfg(not(unix))]
+    unsafe fn pin_stdout_line_buffered() {
+        // Windows UCRT 下 `setvbuf(..., _IOLBF, 0)` 对 size=0 会触发参数校验 fastfail（0xc0000409），
+        // 由 `run_once` 收尾的 `fflush(NULL)` 统一刷新缓冲。
+    }
+
+    /// 调 C main：Unix 下把 stdout 钉成行缓冲（管道 / 重定向下 C stdio 不 flush 的防御），
     /// argv[0] = 程序名（报错与用法文本里引用它），实参从 argv[1] 起，末位 NULL
     unsafe fn call_main(main: CliMain, program_name: &'static CStr, args: &[CString]) -> i32 {
         let mut argv: Vec<*mut c_char> = Vec::with_capacity(args.len() + 2);
@@ -306,7 +321,7 @@ mod engine {
         argv.extend(args.iter().map(|arg| arg.as_ptr() as *mut c_char));
         argv.push(std::ptr::null_mut());
         unsafe {
-            libc::setvbuf(stdout, std::ptr::null_mut(), libc::_IOLBF, 0);
+            pin_stdout_line_buffered();
             main(args.len() as c_int + 1, argv.as_ptr())
         }
     }

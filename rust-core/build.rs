@@ -67,24 +67,25 @@ fn main() {
 
 /// 7z 对象用到的 Windows 系统库：7-Zip 自己的 Build.mak `LIBS`，加头文件里 `#pragma comment(lib)` 点名的
 /// `uuid.lib`（全是出厂 DLL）
-const SEVENZ_WINDOWS_SYSTEM_LIBS: [&str; 6] = [
-    "oleaut32", "ole32", "user32", "advapi32", "shell32", "uuid",
-];
+const SEVENZ_WINDOWS_SYSTEM_LIBS: [&str; 6] =
+    ["oleaut32", "ole32", "user32", "advapi32", "shell32", "uuid"];
 
-/// 官方 7-Zip C++ 静态库在不在：在就链进来并发 `has_sevenz_cli`；不在（Linux 产线待铺）
-/// 时 `archive::sevenzcli` 走桩、7z 写入报「需完整版」。
-/// mac 的库是 `ld -r` 合并后的单一成员归档；Windows 的库是整包对象归档，必须 whole-archive——
-/// 7z 的格式 / 编码器注册靠静态构造函数，普通按需拉取的静态库拉不到这些注册对象（命令全 E_NOTIMPL）
+/// 官方 7-Zip C++ 静态库在不在：在就链进来并发 `has_sevenz_cli`；不在时 `archive::sevenzcli` 走桩、7z 写入报「需完整版」。
+/// mac/linux 的库是 `ld -r` 合并后的单一成员归档；Windows 的库（MSVC `zpack_7zcli.lib` 或 MinGW `libzpack_7zcli.a`）
+/// 是整包对象归档，必须 whole-archive——7z 的格式 / 编码器注册靠静态构造函数，普通按需拉取的静态库拉不到这些注册对象（命令全 E_NOTIMPL）
 fn link_sevenz_cli() {
     println!("cargo:rustc-check-cfg=cfg(has_sevenz_cli)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    // 库名随平台产线（mac/linux：.a；windows：MSVC 的 .lib）；别的目标平台即使目录里有也不能链
-    let lib_file = match target_os.as_str() {
-        "macos" | "linux" => "libzpack_7zcli.a",
-        "windows" => "zpack_7zcli.lib",
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    // 库名随平台与工具链产线（mac/linux 与 windows-gnu：.a；windows-msvc：.lib）；别的目标平台即使目录里有也不能混链
+    let lib_file = match (target_os.as_str(), target_env.as_str()) {
+        ("macos" | "linux", _) => "libzpack_7zcli.a",
+        ("windows", "msvc") => "zpack_7zcli.lib",
+        ("windows", _) => "libzpack_7zcli.a",
         _ => return,
     };
-    let Some(prefix_dir) = platform_prefix_dir(&target_os, &[SEVENZ_PREFIX_ENV, FFMPEG_PREFIX_ENV]) else {
+    let Some(prefix_dir) = platform_prefix_dir(&target_os, &[SEVENZ_PREFIX_ENV, FFMPEG_PREFIX_ENV])
+    else {
         return;
     };
     let libs_dir = prefix_dir.join("lib");
@@ -96,8 +97,21 @@ fn link_sevenz_cli() {
     }
     println!("cargo:rustc-link-search=native={}", libs_dir.display());
     if target_os == "windows" {
-        // 7z 对象是 MSVC /MD 编的（动态 UCRT，与 Rust 同一套 CRT）；注册 ctor 靠 whole-archive 整包链入
+        // Windows（MSVC /MD 或 MSYS2/UCRT64 GNU）均共享动态 UCRT；注册 ctor 靠 whole-archive 整包链入
         println!("cargo:rustc-link-lib=static:+whole-archive=zpack_7zcli");
+        if target_env != "msvc" {
+            if libs_dir.join("libstdc++.a").is_file() {
+                println!("cargo:rustc-link-lib=static=stdc++");
+            } else {
+                println!("cargo:rustc-link-lib=stdc++");
+            }
+            if libs_dir.join("libwinpthread.a").is_file() {
+                println!("cargo:rustc-link-lib=static=winpthread");
+            } else if libs_dir.join("libpthread.a").is_file() {
+                println!("cargo:rustc-link-lib=static=pthread");
+            }
+            println!("cargo:rustc-link-lib=gdi32");
+        }
         for lib in SEVENZ_WINDOWS_SYSTEM_LIBS {
             println!("cargo:rustc-link-lib={lib}");
         }
@@ -186,14 +200,37 @@ const FFMPEG_LINUX_LIBAV_LIBS: [&str; 15] = [
     "x265",
 ];
 
+/// Windows（MSYS2/UCRT64 GNU ld）静态运行库顺序：压缩与编码静态库排前，`stdc++` 居中，
+/// `winpthread` 排最后（`liblzma.a` 与 `libstdc++.a` 内部均引用 `pthread_*`，见 Windows 陷阱 #19）
+const FFMPEG_WINDOWS_STATIC_RUNTIME_LIBS: [&str; 7] = [
+    "z",
+    "bz2",
+    "lzma",
+    "iconv",
+    "stdc++",
+    "atomic",
+    "winpthread",
+];
+
+/// Windows 侧 libav / avdevice / schannel / mediafoundation 用到的系统出厂库与静态 GUID 库（零非系统 DLL）
+const FFMPEG_WINDOWS_SYSTEM_LIBS: [&str; 22] = [
+    "ws2_32", "secur32", "bcrypt", "ncrypt", "crypt32", "ole32", "oleaut32", "uuid", "strmiids",
+    "mfuuid", "gdi32", "user32", "advapi32", "shell32", "shlwapi", "psapi", "vfw32", "avicap32",
+    "winmm", "imm32", "cfgmgr32", "userenv",
+];
+
 /// 官方 ffmpeg / ffprobe CLI 与它们依赖的静态 libav 家族在不在：都在就链进来。
 /// 对象库发 `has_ffmpeg_cli` / `has_ffprobe_cli`（分别看两份库在不在）；libav 家族不在时两份都链不上——
-/// 那是「完整版」才有的东西（`build_cli/{mac,linux}/build.sh` 产线），纯构建下媒体家族与 ffmpeg 透传报「需完整版」。
+/// 那是「完整版」才有的东西（`build_cli/{mac,linux,windows}/build.sh` 产线），纯构建下媒体家族与 ffmpeg 透传报「需完整版」。
 fn link_ffmpeg_tools() {
     println!("cargo:rustc-check-cfg=cfg(has_ffmpeg_cli)");
     println!("cargo:rustc-check-cfg=cfg(has_ffprobe_cli)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "macos" && target_os != "linux" {
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let supports_static_ffmpeg = target_os == "macos"
+        || target_os == "linux"
+        || (target_os == "windows" && target_env != "msvc");
+    if !supports_static_ffmpeg {
         return;
     }
     let Some(prefix_dir) = platform_prefix_dir(&target_os, &[FFMPEG_PREFIX_ENV]) else {
@@ -241,6 +278,28 @@ fn link_ffmpeg_tools() {
             } else {
                 println!("cargo:rustc-link-lib={lib}");
             }
+        }
+    } else if target_os == "windows" {
+        // Windows MSYS2/UCRT64 GNU ld 同样为严格单遍解析：libav 按由外向内排列，紧接 prefix 内静态运行库与 Win32 系统库
+        let has_jxl_merged = libs_dir.join("libjxl_merged.a").is_file();
+        let libs: &[&str] = if has_jxl_merged {
+            &FFMPEG_LINUX_LIBAV_LIBS
+        } else {
+            &FFMPEG_LIBAV_LIBS
+        };
+        for lib in libs {
+            println!("cargo:rustc-link-lib=static={lib}");
+        }
+        println!("cargo:rustc-link-lib=static=avutil");
+        for lib in FFMPEG_WINDOWS_STATIC_RUNTIME_LIBS {
+            if libs_dir.join(format!("lib{lib}.a")).is_file() {
+                println!("cargo:rustc-link-lib=static={lib}");
+            } else if lib == "winpthread" && libs_dir.join("libpthread.a").is_file() {
+                println!("cargo:rustc-link-lib=static=pthread");
+            }
+        }
+        for lib in FFMPEG_WINDOWS_SYSTEM_LIBS {
+            println!("cargo:rustc-link-lib={lib}");
         }
     } else {
         for lib in FFMPEG_LIBAV_LIBS {
@@ -290,8 +349,14 @@ fn embed_ocr_models() {
     let det_resolved = det_path.canonicalize().unwrap_or(det_path);
     let rec_resolved = rec_path.canonicalize().unwrap_or(rec_path);
     let dict_resolved = dict_path.canonicalize().unwrap_or(dict_path);
-    println!("cargo:rustc-env=ZPACK_OCR_DET_PATH={}", det_resolved.display());
-    println!("cargo:rustc-env=ZPACK_OCR_REC_PATH={}", rec_resolved.display());
+    println!(
+        "cargo:rustc-env=ZPACK_OCR_DET_PATH={}",
+        det_resolved.display()
+    );
+    println!(
+        "cargo:rustc-env=ZPACK_OCR_REC_PATH={}",
+        rec_resolved.display()
+    );
     println!(
         "cargo:rustc-env=ZPACK_OCR_DICT_PATH={}",
         dict_resolved.display()
