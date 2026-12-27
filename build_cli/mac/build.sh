@@ -11,6 +11,11 @@ PREFIX="$ROOT/prefix"
 [ -f "$PREFIX/lib/libzpack_ffprobe_cli.a" ] || bash "$ROOT/ffprobe_static.sh" \
   || echo "提示：ffprobe 直调库没有铸成（需要 build_cli/mac/src/ffmpeg 的对象在）"
 
+OCR_DIR="${ZPACK_OCR_MODEL_DIR:-$ROOT/../ocr/prefix/ppocrv5-mobile}"
+if [ ! -f "$OCR_DIR/det.mnn" ] || [ ! -f "$OCR_DIR/rec.mnn" ] || [ ! -f "$OCR_DIR/dict.txt" ]; then
+  bash "$ROOT/../ocr/fetch_models.sh"
+fi
+
 echo "── Rust 静态链接构建（release）──"
 export ZPACK_FFMPEG_PREFIX="$PREFIX"
 cargo build --release -p zpack

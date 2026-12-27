@@ -3749,7 +3749,7 @@ fn ui_scale_resizes_shell_persists_and_defaults_higher_on_windows() -> Result<()
 
     app.press("设置")?;
     app.wait_for("界面缩放")?;
-    assert!(chosen(&app.screen(), "100%"), "macOS 默认应选中 100%");
+    assert!(chosen(app.screen(), "100%"), "macOS 默认应选中 100%");
     let base_font = app.screen().span_style("text:界面缩放")?.font_size.0;
     assert_eq!(base_font, 13.0);
 

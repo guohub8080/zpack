@@ -291,8 +291,13 @@ pub(crate) fn paths_from_uris(uris: &[String]) -> Vec<PathBuf> {
 /// 一个 `file:` URL → 本地路径：走标准 `url::Url::to_file_path` 处理各平台盘符 / UNC / 编码，
 /// 仅对尾斜杠做平台根目录安全裁剪（Finder 拖目录带尾 `/`），读不出或含残缺百分号编码一律跳过
 fn path_from_uri(uri: &str) -> Option<PathBuf> {
-    let parsed = url::Url::parse(uri).ok()?;
+    let trimmed_uri = uri.trim();
+    let parsed = url::Url::parse(trimmed_uri).ok()?;
     if parsed.scheme() != "file" || has_invalid_percent_escape(parsed.path()) {
+        return None;
+    }
+    // 裸 `file://` 或 `file://localhost` 不含路径段，`url` 会规范成 `"/"`；在 Unix 上不能误判成根目录
+    if parsed.path() == "/" && (trimmed_uri.ends_with("://") || !trimmed_uri.ends_with('/')) {
         return None;
     }
     let path = parsed.to_file_path().ok()?;

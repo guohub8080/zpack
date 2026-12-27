@@ -1,4 +1,5 @@
-# Windows 云端产线：MSYS2/UCRT64 + 静态 FFmpeg → Rust release zpack.exe
+# Windows 云端产线：MSVC stable-x86_64-pc-windows-msvc + 官方 7-Zip 静态直调 + 内置 PP-OCRv5 → 单文件 zpack.exe
+# 注：Windows 静态 FFmpeg/FFprobe 直链（需补齐 libzpack_ffprobe_cli.a 与 rust-core/build.rs 接线）另行专项打通后并入。
 name: build-windows
 
 on:
@@ -7,6 +8,7 @@ on:
     tags: ['v*']
     paths:
       - 'build_cli/windows/**'
+      - 'build_cli/ocr/**'
       - 'rust-core/**'
       - 'rust-cli/**'
       - 'Cargo.toml'
@@ -21,46 +23,65 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: msys2/setup-msys2@v2
+      - name: 准备 Rust MSVC 工具链（stable-x86_64-pc-windows-msvc）
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: 缓存官方 7-Zip 25.01 静态库（zpack_7zcli.lib）
+        uses: actions/cache@v6
         with:
-          msystem: UCRT64
-          update: true
-          cache: true
-          install: >-
-            git
-            make
-            perl
-            diffutils
-            mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-nasm
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-libiconv
-            mingw-w64-ucrt-x86_64-rust
+          path: build_cli/windows/prefix/lib/zpack_7zcli.lib
+          key: win-sevenz-25.01-${{ hashFiles('build_cli/windows/sevenzip_static.sh', 'build_cli/windows/sevenzip_patch.pl', 'build_cli/windows/sevenzip_host/**') }}
 
-      - name: deps prefix 缓存（编码器全家 + FFmpeg n9.0）
-        uses: actions/cache@v4
+      - name: 缓存 PP-OCRv5-mobile 离线 OCR 权重
+        uses: actions/cache@v6
         with:
-          path: build_cli/windows/prefix
-          key: deps-n9.0-fullcodecs-win-native-v1
+          path: build_cli/ocr/prefix/ppocrv5-mobile
+          key: ocr-ppocrv5-mobile-${{ hashFiles('build_cli/ocr/fetch_models.sh') }}
 
-      - name: 依赖产线（编码器全家 + FFmpeg；缓存未命中时）
-        shell: msys2 {0}
+      - name: 缓存 Cargo 索引与编译产物
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/x86_64-pc-windows-msvc/release/deps
+            target/x86_64-pc-windows-msvc/release/build
+          key: win-cargo-msvc-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            win-cargo-msvc-
+
+      - name: 准备 Windows 静态依赖（7-Zip + PP-OCRv5）
         run: bash build_cli/windows/build.sh deps
 
-      - name: Rust release 构建
-        shell: msys2 {0}
+      - name: Rust release 构建与 PE DLL 审计
         run: bash build_cli/windows/build.sh build
 
-      - name: 冒烟
-        shell: msys2 {0}
+      - name: 实机冒烟（版本 / 7z 静态直调 / 内置 OCR / Windows 光盘刻录单测）
         run: |
           ./bin/zpack.exe --version
+          mkdir -p dev_temp/ci-smoke
+          printf 'zpack windows ci smoke\n' > dev_temp/ci-smoke/hello.txt
+          ./bin/zpack.exe compress dev_temp/ci-smoke/hello.txt -o dev_temp/ci-smoke/out.7z
+          ./bin/zpack.exe test dev_temp/ci-smoke/out.7z
+          ocr_out="$(./bin/zpack.exe image ocr gui-tauri/src-tauri/icons/icon.png --engine builtin)"
+          echo "$ocr_out"
+          echo "$ocr_out" | grep -q '"engine":"builtin-ppocrv5"'
+          rm -rf dev_temp/ci-smoke
+          cargo test --target x86_64-pc-windows-msvc -p rust-core --lib -- burn gopath
+          cargo test --target x86_64-pc-windows-msvc -p rust-core --test sevenz_write
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: zpack-windows-x64
           path: bin/zpack.exe
