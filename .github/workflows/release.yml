@@ -163,11 +163,14 @@ jobs:
             mingw-w64-ucrt-x86_64-xz
             mingw-w64-ucrt-x86_64-rust
 
-      - name: 缓存 Windows 全静态底座（7-Zip + 编码器全家 + FFmpeg n9.0 + FFprobe n9.0）
-        uses: actions/cache@v6
+      - name: 恢复 Windows 全静态底座缓存（7-Zip + 编码器全家 + FFmpeg n9.0 + FFprobe n9.0）
+        id: win-prefix-cache
+        uses: actions/cache/restore@v6
         with:
           path: build_cli/windows/prefix
-          key: win-ucrt64-full-prefix-v1-${{ hashFiles('build_cli/windows/deps_static.sh', 'build_cli/windows/ffprobe_static.sh', 'build_cli/windows/sevenzip_gnu_static.sh', 'build_cli/windows/sevenzip_patch.pl', 'build_cli/windows/sevenzip_host/**') }}
+          key: win-ucrt64-full-prefix-v2-${{ hashFiles('build_cli/windows/deps_static.sh', 'build_cli/windows/ffprobe_static.sh', 'build_cli/windows/sevenzip_gnu_static.sh', 'build_cli/windows/sevenzip_patch.pl', 'build_cli/windows/sevenzip_host/**') }}
+          restore-keys: |
+            win-ucrt64-full-prefix-v2-
 
       - name: 缓存 PP-OCRv5-mobile 离线 OCR 权重
         uses: actions/cache@v6
@@ -196,12 +199,18 @@ jobs:
           bash build_cli/windows/build.sh deps
           bash build_cli/windows/build.sh build
 
+      - name: 立即保存 Windows 全静态底座缓存
+        if: always() && steps.win-prefix-cache.outputs.cache-hit != 'true' && hashFiles('build_cli/windows/prefix/lib/libavcodec.a') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: build_cli/windows/prefix
+          key: ${{ steps.win-prefix-cache.outputs.cache-primary-key }}
+
       - name: 构建 Windows NSIS 桌面安装包并打包发行归档
         run: |
           rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
           rustup default stable-x86_64-pc-windows-msvc
-          corepack enable
-          corepack prepare pnpm@latest --activate
+          command -v pnpm >/dev/null 2>&1 || npm install -g pnpm
           bash build_cli/windows/build.sh installer
           mkdir -p dev_temp
           powershell -NoProfile -Command "Compress-Archive -Force -Path 'bin/zpack.exe' -DestinationPath 'dev_temp/zpack-windows-x86_64.zip'"
