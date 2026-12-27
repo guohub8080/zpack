@@ -6,7 +6,8 @@
 //! 这一段没有在真机上跑过（开发机是 mac，也没有光驱）：输出格式照 xorriso 的文档与 Go 版的正则移植，
 //! 解析函数有单测（喂的是 xorriso 实际输出的样子）。
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -23,28 +24,102 @@ const DEV_DIR: &str = "/dev";
 /// 没装 xorriso 时的安装引导
 const XORRISO_MISSING: &str = "未找到 xorriso（Linux 刻录引擎）——请安装：sudo apt install xorriso / sudo dnf install xorriso / sudo pacman -S xorriso";
 
-/// 枚举刻录机：`xorriso -devices` 一行一台，再逐台 `-toc` 问介质（问不到留空，不挡枚举）。
-/// 当无任何可访问光驱时，`xorriso -devices` 会返回退出码 32 与 `No drives found`：
-/// - 若宿主机确实没有 `/dev/sr*` 物理光驱，按 macOS/Windows 一致约定返回空列表 `Ok([])`，不报错也不刷 Debug 日志；
-/// - 若存在 `/dev/sr*` 但被权限或麒麟 `kysec` 设备管控拦住，则返回带设备节点与放行命令的中文引导。
-pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
-    if program_on_path("xorriso").is_none() {
-        return Err(XORRISO_MISSING.to_string());
+#[derive(Clone, Copy)]
+struct XorrisoInvokeMode {
+    use_sudo: bool,
+    use_sg_family: bool,
+}
+
+impl XorrisoInvokeMode {
+    fn encode_selector(self, device_path: &str) -> String {
+        match (self.use_sudo, self.use_sg_family) {
+            (false, false) => device_path.to_owned(),
+            (false, true) => format!("sg:{device_path}"),
+            (true, false) => format!("sudo:{device_path}"),
+            (true, true) => format!("sudo+sg:{device_path}"),
+        }
     }
-    let mut command = Command::new("xorriso");
-    command.arg("-devices");
+
+    fn from_selector(selector: &str) -> Option<Self> {
+        if selector.starts_with("sudo+sg:") {
+            Some(Self {
+                use_sudo: true,
+                use_sg_family: true,
+            })
+        } else if selector.starts_with("sudo:") {
+            Some(Self {
+                use_sudo: true,
+                use_sg_family: false,
+            })
+        } else if selector.starts_with("sg:") {
+            Some(Self {
+                use_sudo: false,
+                use_sg_family: true,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+fn build_xorriso_command(
+    xorriso_bin: &Path,
+    mode: XorrisoInvokeMode,
+    tail_args: &[String],
+) -> (Command, Vec<String>) {
+    let mut xorriso_args = Vec::with_capacity(tail_args.len() + 2);
+    if mode.use_sg_family {
+        xorriso_args.push("-scsi_dev_family".to_owned());
+        xorriso_args.push("sg".to_owned());
+    }
+    xorriso_args.extend(tail_args.iter().cloned());
+
+    if mode.use_sudo {
+        let mut cmd = Command::new("sudo");
+        let mut full_args = Vec::with_capacity(xorriso_args.len() + 3);
+        full_args.push("-n".to_owned());
+        full_args.push("--".to_owned());
+        full_args.push(xorriso_bin.to_string_lossy().into_owned());
+        full_args.extend(xorriso_args);
+        cmd.args(&full_args);
+        (cmd, full_args)
+    } else {
+        let mut cmd = Command::new(xorriso_bin);
+        cmd.args(&xorriso_args);
+        (cmd, xorriso_args)
+    }
+}
+
+/// 枚举刻录机：`xorriso -devices` 一行一台，再逐台 `-toc` 问介质（问不到留空，不挡枚举）。
+/// 探测顺序：
+/// 1. 普通权限 `xorriso -devices`；
+/// 2. 普通权限 `xorriso -scsi_dev_family sg -devices`；
+/// 3. 若检测到宿主机存在 `/dev/sr*` 物理光驱且配置了 `install.sh` 的免密 sudoers，则自动走非阻塞 `sudo -n xorriso`；
+/// 4. 若宿主机确实无 `/dev/sr*` 光驱，返回空列表 `Ok([])`（不报错、不刷 Debug 日志）。
+pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
+    let Some(xorriso_bin) = program_on_path("xorriso") else {
+        return Err(XORRISO_MISSING.to_string());
+    };
+
+    let primary_mode = XorrisoInvokeMode {
+        use_sudo: false,
+        use_sg_family: false,
+    };
+    let (mut command, _) = build_xorriso_command(&xorriso_bin, primary_mode, &["-devices".to_owned()]);
     let output = run_with_lines(&mut command, "xorriso", None, |_| {})
         .map_err(|reason| format!("xorriso -devices 失败: {reason}"))?;
     let mut combined = combined_output_text(&output);
-    let mut devices = collect_devices_from_output(&combined, false);
+    let mut devices = collect_devices_from_output(&xorriso_bin, &combined, primary_mode);
 
-    // 部分 Linux / 麒麟机型默认 `sr` 驱动探测不到或被挂载占用，自动尝试 SCSI generic (`sg`) 设备族再扫一次
     if devices.is_empty() && (is_no_drives_found(&combined) || output.exit_code == 0) {
-        let mut sg_command = Command::new("xorriso");
-        sg_command.args(["-scsi_dev_family", "sg", "-devices"]);
-        if let Ok(sg_output) = run_with_lines(&mut sg_command, "xorriso", None, |_| {}) {
+        let sg_mode = XorrisoInvokeMode {
+            use_sudo: false,
+            use_sg_family: true,
+        };
+        let (mut sg_cmd, _) = build_xorriso_command(&xorriso_bin, sg_mode, &["-devices".to_owned()]);
+        if let Ok(sg_output) = run_with_lines(&mut sg_cmd, "xorriso", None, |_| {}) {
             let sg_combined = combined_output_text(&sg_output);
-            let sg_devices = collect_devices_from_output(&sg_combined, true);
+            let sg_devices = collect_devices_from_output(&xorriso_bin, &sg_combined, sg_mode);
             if !sg_devices.is_empty() {
                 devices = sg_devices;
                 combined = sg_combined;
@@ -56,8 +131,27 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
         return Ok(devices);
     }
 
+    let detected_hw = discover_optical_block_devices(Path::new(SYS_BLOCK_DIR), Path::new(DEV_DIR));
+    if !detected_hw.is_empty() && can_run_noninteractive_sudo_xorriso(&xorriso_bin) {
+        for sudo_sg in [false, true] {
+            let sudo_mode = XorrisoInvokeMode {
+                use_sudo: true,
+                use_sg_family: sudo_sg,
+            };
+            let (mut sudo_cmd, _) =
+                build_xorriso_command(&xorriso_bin, sudo_mode, &["-devices".to_owned()]);
+            if let Ok(sudo_output) = run_with_lines(&mut sudo_cmd, "xorriso", None, |_| {}) {
+                let sudo_combined = combined_output_text(&sudo_output);
+                let sudo_devices =
+                    collect_devices_from_output(&xorriso_bin, &sudo_combined, sudo_mode);
+                if !sudo_devices.is_empty() {
+                    return Ok(sudo_devices);
+                }
+            }
+        }
+    }
+
     if is_no_drives_found(&combined) || output.exit_code == 0 {
-        let detected_hw = discover_optical_block_devices(Path::new(SYS_BLOCK_DIR), Path::new(DEV_DIR));
         if detected_hw.is_empty() {
             return Ok(Vec::new());
         }
@@ -70,7 +164,26 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
     ))
 }
 
-fn collect_devices_from_output(combined: &str, use_sg_family: bool) -> Vec<BurnDevice> {
+fn can_run_noninteractive_sudo_xorriso(xorriso_bin: &Path) -> bool {
+    if program_on_path("sudo").is_none() {
+        return false;
+    }
+    let mut probe = Command::new("sudo");
+    probe.args([
+        "-n",
+        "--",
+        &xorriso_bin.to_string_lossy(),
+        "-version",
+    ]);
+    run_with_lines(&mut probe, "sudo", None, |_| {})
+        .is_ok_and(|out| out.exit_code == 0)
+}
+
+fn collect_devices_from_output(
+    xorriso_bin: &Path,
+    combined: &str,
+    mode: XorrisoInvokeMode,
+) -> Vec<BurnDevice> {
     let mut devices = Vec::new();
     for line in combined.lines() {
         let Some((path, vendor, product)) = parse_device_line(line) else {
@@ -78,7 +191,7 @@ fn collect_devices_from_output(combined: &str, use_sg_family: bool) -> Vec<BurnD
         };
         let mut device = BurnDevice {
             index: devices.len(),
-            selector: path.clone(),
+            selector: mode.encode_selector(&path),
             path,
             vendor,
             product,
@@ -88,12 +201,13 @@ fn collect_devices_from_output(combined: &str, use_sg_family: bool) -> Vec<BurnD
             used_bytes: None,
             free_bytes: None,
         };
-        let mut toc = Command::new("xorriso");
-        if use_sg_family {
-            toc.args(["-scsi_dev_family", "sg"]);
-        }
-        toc.args(["-dev", &device.path, "-toc"]);
-        if let Ok(toc_output) = run_with_lines(&mut toc, "xorriso", None, |_| {}) {
+        let toc_args = vec![
+            "-dev".to_owned(),
+            device.path.clone(),
+            "-toc".to_owned(),
+        ];
+        let (mut toc_cmd, _) = build_xorriso_command(xorriso_bin, mode, &toc_args);
+        if let Ok(toc_output) = run_with_lines(&mut toc_cmd, "xorriso", None, |_| {}) {
             apply_media_lines(&mut device, &combined_output_text(&toc_output));
         }
         devices.push(device);
@@ -175,17 +289,48 @@ fn is_sr_device_name(name: &str) -> bool {
 fn format_permission_denied_drives(hardware_drives: &[String]) -> String {
     let joined = hardware_drives.join("、");
     format!(
-        "系统已发现光驱 {joined}，但当前用户无权直接读写设备（xorriso 未能打开）——请将当前用户加入 cdrom 组（sudo usermod -aG cdrom $USER 后重新登录），或检查银河麒麟安全中心外设/光驱写权限"
+        "系统已发现光驱 {joined}，但当前用户尚未放行光驱读写权限——请在安装目录执行一次 `sudo bash ~/zpack-kylin/install.sh` 一劳永逸配置权限（或执行 `sudo usermod -aG cdrom $USER` 后重新登录）"
     )
+}
+
+/// 刻录前尝试通过 `udisksctl` 安全卸载被桌面文件管理器（如麒麟 Peony）自动挂载的光盘卷，避免 `/dev/sr*` 报 busy
+fn try_unmount_automounted_disc(device_path: &str) {
+    if device_path.is_empty() || program_on_path("udisksctl").is_none() {
+        return;
+    }
+    let mut cmd = Command::new("udisksctl");
+    cmd.args(["unmount", "-b", device_path, "--no-user-interaction"]);
+    let _ = run_with_lines(&mut cmd, "udisksctl", None, |_| {});
+}
+
+fn resolve_burn_invoke_mode(
+    xorriso_bin: &Path,
+    device_path: &str,
+    selector: &str,
+) -> XorrisoInvokeMode {
+    if let Some(decoded) = XorrisoInvokeMode::from_selector(selector) {
+        return decoded;
+    }
+    let direct_rw_denied = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device_path)
+        .err()
+        .is_some_and(|err| err.kind() == ErrorKind::PermissionDenied);
+    let use_sudo = direct_rw_denied && can_run_noninteractive_sudo_xorriso(xorriso_bin);
+    XorrisoInvokeMode {
+        use_sudo,
+        use_sg_family: false,
+    }
 }
 
 /// 把镜像写进光盘：xorriso 的 cdrecord 外壳（不封盘加 -multi，以后还能追加；--close 不加）
 pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
-    if program_on_path("xorriso").is_none() {
+    let Some(xorriso_bin) = program_on_path("xorriso") else {
         return Err(XORRISO_MISSING.to_string());
-    }
-    let device_path = if !job.device.path.is_empty() {
-        job.device.path.clone()
+    };
+    let (device_path, selector) = if !job.device.path.is_empty() {
+        (job.device.path.clone(), job.device.selector.clone())
     } else {
         let devices = list_devices()?;
         let Some(device) = devices.get(job.flags.device) else {
@@ -195,31 +340,35 @@ pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
                 devices.len()
             ));
         };
-        device.path.clone()
+        (device.path.clone(), device.selector.clone())
     };
-    let mut command = Command::new("xorriso");
-    let mut arguments = vec![
+
+    try_unmount_automounted_disc(&device_path);
+    let invoke_mode = resolve_burn_invoke_mode(&xorriso_bin, &device_path, &selector);
+
+    let mut tail_args = vec![
         "-as".to_string(),
         "cdrecord".to_string(),
         "-v".to_string(),
         format!("dev={device_path}"),
     ];
     if job.flags.speed > 0 {
-        arguments.push(format!("speed={}", job.flags.speed));
+        tail_args.push(format!("speed={}", job.flags.speed));
     }
     if job.flags.blank {
         // 按介质自动选擦除方式（CD-RW / DVD-RW 的擦法不同）
-        arguments.push("blank=as_needed".to_string());
+        tail_args.push("blank=as_needed".to_string());
     }
     if !job.flags.close {
-        arguments.push("-multi".to_string());
+        tail_args.push("-multi".to_string());
     }
     if !job.flags.no_eject {
-        arguments.push("-eject".to_string());
+        tail_args.push("-eject".to_string());
     }
-    arguments.push(job.image_path.to_string_lossy().into_owned());
-    command.args(&arguments);
-    let output = run_logged(&mut command, &arguments, log)?;
+    tail_args.push(job.image_path.to_string_lossy().into_owned());
+
+    let (mut command, logged_args) = build_xorriso_command(&xorriso_bin, invoke_mode, &tail_args);
+    let output = run_logged(&mut command, &logged_args, log)?;
     if output.exit_code != 0 {
         return Err(format!("xorriso 刻录失败: {}", failure_reason(&output)));
     }
