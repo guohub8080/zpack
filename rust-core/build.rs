@@ -15,8 +15,9 @@ const FALLBACK_VERSION: &str = "dev";
 /// 各平台产线前缀的默认目录（库统一落在前缀的 `lib/`，由 `build_cli/*/…_static.sh` 产出，不入库）
 const MAC_PREFIX_DIR: &str = "../build_cli/mac/prefix";
 const WINDOWS_PREFIX_DIR: &str = "../build_cli/windows/prefix";
+const LINUX_PREFIX_DIR: &str = "../build_cli/linux/prefix";
 
-/// 可覆盖产线前缀的环境变量：`ZPACK_SEVENZ_PREFIX` 只管 7z 库；`ZPACK_FFMPEG_PREFIX` 是 mac 完整版产线
+/// 可覆盖产线前缀的环境变量：`ZPACK_SEVENZ_PREFIX` 只管 7z 库；`ZPACK_FFMPEG_PREFIX` 是完整版产线
 /// `build.sh` 导出的那一个（两份库都在它指的前缀里）；`ZPACK_OCR_MODEL_DIR` 可覆盖内置 OCR 权重目录
 const SEVENZ_PREFIX_ENV: &str = "ZPACK_SEVENZ_PREFIX";
 const FFMPEG_PREFIX_ENV: &str = "ZPACK_FFMPEG_PREFIX";
@@ -27,6 +28,7 @@ fn platform_prefix_dir(target_os: &str, override_env_names: &[&str]) -> Option<P
     let platform_dir = match target_os {
         "macos" => MAC_PREFIX_DIR,
         "windows" => WINDOWS_PREFIX_DIR,
+        "linux" => LINUX_PREFIX_DIR,
         _ => return None,
     };
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
@@ -76,9 +78,9 @@ const SEVENZ_WINDOWS_SYSTEM_LIBS: [&str; 6] = [
 fn link_sevenz_cli() {
     println!("cargo:rustc-check-cfg=cfg(has_sevenz_cli)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    // 库名随平台产线（mac：Mach-O 的 .a；windows：MSVC 的 .lib）；别的目标平台即使目录里有也不能链
+    // 库名随平台产线（mac/linux：.a；windows：MSVC 的 .lib）；别的目标平台即使目录里有也不能链
     let lib_file = match target_os.as_str() {
-        "macos" => "libzpack_7zcli.a",
+        "macos" | "linux" => "libzpack_7zcli.a",
         "windows" => "zpack_7zcli.lib",
         _ => return,
     };
@@ -99,6 +101,13 @@ fn link_sevenz_cli() {
         for lib in SEVENZ_WINDOWS_SYSTEM_LIBS {
             println!("cargo:rustc-link-lib={lib}");
         }
+    } else if target_os == "linux" {
+        // Linux ELF GNU ld 按序解析：`libzpack_7zcli.a` 经 `ld -r` 合并为单成员归档，随后链 stdc++ / pthread / dl / m
+        println!("cargo:rustc-link-lib=static=zpack_7zcli");
+        println!("cargo:rustc-link-lib=stdc++");
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=dl");
+        println!("cargo:rustc-link-lib=m");
     } else {
         println!("cargo:rustc-link-lib=static=zpack_7zcli");
         println!("cargo:rustc-link-lib=c++");
@@ -151,18 +160,40 @@ const FFMPEG_FRAMEWORKS: [&str; 14] = [
     "CoreGraphics",
 ];
 
-/// libav 静态库用到的系统库（出厂动态库）
-const FFMPEG_SYSTEM_LIBS: [&str; 7] = ["c++", "dl", "pthread", "m", "z", "bz2", "iconv"];
+/// libav 静态库用到的 macOS 系统库（出厂动态库）
+const FFMPEG_MACOS_SYSTEM_LIBS: [&str; 7] = ["c++", "dl", "pthread", "m", "z", "bz2", "iconv"];
+
+/// libav 静态库用到的 Linux 系统库：压缩静态库（`libz.a` / `libbz2.a` / `liblzma.a`）排前，
+/// `stdc++` / `pthread` / `dl` / `m` 排后，满足 GNU ld 严格单遍依赖拓扑（例如 `liblzma.a` 引用 `pthread`）
+const FFMPEG_LINUX_SYSTEM_LIBS: [&str; 7] = ["z", "bz2", "lzma", "stdc++", "pthread", "dl", "m"];
+
+/// Linux 侧按 GNU ld 严格拓扑顺序排列的 libav 与编码器静态库（含 `jxl_merged` 化解 jxl↔jxl_cms 互引）
+const FFMPEG_LINUX_LIBAV_LIBS: [&str; 15] = [
+    "avdevice",
+    "avfilter",
+    "avformat",
+    "avcodec",
+    "swscale",
+    "swresample",
+    "avutil",
+    "vpx",
+    "aom",
+    "jxl_threads",
+    "jxl_merged",
+    "mp3lame",
+    "opus",
+    "x264",
+    "x265",
+];
 
 /// 官方 ffmpeg / ffprobe CLI 与它们依赖的静态 libav 家族在不在：都在就链进来。
 /// 对象库发 `has_ffmpeg_cli` / `has_ffprobe_cli`（分别看两份库在不在）；libav 家族不在时两份都链不上——
-/// 那是「完整版」才有的东西（`build_cli/mac/build.sh` 产线），纯构建下媒体家族与 ffmpeg 透传报「需完整版」。
-/// 库是 mac 产线铸的，别的目标平台即使目录里有也不能链
+/// 那是「完整版」才有的东西（`build_cli/{mac,linux}/build.sh` 产线），纯构建下媒体家族与 ffmpeg 透传报「需完整版」。
 fn link_ffmpeg_tools() {
     println!("cargo:rustc-check-cfg=cfg(has_ffmpeg_cli)");
     println!("cargo:rustc-check-cfg=cfg(has_ffprobe_cli)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "macos" {
+    if target_os != "macos" && target_os != "linux" {
         return;
     }
     let Some(prefix_dir) = platform_prefix_dir(&target_os, &[FFMPEG_PREFIX_ENV]) else {
@@ -191,14 +222,36 @@ fn link_ffmpeg_tools() {
         println!("cargo:rustc-link-lib=static=zpack_ffprobe_cli");
         println!("cargo:rustc-cfg=has_ffprobe_cli");
     }
-    for lib in FFMPEG_LIBAV_LIBS {
-        println!("cargo:rustc-link-lib=static={lib}");
-    }
-    for framework in FFMPEG_FRAMEWORKS {
-        println!("cargo:rustc-link-lib=framework={framework}");
-    }
-    for lib in FFMPEG_SYSTEM_LIBS {
-        println!("cargo:rustc-link-lib={lib}");
+    if target_os == "linux" {
+        // GNU ld 严格单遍按序解析：libav 按调用链由外向内排列，jxl 族经 `libjxl_merged.a` 物理合并化解互引
+        let has_jxl_merged = libs_dir.join("libjxl_merged.a").is_file();
+        let libs: &[&str] = if has_jxl_merged {
+            &FFMPEG_LINUX_LIBAV_LIBS
+        } else {
+            &FFMPEG_LIBAV_LIBS
+        };
+        for lib in libs {
+            println!("cargo:rustc-link-lib=static={lib}");
+        }
+        // GNU ld 下某些静态库反向引用 avutil/avcodec 基础符号时补一次兜底顺序
+        println!("cargo:rustc-link-lib=static=avutil");
+        for lib in FFMPEG_LINUX_SYSTEM_LIBS {
+            if libs_dir.join(format!("lib{lib}.a")).is_file() {
+                println!("cargo:rustc-link-lib=static={lib}");
+            } else {
+                println!("cargo:rustc-link-lib={lib}");
+            }
+        }
+    } else {
+        for lib in FFMPEG_LIBAV_LIBS {
+            println!("cargo:rustc-link-lib=static={lib}");
+        }
+        for framework in FFMPEG_FRAMEWORKS {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        for lib in FFMPEG_MACOS_SYSTEM_LIBS {
+            println!("cargo:rustc-link-lib={lib}");
+        }
     }
 }
 
