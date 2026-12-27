@@ -27,6 +27,8 @@ import {
   type AudioFormatExt,
   type MediaInfoReport,
 } from "@/lib/mediaSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 interface AudioPanelBaseProps {
   sourcePath: string;
@@ -395,19 +397,19 @@ export function AudioFilterPanel({
   const [delayInput, setDelayInput] = useState<number | null>(0);
   const [submitting, setSubmitting] = useState(false);
 
-  const durationSeconds = info?.durationSeconds ?? 0;
+  const durationSeconds = defaultTo(info?.durationSeconds, 0);
   const maxFadeSec =
     durationSeconds > 0
       ? Math.max(0.5, Number((durationSeconds / 2).toFixed(1)))
       : DEFAULT_MAX_AUDIO_FADE_SEC;
   const fadeSliderMax = Math.min(AUDIO_FADE_SLIDER_MAX_SEC, maxFadeSec);
 
-  const volumeDb = clampAudioNumber(Number((volumeInput ?? 0).toFixed(1)), -40, 40);
-  const fadeInSec = clampAudioNumber(Number((fadeInInput ?? 0).toFixed(2)), 0, maxFadeSec);
-  const fadeOutSec = clampAudioNumber(Number((fadeOutInput ?? 0).toFixed(2)), 0, maxFadeSec);
-  const speedFactor = clampAudioNumber(Number((speedInput ?? 1).toFixed(2)), 0.25, 4);
+  const volumeDb = clampAudioNumber(Number((defaultTo(volumeInput, 0)).toFixed(1)), -40, 40);
+  const fadeInSec = clampAudioNumber(Number((defaultTo(fadeInInput, 0)).toFixed(2)), 0, maxFadeSec);
+  const fadeOutSec = clampAudioNumber(Number((defaultTo(fadeOutInput, 0)).toFixed(2)), 0, maxFadeSec);
+  const speedFactor = clampAudioNumber(Number((defaultTo(speedInput, 1)).toFixed(2)), 0.25, 4);
   const hasSpeedChange = Math.abs(speedFactor - 1) >= 1e-4;
-  const delayMs = clampAudioNumber(Math.round(delayInput ?? 0), 0, AUDIO_DELAY_MAX_MS);
+  const delayMs = clampAudioNumber(Math.round(defaultTo(delayInput, 0)), 0, AUDIO_DELAY_MAX_MS);
 
   const activeEffects: string[] = [];
   if (volumeDb !== 0) {
@@ -491,7 +493,7 @@ export function AudioFilterPanel({
                 value={volumeInput}
                 onValueChange={(val) =>
                   setVolumeInput(
-                    val === null ? null : clampAudioNumber(Number(val.toFixed(1)), -40, 40),
+                    isNull(val) ? null : clampAudioNumber(Number(val.toFixed(1)), -40, 40),
                   )
                 }
                 min={-40}
@@ -558,7 +560,7 @@ export function AudioFilterPanel({
                 value={fadeInInput}
                 onValueChange={(val) =>
                   setFadeInInput(
-                    val === null ? null : clampAudioNumber(Number(val.toFixed(2)), 0, maxFadeSec),
+                    isNull(val) ? null : clampAudioNumber(Number(val.toFixed(2)), 0, maxFadeSec),
                   )
                 }
                 min={0}
@@ -600,7 +602,7 @@ export function AudioFilterPanel({
                 value={fadeOutInput}
                 onValueChange={(val) =>
                   setFadeOutInput(
-                    val === null ? null : clampAudioNumber(Number(val.toFixed(2)), 0, maxFadeSec),
+                    isNull(val) ? null : clampAudioNumber(Number(val.toFixed(2)), 0, maxFadeSec),
                   )
                 }
                 min={0}
@@ -632,7 +634,7 @@ export function AudioFilterPanel({
               value={speedInput}
               onValueChange={(val) =>
                 setSpeedInput(
-                  val === null ? null : clampAudioNumber(Number(val.toFixed(2)), 0.25, 4),
+                  isNull(val) ? null : clampAudioNumber(Number(val.toFixed(2)), 0.25, 4),
                 )
               }
               min={0.25}
@@ -691,7 +693,7 @@ export function AudioFilterPanel({
                 value={delayInput}
                 onValueChange={(val) =>
                   setDelayInput(
-                    val === null ? null : clampAudioNumber(Math.round(val), 0, AUDIO_DELAY_MAX_MS),
+                    isNull(val) ? null : clampAudioNumber(Math.round(val), 0, AUDIO_DELAY_MAX_MS),
                   )
                 }
                 min={0}
@@ -800,7 +802,7 @@ export function AudioCoverPanel({
   const [naturalDims, setNaturalDims] = useState<{ width: number; height: number } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const coverPath = extraPaths[0] ?? "";
+  const coverPath = defaultTo(extraPaths[0], "");
 
   useEffect(() => {
     setNaturalDims(null);

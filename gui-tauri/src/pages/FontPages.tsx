@@ -29,6 +29,7 @@ import { cn } from "@/lib/cn";
 import { displayLeafName, humanSize } from "@/lib/format";
 import { extractFileExtension } from "@/lib/mediaSpec";
 import { FONT_DIALOG_FILTERS } from "@/lib/pdfSpec";
+import { defaultTo } from "es-toolkit/compat";
 
 const INPUT_CLASS =
   "h-8.5 w-full max-w-[280px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none";
@@ -129,7 +130,7 @@ function useParentDir(anchorPath: string): string {
     let cancelled = false;
     void resolveParentDir(anchorPath).then((resolved) => {
       if (!cancelled) {
-        setDir(resolved ?? "");
+        setDir(defaultTo(resolved, ""));
       }
     });
     return () => {
@@ -177,14 +178,14 @@ function FontInfoStrip({
   if (!info) return null;
   const activeFace =
     info.faces && info.faces.length > 0
-      ? (info.faces.find((face) => face.index === selectedFaceIndex) ?? info.faces[0])
+      ? (defaultTo(info.faces.find((face) => face.index === selectedFaceIndex), info.faces[0]))
       : null;
-  const family = activeFace?.family ?? info.family;
-  const subfamily = activeFace?.subfamily ?? info.subfamily;
-  const weight = activeFace?.weight ?? info.weight;
-  const outlineType = activeFace?.outline_type ?? info.outline_type;
-  const charCount = activeFace?.char_count ?? info.char_count;
-  const glyphCount = activeFace?.glyph_count ?? info.glyph_count;
+  const family = defaultTo(activeFace?.family, info.family);
+  const subfamily = defaultTo(activeFace?.subfamily, info.subfamily);
+  const weight = defaultTo(activeFace?.weight, info.weight);
+  const outlineType = defaultTo(activeFace?.outline_type, info.outline_type);
+  const charCount = defaultTo(activeFace?.char_count, info.char_count);
+  const glyphCount = defaultTo(activeFace?.glyph_count, info.glyph_count);
 
   return (
     <SurfaceCard className="flex flex-wrap items-center gap-x-4 gap-y-1.5 px-4 py-2.5 text-[12px] text-[var(--muted-foreground)]">
@@ -221,7 +222,7 @@ export function FontConvertPage() {
   const { fontToolState, setFontToolState, addFontToolPaths, launchTask, pushToast } = useApp();
   const [submitting, setSubmitting] = useState(false);
 
-  const firstPath = fontToolState.entries[0]?.path ?? "";
+  const firstPath = defaultTo(fontToolState.entries[0]?.path, "");
   const defaultDir = useParentDir(firstPath);
   const fontInfo = useFontInfo(fontToolState.entries.length === 1 ? firstPath : "");
 
@@ -256,7 +257,7 @@ export function FontConvertPage() {
   };
 
   const totalBytes = useMemo(
-    () => fontToolState.entries.reduce((sum, item) => sum + (item.size ?? 0), 0),
+    () => fontToolState.entries.reduce((sum, item) => sum + (defaultTo(item.size, 0)), 0),
     [fontToolState.entries],
   );
 
@@ -479,7 +480,7 @@ export function FontSubsetPage() {
   const sourcePath = fontToolState.subsetPath;
   const defaultDir = useParentDir(sourcePath);
   const fontInfo = useFontInfo(sourcePath);
-  const faces = fontInfo?.faces ?? [];
+  const faces = defaultTo(fontInfo?.faces, []);
   const selectedFaceNum = Number.parseInt(faceIndex, 10) || 0;
 
   useEffect(() => {
@@ -596,13 +597,13 @@ export function FontSubsetPage() {
       setPreview({
         output: parsed.output,
         cssPath: parsed.css_path,
-        css: parsed.css ?? "",
+        css: defaultTo(parsed.css, ""),
         keptCharCount: parsed.kept_char_count,
         sourceCharCount: parsed.source_char_count,
         sourceSizeBytes: parsed.source_size_bytes,
         sizeBytes: parsed.size_bytes,
         ratio: parsed.ratio,
-        folder: folder ?? "",
+        folder: defaultTo(folder, ""),
       });
       const pct = (parsed.ratio * 100).toFixed(parsed.ratio < 0.01 ? 2 : 1);
       pushToast(
@@ -896,7 +897,7 @@ export function FontSplitPage() {
   const sourcePath = fontToolState.splitPath;
   const defaultDir = useParentDir(sourcePath);
   const fontInfo = useFontInfo(sourcePath);
-  const faces = fontInfo?.faces ?? [];
+  const faces = defaultTo(fontInfo?.faces, []);
   const selectedFaceNum = Number.parseInt(faceIndex, 10) || 0;
 
   useEffect(() => {

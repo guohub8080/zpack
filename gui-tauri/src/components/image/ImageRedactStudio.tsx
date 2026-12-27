@@ -34,6 +34,8 @@ import {
   DEFAULT_IMAGE_PREVIEW_HEIGHT,
   imagePreviewSizeAtom,
 } from "@/store/preferences";
+import { isNull, isNumber, isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface ImageRedactStudioProps {
   sourcePath: string;
@@ -436,7 +438,7 @@ export function ImageRedactStudio({
     startClientY: number;
   } | null>(null);
 
-  const stageHeight = draftHeight ?? storedPreviewSize.height;
+  const stageHeight = defaultTo(draftHeight, storedPreviewSize.height);
 
   // 探测系统离线 OCR 可用性（仅影响“智能定位”按钮，手动框选始终可用）
   useEffect(() => {
@@ -447,7 +449,7 @@ export function ImageRedactStudio({
         if (reply.exit_code === 0 && reply.data) {
           const parsed = JSON.parse(reply.data) as { available?: boolean; note?: string };
           setOcrAvailable(parsed.available === true);
-          setOcrNote(typeof parsed.note === "string" ? parsed.note : "");
+          setOcrNote(isString(parsed.note) ? parsed.note : "");
         }
       })
       .catch(() => {});
@@ -532,7 +534,7 @@ export function ImageRedactStudio({
   }, [naturalSize, stageSize]);
 
   const selectedRegion = useMemo(
-    () => regions.find((item) => item.id === selectedId) ?? null,
+    () => defaultTo(regions.find((item) => item.id === selectedId), null),
     [regions, selectedId],
   );
 
@@ -1133,8 +1135,8 @@ export function ImageRedactStudio({
         return;
       }
 
-      const frameW = naturalSize?.width ?? 10_000;
-      const frameH = naturalSize?.height ?? 10_000;
+      const frameW = defaultTo(naturalSize?.width, 10_000);
+      const frameH = defaultTo(naturalSize?.height, 10_000);
       const strength =
         defaultMode === "mosaic" ? defaultMosaicStrength : defaultBlurStrength;
       const addedIds: string[] = [];
@@ -1142,10 +1144,10 @@ export function ImageRedactStudio({
       setRegions((prev) => {
         const next = [...prev];
         for (const item of matched) {
-          const x = typeof item.x === "number" ? item.x : 0;
-          const y = typeof item.y === "number" ? item.y : 0;
-          const width = typeof item.width === "number" ? item.width : 0;
-          const height = typeof item.height === "number" ? item.height : 0;
+          const x = isNumber(item.x) ? item.x : 0;
+          const y = isNumber(item.y) ? item.y : 0;
+          const width = isNumber(item.width) ? item.width : 0;
+          const height = isNumber(item.height) ? item.height : 0;
           if (width < 2 || height < 2) continue;
           const clamped = clampRedactBox({ x, y, width, height }, frameW, frameH);
           const duplicate = next.some(
@@ -1166,7 +1168,7 @@ export function ImageRedactStudio({
             color: defaultSolidColor,
             autoColor: defaultAutoColor,
             source: "ocr",
-            text: typeof item.text === "string" ? item.text.trim() : undefined,
+            text: isString(item.text) ? item.text.trim() : undefined,
           });
         }
         return next;
@@ -1579,7 +1581,7 @@ export function ImageRedactStudio({
                 <NumberField
                   value={activeStrength}
                   onValueChange={(nextVal) => {
-                    if (nextVal !== null && Number.isFinite(nextVal)) {
+                    if (!isNull(nextVal) && Number.isFinite(nextVal)) {
                       handleStrengthChange(nextVal);
                     }
                   }}

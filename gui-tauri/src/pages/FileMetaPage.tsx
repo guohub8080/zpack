@@ -21,6 +21,8 @@ import {
 } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 import { displayLeafName, humanSize } from "@/lib/format";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 type TimeEditMode = "exact" | "sync" | "offset" | "none";
 type ExactFieldPolicy = "keep" | "set";
@@ -64,7 +66,7 @@ function pad2(num: number): string {
 
 /** 将毫秒时间戳格式化为本地人类可读的 `YYYY-MM-DD HH:MM:SS` */
 function formatLocalDateTimeText(epochMs: number | null): string {
-  if (epochMs === null || !Number.isFinite(epochMs)) {
+  if (isNull(epochMs) || !Number.isFinite(epochMs)) {
     return "不可用";
   }
   const date = new Date(epochMs);
@@ -79,7 +81,7 @@ function formatLocalDateTimeText(epochMs: number | null): string {
 /** 将毫秒时间戳转为 `<input type="datetime-local" step="1">` 所需的 `YYYY-MM-DDTHH:MM:SS` */
 function epochMsToDateTimeInput(epochMs: number | null): string {
   const date =
-    epochMs !== null && Number.isFinite(epochMs) ? new Date(epochMs) : new Date();
+    !isNull(epochMs) && Number.isFinite(epochMs) ? new Date(epochMs) : new Date();
   const safe = Number.isNaN(date.getTime()) ? new Date() : date;
   return `${safe.getFullYear()}-${pad2(safe.getMonth() + 1)}-${pad2(safe.getDate())}T${pad2(
     safe.getHours(),
@@ -172,9 +174,9 @@ export function FileMetaPage() {
         const first = inspected[0];
         if (first && (reseedInputs || seededFirstPathRef.current !== first.path)) {
           seededFirstPathRef.current = first.path;
-          setCreatedInput(epochMsToDateTimeInput(first.createdMs ?? first.modifiedMs));
+          setCreatedInput(epochMsToDateTimeInput(defaultTo(first.createdMs, first.modifiedMs)));
           setModifiedInput(epochMsToDateTimeInput(first.modifiedMs));
-          setAccessedInput(epochMsToDateTimeInput(first.accessedMs ?? first.modifiedMs));
+          setAccessedInput(epochMsToDateTimeInput(defaultTo(first.accessedMs, first.modifiedMs)));
         }
       } catch (err) {
         pushToast("error", String(err));
@@ -189,8 +191,8 @@ export function FileMetaPage() {
     void refreshInspection(fileMetaState.paths);
   }, [fileMetaState.paths, refreshInspection]);
 
-  const supportsSetCreated = entries[0]?.supportsSetCreated ?? true;
-  const supportsSetHidden = entries[0]?.supportsSetHidden ?? true;
+  const supportsSetCreated = defaultTo(entries[0]?.supportsSetCreated, true);
+  const supportsSetHidden = defaultTo(entries[0]?.supportsSetHidden, true);
   const hasAnyDir = useMemo(() => entries.some((item) => item.isDir), [entries]);
 
   const handleBrowseFiles = async (mode: "replace" | "append") => {
@@ -255,9 +257,9 @@ export function FileMetaPage() {
       return false;
     }
     if (timeMode === "exact") {
-      const cOk = supportsSetCreated && createdPolicy === "set" && parsedCreatedMs !== null;
-      const mOk = modifiedPolicy === "set" && parsedModifiedMs !== null;
-      const aOk = accessedPolicy === "set" && parsedAccessedMs !== null;
+      const cOk = supportsSetCreated && createdPolicy === "set" && !isNull(parsedCreatedMs);
+      const mOk = modifiedPolicy === "set" && !isNull(parsedModifiedMs);
+      const aOk = accessedPolicy === "set" && !isNull(parsedAccessedMs);
       return cOk || mOk || aOk;
     }
     if (timeMode === "sync") {
@@ -266,7 +268,7 @@ export function FileMetaPage() {
       const aTarget = syncSource !== "accessed" && syncAccessed;
       return cTarget || mTarget || aTarget;
     }
-    const validAmt = offsetAmount !== null && Number.isFinite(offsetAmount) && offsetAmount > 0;
+    const validAmt = !isNull(offsetAmount) && Number.isFinite(offsetAmount) && offsetAmount > 0;
     const anyTarget =
       (supportsSetCreated && offsetCreated) || offsetModified || offsetAccessed;
     return validAmt && anyTarget;
@@ -298,7 +300,7 @@ export function FileMetaPage() {
     setApplying(true);
     try {
       const sign = offsetDirection === "-1" ? -1 : 1;
-      const amt = Math.max(0, Math.round(offsetAmount ?? 0));
+      const amt = Math.max(0, Math.round(defaultTo(offsetAmount, 0)));
       const offsetMs = sign * amt * offsetUnitToMs(offsetUnit);
 
       const report = await applyFileMeta({
@@ -437,7 +439,7 @@ export function FileMetaPage() {
               <span className="text-[12px] text-[var(--muted-foreground)] tabular-nums transition-opacity duration-120 group-hover:opacity-0">
                 {singleEntry.isDir
                   ? "文件夹"
-                  : singleEntry.size !== null
+                  : !isNull(singleEntry.size)
                     ? humanSize(singleEntry.size)
                     : "—"}
               </span>

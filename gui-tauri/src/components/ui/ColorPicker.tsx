@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/Popover";
 import { isTauriRuntime, pickScreenColor } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
+import { isBrowser, isFunction } from "es-toolkit/predicate";
 
 /** 透明底棋盘格样式 */
 const CHECKERBOARD_STYLE: React.CSSProperties = {
@@ -401,8 +402,8 @@ export function ColorPicker({
 
   const hasEyeDropper =
     isTauriRuntime() ||
-    (typeof window !== "undefined" &&
-      typeof (window as WindowWithEyeDropper).EyeDropper === "function");
+    (isBrowser() &&
+      isFunction((window as WindowWithEyeDropper).EyeDropper));
 
   const handleEyeDropper = async () => {
     try {

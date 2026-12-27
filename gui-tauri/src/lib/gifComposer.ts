@@ -1,4 +1,5 @@
 import { clampNumber } from "@/lib/timelineSpec";
+import { isBrowser } from "es-toolkit/predicate";
 
 /** 预设 GIF 固定画布尺寸 */
 export interface GifCanvasPreset {
@@ -193,7 +194,7 @@ function getSharedMeasureContext(): CanvasRenderingContext2D | null {
   if (sharedMeasureCtx) {
     return sharedMeasureCtx;
   }
-  if (typeof document === "undefined") {
+  if (!isBrowser()) {
     return null;
   }
   const canvas = document.createElement("canvas");

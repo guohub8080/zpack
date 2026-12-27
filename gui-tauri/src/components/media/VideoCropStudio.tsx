@@ -34,6 +34,8 @@ import {
   DEFAULT_VIDEO_PREVIEW_HEIGHT,
   videoPreviewHeightAtom,
 } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface VideoCropStudioProps {
   sourcePath: string;
@@ -317,7 +319,7 @@ export function VideoCropStudio({
   } | null>(null);
 
   const monitorHeight = clampNumber(
-    draftHeight ?? storedHeight ?? DEFAULT_VIDEO_PREVIEW_HEIGHT,
+    defaultTo(defaultTo(draftHeight, storedHeight), DEFAULT_VIDEO_PREVIEW_HEIGHT),
     MONITOR_MIN_HEIGHT,
     MONITOR_MAX_HEIGHT,
   );
@@ -343,7 +345,7 @@ export function VideoCropStudio({
         : 0;
 
   const activeRatio = useMemo(
-    () => ASPECT_OPTIONS.find((item) => item.value === aspectId)?.ratio ?? null,
+    () => defaultTo(ASPECT_OPTIONS.find((item) => item.value === aspectId)?.ratio, null),
     [aspectId],
   );
 
@@ -392,7 +394,7 @@ export function VideoCropStudio({
           }
           return;
         }
-        openedHandle = session?.handle ?? "";
+        openedHandle = defaultTo(session?.handle, "");
         setStreamSession(session);
         if (!session) {
           setUseFfmpegFallback(true);
@@ -665,10 +667,10 @@ export function VideoCropStudio({
         frameDims.width,
         frameDims.height,
       );
-      if (snapX.guidePercent !== null) {
+      if (!isNull(snapX.guidePercent)) {
         guides.push({ axis: "x", percent: snapX.guidePercent, tone: "primary" });
       }
-      if (snapY.guidePercent !== null) {
+      if (!isNull(snapY.guidePercent)) {
         guides.push({ axis: "y", percent: snapY.guidePercent, tone: "primary" });
       }
     }
@@ -725,14 +727,14 @@ export function VideoCropStudio({
     }
     resizeOriginRef.current = null;
     setResizingMonitor(false);
-    if (latestHeightRef.current !== null) {
+    if (!isNull(latestHeightRef.current)) {
       setStoredHeight(latestHeightRef.current);
     }
     setDraftHeight(null);
   };
 
   const updateNumericField = (field: keyof CropBoxPx, nextVal: number | null) => {
-    if (nextVal === null || !Number.isFinite(nextVal) || !frameDims) {
+    if (isNull(nextVal) || !Number.isFinite(nextVal) || !frameDims) {
       return;
     }
     if (field === "width" || field === "height") {
@@ -889,7 +891,7 @@ export function VideoCropStudio({
                 }}
                 onSeeked={(event) => {
                   const queued = pendingSeekRef.current;
-                  if (queued !== null) {
+                  if (!isNull(queued)) {
                     pendingSeekRef.current = null;
                     try {
                       event.currentTarget.currentTime = queued;

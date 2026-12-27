@@ -29,6 +29,8 @@ import {
   DEFAULT_VIDEO_PREVIEW_HEIGHT,
   videoPreviewHeightAtom,
 } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface VideoFilterStudioProps {
   sourcePath: string;
@@ -138,12 +140,12 @@ export function VideoFilterStudio({
   const [fadeOutInput, setFadeOutInput] = useState<number | null>(0);
   const [fadePreviewStopAt, setFadePreviewStopAt] = useState<number | null>(null);
 
-  const fBright = clampNumber(Math.round(brightInput ?? 0), -50, 50);
-  const fContrast = clampNumber(Math.round(contrastInput ?? 100), 50, 180);
-  const fSat = clampNumber(Math.round(satInput ?? 100), 0, 200);
+  const fBright = clampNumber(Math.round(defaultTo(brightInput, 0)), -50, 50);
+  const fContrast = clampNumber(Math.round(defaultTo(contrastInput, 100)), 50, 180);
+  const fSat = clampNumber(Math.round(defaultTo(satInput, 100)), 0, 200);
   const maxAllowedFade = totalDurationFn(nativeDuration, info?.durationSeconds);
-  const fadeInSec = clampNumber(Number((fadeInInput ?? 0).toFixed(2)), 0, maxAllowedFade);
-  const fadeOutSec = clampNumber(Number((fadeOutInput ?? 0).toFixed(2)), 0, maxAllowedFade);
+  const fadeInSec = clampNumber(Number((defaultTo(fadeInInput, 0)).toFixed(2)), 0, maxAllowedFade);
+  const fadeOutSec = clampNumber(Number((defaultTo(fadeOutInput, 0)).toFixed(2)), 0, maxAllowedFade);
 
   const [viewportBox, setViewportBox] = useState<{ width: number; height: number }>({
     width: 640,
@@ -159,7 +161,7 @@ export function VideoFilterStudio({
   const fallbackSeqRef = useRef(0);
 
   const monitorHeight = clampNumber(
-    draftHeight ?? storedHeight ?? DEFAULT_VIDEO_PREVIEW_HEIGHT,
+    defaultTo(defaultTo(draftHeight, storedHeight), DEFAULT_VIDEO_PREVIEW_HEIGHT),
     MONITOR_MIN_HEIGHT,
     MONITOR_MAX_HEIGHT,
   );
@@ -226,7 +228,7 @@ export function VideoFilterStudio({
           }
           return;
         }
-        openedHandle = session?.handle ?? "";
+        openedHandle = defaultTo(session?.handle, "");
         setStreamSession(session);
         if (!session) {
           setUseFfmpegFallback(true);
@@ -314,7 +316,7 @@ export function VideoFilterStudio({
         const cur = el.currentTime;
         setPlayheadSec(cur);
 
-        if (fadePreviewStopAt !== null && cur >= fadePreviewStopAt) {
+        if (!isNull(fadePreviewStopAt) && cur >= fadePreviewStopAt) {
           el.pause();
           setFadePreviewStopAt(null);
           setPlaying(false);
@@ -456,7 +458,7 @@ export function VideoFilterStudio({
     latestHeightRef.current = null;
     setDraftHeight(null);
     setResizingMonitor(false);
-    if (committed !== null) {
+    if (!isNull(committed)) {
       setStoredHeight(committed);
     }
   };
@@ -695,7 +697,7 @@ export function VideoFilterStudio({
                     }}
                     onSeeked={(event) => {
                       const queued = pendingSeekRef.current;
-                      if (queued !== null) {
+                      if (!isNull(queued)) {
                         pendingSeekRef.current = null;
                         try {
                           event.currentTarget.currentTime = queued;
@@ -903,7 +905,7 @@ export function VideoFilterStudio({
                 value={brightInput}
                 onValueChange={(val) =>
                   setBrightInput(
-                    val === null ? null : clampNumber(Math.round(val), -50, 50),
+                    isNull(val) ? null : clampNumber(Math.round(val), -50, 50),
                   )
                 }
                 min={-50}
@@ -943,7 +945,7 @@ export function VideoFilterStudio({
                 value={contrastInput}
                 onValueChange={(val) =>
                   setContrastInput(
-                    val === null ? null : clampNumber(Math.round(val), 50, 180),
+                    isNull(val) ? null : clampNumber(Math.round(val), 50, 180),
                   )
                 }
                 min={50}
@@ -984,7 +986,7 @@ export function VideoFilterStudio({
                 value={fGray ? 0 : satInput}
                 onValueChange={(val) =>
                   setSatInput(
-                    val === null ? null : clampNumber(Math.round(val), 0, 200),
+                    isNull(val) ? null : clampNumber(Math.round(val), 0, 200),
                   )
                 }
                 min={0}
@@ -1025,7 +1027,7 @@ export function VideoFilterStudio({
                 value={fadeInInput}
                 onValueChange={(val) =>
                   setFadeInInput(
-                    val === null ? null : clampNumber(Number(val.toFixed(2)), 0, maxAllowedFade),
+                    isNull(val) ? null : clampNumber(Number(val.toFixed(2)), 0, maxAllowedFade),
                   )
                 }
                 min={0}
@@ -1077,7 +1079,7 @@ export function VideoFilterStudio({
                 value={fadeOutInput}
                 onValueChange={(val) =>
                   setFadeOutInput(
-                    val === null ? null : clampNumber(Number(val.toFixed(2)), 0, maxAllowedFade),
+                    isNull(val) ? null : clampNumber(Number(val.toFixed(2)), 0, maxAllowedFade),
                   )
                 }
                 min={0}

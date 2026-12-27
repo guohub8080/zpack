@@ -2,6 +2,7 @@ import { Button } from "@/components/ui/Button";
 import { EmptyDropHero } from "@/components/ui/SettingRow";
 import { useApp } from "@/context/AppContext";
 import { NAV_GROUPS, type PageId } from "@/types/app";
+import { defaultTo } from "es-toolkit/compat";
 
 export function PlannedPage({ pageId }: { pageId: PageId }) {
   const { setActivePage } = useApp();
@@ -9,7 +10,7 @@ export function PlannedPage({ pageId }: { pageId: PageId }) {
 
   return (
     <EmptyDropHero
-      title={`${meta?.label ?? pageId} · 迁移中`}
+      title={`${defaultTo(meta?.label, pageId)} · 迁移中`}
       description={
         meta?.cliHint
           ? `底层引擎已就绪：${meta.cliHint}`

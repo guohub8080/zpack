@@ -32,6 +32,7 @@ import {
   type ThemeMode,
   type UiScaleKey,
 } from "@/types/app";
+import { defaultTo } from "es-toolkit/compat";
 
 export function SettingsPage() {
   const {
@@ -78,7 +79,7 @@ export function SettingsPage() {
         };
         const hwFamilies = Array.from(
           new Set(
-            (parsed.encoders ?? [])
+            (defaultTo(parsed.encoders, []))
               .map((item) => item.family)
               .filter((family): family is string => Boolean(family))
               .map((family) => formatHwAccelFamilyLabel(family)),
@@ -88,8 +89,8 @@ export function SettingsPage() {
           loading: false,
           available: parsed.ffmpeg_available === true,
           ffprobeAvailable: parsed.ffprobe_available === true,
-          source: parsed.source ?? "none",
-          path: parsed.ffmpeg_path ?? "",
+          source: defaultTo(parsed.source, "none"),
+          path: defaultTo(parsed.ffmpeg_path, ""),
           hwFamilies,
         });
         return;

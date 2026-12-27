@@ -12,6 +12,8 @@ import { cn } from "@/lib/cn";
 import { displayLeafName } from "@/lib/format";
 import { extractFileExtension } from "@/lib/mediaSpec";
 import { clampNumber } from "@/lib/timelineSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface ImageFilterStudioProps {
   entries: ImageStudioEntry[];
@@ -88,7 +90,7 @@ function FilterSliderRow({
             value={value}
             disabled={disabled}
             onValueChange={(nextVal) => {
-              if (nextVal !== null && Number.isFinite(nextVal)) {
+              if (!isNull(nextVal) && Number.isFinite(nextVal)) {
                 onChange(roundToStep(clampNumber(nextVal, min, max), step));
               }
             }}
@@ -99,7 +101,7 @@ function FilterSliderRow({
             ariaLabel={`${ariaLabel}数值`}
             className="w-[100px]"
           />
-          <span className="w-4 text-[12px] text-[var(--muted-foreground)]">{unit ?? ""}</span>
+          <span className="w-4 text-[12px] text-[var(--muted-foreground)]">{defaultTo(unit, "")}</span>
           <div className="flex w-8 justify-end">
             {isModified && (
               <button

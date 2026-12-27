@@ -20,6 +20,7 @@ import {
 import { displayLeafName } from "@/lib/format";
 import { extractFileExtension } from "@/lib/mediaSpec";
 import { EBOOK_DIALOG_FILTERS } from "@/lib/pdfSpec";
+import { defaultTo } from "es-toolkit/compat";
 
 interface EbookDetectInfo {
   calibreAvailable: boolean;
@@ -59,7 +60,7 @@ export function EbookPage() {
         };
         setDetectInfo({
           calibreAvailable: parsed.calibre_available === true,
-          calibrePath: parsed.calibre_path ?? "",
+          calibrePath: defaultTo(parsed.calibre_path, ""),
         });
       }
     } catch {
@@ -80,7 +81,7 @@ export function EbookPage() {
     }
     let cancelled = false;
     void resolveParentDir(ebookState.sourcePath).then((dir) => {
-      if (!cancelled) setDefaultDir(dir ?? "");
+      if (!cancelled) setDefaultDir(defaultTo(dir, ""));
     });
     return () => {
       cancelled = true;

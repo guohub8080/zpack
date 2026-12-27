@@ -1,6 +1,7 @@
 import { Switch as BaseSwitch } from "@base-ui/react/switch";
 import { useId } from "react";
 import { cn } from "@/lib/cn";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface SwitchProps {
   checked: boolean;
@@ -27,7 +28,7 @@ export function Switch({
   className,
 }: SwitchProps) {
   const generatedId = useId();
-  const switchId = id ?? generatedId;
+  const switchId = defaultTo(id, generatedId);
 
   const control = (
     <BaseSwitch.Root

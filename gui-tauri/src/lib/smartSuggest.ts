@@ -2,6 +2,7 @@ import { extname } from "pathe";
 import type { HashWorkMode } from "@/lib/cryptoSpec";
 import { displayLeafName } from "@/lib/format";
 import type { PageId, TrackedEntry } from "@/types/app";
+import { defaultTo } from "es-toolkit/compat";
 
 export type DetectedFileKind =
   | "folder"
@@ -270,7 +271,7 @@ function dedupeSuggestions(
 ): SmartSuggestionItem[] {
   const result: SmartSuggestionItem[] = [];
   for (const item of items) {
-    const key = `${item.pageId}:${item.hashMode ?? ""}`;
+    const key = `${item.pageId}:${defaultTo(item.hashMode, "")}`;
     if (exclude.has(key)) {
       continue;
     }
@@ -286,29 +287,29 @@ export function buildSmartSuggestionPlan(entries: TrackedEntry[]): SmartSuggesti
   const kinds = entries.map(classifyEntry);
   const kindCounts = new Map<DetectedFileKind, number>();
   for (const kind of kinds) {
-    kindCounts.set(kind, (kindCounts.get(kind) ?? 0) + 1);
+    kindCounts.set(kind, (defaultTo(kindCounts.get(kind), 0)) + 1);
   }
 
-  const hasDir = (kindCounts.get("folder") ?? 0) > 0;
-  const imageCount = (kindCounts.get("image") ?? 0) + (kindCounts.get("heic") ?? 0);
-  const heicCount = kindCounts.get("heic") ?? 0;
-  const videoCount = kindCounts.get("video") ?? 0;
-  const audioCount = kindCounts.get("audio") ?? 0;
-  const pdfCount = kindCounts.get("pdf") ?? 0;
-  const archiveCount = kindCounts.get("archive") ?? 0;
-  const discCount = kindCounts.get("disc-image") ?? 0;
-  const officeLegacyCount = kindCounts.get("office-legacy") ?? 0;
-  const officeModernCount = kindCounts.get("office-modern") ?? 0;
-  const ofdCount = kindCounts.get("ofd") ?? 0;
-  const spreadsheetDataCount = kindCounts.get("spreadsheet-data") ?? 0;
-  const ebookCount = kindCounts.get("ebook") ?? 0;
-  const textDocCount = kindCounts.get("text-doc") ?? 0;
-  const fontCount = kindCounts.get("font") ?? 0;
-  const subtitleCount = kindCounts.get("subtitle") ?? 0;
-  const peBinaryCount = kindCounts.get("pe-binary") ?? 0;
-  const encryptedCount = kindCounts.get("encrypted") ?? 0;
-  const keyCount = kindCounts.get("key") ?? 0;
-  const manifestCount = kindCounts.get("hash-manifest") ?? 0;
+  const hasDir = (defaultTo(kindCounts.get("folder"), 0)) > 0;
+  const imageCount = (defaultTo(kindCounts.get("image"), 0)) + (defaultTo(kindCounts.get("heic"), 0));
+  const heicCount = defaultTo(kindCounts.get("heic"), 0);
+  const videoCount = defaultTo(kindCounts.get("video"), 0);
+  const audioCount = defaultTo(kindCounts.get("audio"), 0);
+  const pdfCount = defaultTo(kindCounts.get("pdf"), 0);
+  const archiveCount = defaultTo(kindCounts.get("archive"), 0);
+  const discCount = defaultTo(kindCounts.get("disc-image"), 0);
+  const officeLegacyCount = defaultTo(kindCounts.get("office-legacy"), 0);
+  const officeModernCount = defaultTo(kindCounts.get("office-modern"), 0);
+  const ofdCount = defaultTo(kindCounts.get("ofd"), 0);
+  const spreadsheetDataCount = defaultTo(kindCounts.get("spreadsheet-data"), 0);
+  const ebookCount = defaultTo(kindCounts.get("ebook"), 0);
+  const textDocCount = defaultTo(kindCounts.get("text-doc"), 0);
+  const fontCount = defaultTo(kindCounts.get("font"), 0);
+  const subtitleCount = defaultTo(kindCounts.get("subtitle"), 0);
+  const peBinaryCount = defaultTo(kindCounts.get("pe-binary"), 0);
+  const encryptedCount = defaultTo(kindCounts.get("encrypted"), 0);
+  const keyCount = defaultTo(kindCounts.get("key"), 0);
+  const manifestCount = defaultTo(kindCounts.get("hash-manifest"), 0);
 
   const allSameImageFamily = imageCount === total;
   const singleKind: DetectedFileKind | null = kindCounts.size === 1 ? kinds[0] : null;
@@ -320,7 +321,7 @@ export function buildSmartSuggestionPlan(entries: TrackedEntry[]): SmartSuggesti
   let headline = "";
 
   if (hasDir) {
-    const dirCount = kindCounts.get("folder") ?? 0;
+    const dirCount = defaultTo(kindCounts.get("folder"), 0);
     kindLabel = dirCount === total ? `${dirCount} 个文件夹` : `混合内容（含 ${dirCount} 个文件夹）`;
     headline = "打包归档、刻录光盘或批量重命名";
     primary = [
@@ -590,7 +591,7 @@ export function buildSmartSuggestionPlan(entries: TrackedEntry[]): SmartSuggesti
       total === 1
         ? singleExt
           ? `${singleExt} 文件`
-          : KIND_DISPLAY_NAMES[singleKind ?? "other"]
+          : KIND_DISPLAY_NAMES[defaultTo(singleKind, "other")]
         : `混合文件（${total} 项）`;
     headline = total > 1 ? "打包归档、批量重命名或批量校验" : "打包压缩、加密保护、哈希校验或编码";
     primary = [

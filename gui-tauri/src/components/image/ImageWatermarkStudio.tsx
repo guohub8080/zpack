@@ -27,6 +27,8 @@ import {
 } from "@/lib/mediaSpec";
 import { clampNumber } from "@/lib/timelineSpec";
 import { renderTextWatermarkPng } from "@/lib/watermarkCanvas";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface ImageWatermarkStudioProps {
   entries: ImageStudioEntry[];
@@ -115,7 +117,7 @@ export function ImageWatermarkStudio({
     }
     return registerNativeDropZone({
       id: "image-watermark-logo-zone",
-      getRect: () => logoDropZoneRef.current?.getBoundingClientRect() ?? null,
+      getRect: () => defaultTo(logoDropZoneRef.current?.getBoundingClientRect(), null),
       onHoverChange: setLogoDropHovering,
       onDrop: (paths) => {
         const picked = paths.find((rawPath) =>
@@ -219,8 +221,8 @@ export function ImageWatermarkStudio({
     };
   }, [wmPreviewUrl]);
 
-  const wmNaturalW = wmNaturalDims?.width ?? 0;
-  const wmNaturalH = wmNaturalDims?.height ?? 0;
+  const wmNaturalW = defaultTo(wmNaturalDims?.width, 0);
+  const wmNaturalH = defaultTo(wmNaturalDims?.height, 0);
 
   // 将水印叠加态实时同步给顶部唯一 ImagePreviewBox（全部依赖均为原始值，避免循环重渲染）
   useEffect(() => {
@@ -483,7 +485,7 @@ export function ImageWatermarkStudio({
               <NumberField
                 value={wmScale}
                 onValueChange={(val) => {
-                  if (val !== null && Number.isFinite(val)) {
+                  if (!isNull(val) && Number.isFinite(val)) {
                     setWmScale(clampNumber(Math.round(val), 5, 100));
                   }
                 }}
@@ -516,7 +518,7 @@ export function ImageWatermarkStudio({
               <NumberField
                 value={wmOpacity}
                 onValueChange={(val) => {
-                  if (val !== null && Number.isFinite(val)) {
+                  if (!isNull(val) && Number.isFinite(val)) {
                     setWmOpacity(clampNumber(Math.round(val), 1, 100));
                   }
                 }}
@@ -550,7 +552,7 @@ export function ImageWatermarkStudio({
                 <NumberField
                   value={wmAngle}
                   onValueChange={(val) => {
-                    if (val !== null && Number.isFinite(val)) {
+                    if (!isNull(val) && Number.isFinite(val)) {
                       setWmAngle(clampNumber(Math.round(val), -45, 45));
                     }
                   }}

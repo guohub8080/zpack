@@ -54,6 +54,8 @@ import {
   DEFAULT_VIDEO_PREVIEW_HEIGHT,
   videoPreviewHeightAtom,
 } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface VideoWatermarkStudioProps {
   sourcePath: string;
@@ -161,8 +163,8 @@ function isWatermarkActiveAtTime(
   const maxDur = totalDuration > 0 ? totalDuration : 86_400;
   const rawStart = fromTrim ? parseTimecodeText(fromTrim) : null;
   const rawEnd = toTrim ? parseTimecodeText(toTrim) : null;
-  const start = rawStart !== null ? clampNumber(rawStart, 0, maxDur) : 0;
-  const end = rawEnd !== null ? clampNumber(rawEnd, 0, maxDur) : maxDur;
+  const start = !isNull(rawStart) ? clampNumber(rawStart, 0, maxDur) : 0;
+  const end = !isNull(rawEnd) ? clampNumber(rawEnd, 0, maxDur) : maxDur;
   return currentTimeSec + 0.02 >= start && currentTimeSec - 0.02 <= end;
 }
 
@@ -250,7 +252,7 @@ export function VideoWatermarkStudio({
   >(null);
 
   const monitorHeight = clampNumber(
-    draftHeight ?? storedHeight ?? DEFAULT_VIDEO_PREVIEW_HEIGHT,
+    defaultTo(defaultTo(draftHeight, storedHeight), DEFAULT_VIDEO_PREVIEW_HEIGHT),
     MONITOR_MIN_HEIGHT,
     MONITOR_MAX_HEIGHT,
   );
@@ -277,7 +279,7 @@ export function VideoWatermarkStudio({
     ]);
     return registerNativeDropZone({
       id: "video-watermark-logo-zone",
-      getRect: () => logoDropZoneRef.current?.getBoundingClientRect() ?? null,
+      getRect: () => defaultTo(logoDropZoneRef.current?.getBoundingClientRect(), null),
       onHoverChange: setLogoDropHovering,
       onDrop: (paths) => {
         const picked = paths.find((rawPath) =>
@@ -353,7 +355,7 @@ export function VideoWatermarkStudio({
           }
           return;
         }
-        openedHandle = session?.handle ?? "";
+        openedHandle = defaultTo(session?.handle, "");
         setStreamSession(session);
         if (!session) {
           setUseFfmpegFallback(true);
@@ -630,10 +632,10 @@ export function VideoWatermarkStudio({
           0,
           Math.max(0, frameDims.height - wmRectPx.height),
         );
-        if (snapX.guidePercent !== null) {
+        if (!isNull(snapX.guidePercent)) {
           guides.push({ axis: "x", percent: snapX.guidePercent, tone: snapX.guideTone });
         }
-        if (snapY.guidePercent !== null) {
+        if (!isNull(snapY.guidePercent)) {
           guides.push({ axis: "y", percent: snapY.guidePercent, tone: snapY.guideTone });
         }
       }
@@ -720,7 +722,7 @@ export function VideoWatermarkStudio({
     }
     resizeOriginRef.current = null;
     setResizingMonitor(false);
-    if (latestHeightRef.current !== null) {
+    if (!isNull(latestHeightRef.current)) {
       setStoredHeight(latestHeightRef.current);
     }
     setDraftHeight(null);
@@ -850,7 +852,7 @@ export function VideoWatermarkStudio({
           const parsed = parseTimecodeText(wmFrom.trim());
           cmd.push(
             "--from",
-            parsed !== null
+            !isNull(parsed)
               ? formatShortSeconds(clampNumber(parsed, 0, maxDur))
               : wmFrom.trim(),
           );
@@ -859,7 +861,7 @@ export function VideoWatermarkStudio({
           const parsed = parseTimecodeText(wmTo.trim());
           cmd.push(
             "--to",
-            parsed !== null
+            !isNull(parsed)
               ? formatShortSeconds(clampNumber(parsed, 0, maxDur))
               : wmTo.trim(),
           );
@@ -1254,7 +1256,7 @@ export function VideoWatermarkStudio({
               <NumberField
                 value={wmScale}
                 onValueChange={(val) => {
-                  if (val !== null && Number.isFinite(val)) {
+                  if (!isNull(val) && Number.isFinite(val)) {
                     setWmScale(clampNumber(Math.round(val), 2, 100));
                   }
                 }}
@@ -1284,7 +1286,7 @@ export function VideoWatermarkStudio({
               <NumberField
                 value={wmOpacity}
                 onValueChange={(val) => {
-                  if (val !== null && Number.isFinite(val)) {
+                  if (!isNull(val) && Number.isFinite(val)) {
                     setWmOpacity(clampNumber(Math.round(val), 5, 100));
                   }
                 }}

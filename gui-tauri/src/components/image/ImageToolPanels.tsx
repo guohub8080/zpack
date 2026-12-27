@@ -20,6 +20,8 @@ import {
   type NewImagePpiMode,
   type WatermarkPosition,
 } from "@/lib/mediaSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export type ImagePreviewTransformOp =
   | "rotate-right"
@@ -113,10 +115,10 @@ function ImageGeometryPanel({
 
   const effectivePpi =
     ppiMode === "custom"
-      ? Math.max(1, Math.min(2400, Math.round(customPpi ?? 300)))
+      ? Math.max(1, Math.min(2400, Math.round(defaultTo(customPpi, 300))))
       : Number(ppiMode);
 
-  const firstPath = firstEntry?.path ?? "";
+  const firstPath = defaultTo(firstEntry?.path, "");
 
   // 载入新图片时，将默认目标宽高自动对齐为该图真实像素（避免还停在固定的 1920×1080）
   useEffect(() => {
@@ -151,8 +153,8 @@ function ImageGeometryPanel({
     parsedHeight > 0
       ? computeCanvasPixels(parsedWidth, parsedHeight, unit, effectivePpi)
       : null;
-  const targetPxW = targetPixels?.widthPx ?? 0;
-  const targetPxH = targetPixels?.heightPx ?? 0;
+  const targetPxW = defaultTo(targetPixels?.widthPx, 0);
+  const targetPxH = defaultTo(targetPixels?.heightPx, 0);
 
   // 实时同步预览效果给上方 ImagePreviewBox（全部依赖均为原始值，卸载时自动清理）
   useEffect(() => {
@@ -326,7 +328,7 @@ function ImageGeometryPanel({
                       value={customPpi}
                       onValueChange={(val) =>
                         setCustomPpi(
-                          val === null ? null : Math.max(1, Math.min(2400, Math.round(val))),
+                          isNull(val) ? null : Math.max(1, Math.min(2400, Math.round(val))),
                         )
                       }
                       min={1}

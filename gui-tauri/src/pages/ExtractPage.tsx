@@ -28,6 +28,8 @@ import {
 import { cn } from "@/lib/cn";
 import { displayLeafName, humanSize } from "@/lib/format";
 import type { ExtractInspect } from "@/types/app";
+import { isNull, isNumber, isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export function ExtractPage() {
   const { extractState, setExtractState, launchTask } = useApp();
@@ -62,7 +64,7 @@ export function ExtractPage() {
                   totalBytes: 0,
                   encrypted: false,
                   volumes: 1,
-                  error: firstInfo.error ?? "路径无法读取",
+                  error: defaultTo(firstInfo.error, "路径无法读取"),
                 },
               }
             : prev,
@@ -72,7 +74,7 @@ export function ExtractPage() {
 
       const resolvedArchivePath = firstInfo?.path || archivePath;
       const volumes = await countArchiveVolumes(resolvedArchivePath);
-      const archiveSize = firstInfo?.size ?? null;
+      const archiveSize = defaultTo(firstInfo?.size, null);
 
       try {
         const reply = await runBriefCommand(["info", resolvedArchivePath]);
@@ -88,12 +90,12 @@ export function ExtractPage() {
           };
         } else {
           const parsed = reply.data ? (JSON.parse(reply.data) as Record<string, unknown>) : null;
-          if (parsed && typeof parsed.format === "string") {
+          if (parsed && isString(parsed.format)) {
             inspect = {
               format: parsed.format,
-              fileCount: typeof parsed.file_count === "number" ? parsed.file_count : 0,
+              fileCount: isNumber(parsed.file_count) ? parsed.file_count : 0,
               totalBytes:
-                typeof parsed.total_uncompressed === "number" ? parsed.total_uncompressed : 0,
+                isNumber(parsed.total_uncompressed) ? parsed.total_uncompressed : 0,
               encrypted: parsed.encrypted === true,
               volumes,
               error: "",
@@ -288,7 +290,7 @@ export function ExtractPage() {
                 <span className="rounded-md bg-[var(--surface-hover)] px-2 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)]">
                   共 {inspect.volumes} 卷
                 </span>
-              ) : extractState.archiveSize !== null ? (
+              ) : !isNull(extractState.archiveSize) ? (
                 <span className="rounded-md bg-[var(--surface-hover)] px-2 py-0.5 font-mono text-[11px] tabular-nums text-[var(--muted-foreground)]">
                   {humanSize(extractState.archiveSize)}
                 </span>
@@ -361,7 +363,7 @@ export function ExtractPage() {
               value={extractState.outDir}
               onChange={(outDir) => setExtractState((prev) => ({ ...prev, outDir }))}
               onPickDir={handleChooseOutDir}
-              defaultDir={storageLoc?.defaultOutDir ?? ""}
+              defaultDir={defaultTo(storageLoc?.defaultOutDir, "")}
               placeholder="默认智能解压到归档同级目录"
             />
             {storageLoc?.hasNetwork &&

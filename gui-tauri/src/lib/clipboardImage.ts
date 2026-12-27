@@ -4,6 +4,7 @@ import {
   saveClipboardImageTemp,
   type ClipboardImageResult,
 } from "@/lib/bridge";
+import { isBrowser, isNull } from "es-toolkit/predicate";
 
 function mimeToImageExt(mime: string): string {
   const lower = mime.toLowerCase();
@@ -54,7 +55,7 @@ export async function pasteImageFromClipboardEvent(
 
 /** 点击「粘贴剪贴板图片」按钮时读取剪贴板（先尝试标准 Clipboard API，无权限或为复制文件路径时走 Tauri 原生剪贴板） */
 export async function pasteImageFromClipboardButton(): Promise<ClipboardImageResult | null> {
-  if (typeof navigator !== "undefined" && navigator.clipboard?.read) {
+  if (isBrowser() && navigator.clipboard?.read) {
     try {
       const items = await navigator.clipboard.read();
       for (const item of items) {
@@ -120,7 +121,7 @@ export function useClipboardImagePaste(
         return;
       }
       lastPasteAt = Date.now();
-      if (fallbackTimer !== null) {
+      if (!isNull(fallbackTimer)) {
         window.clearTimeout(fallbackTimer);
         fallbackTimer = null;
       }
@@ -141,7 +142,7 @@ export function useClipboardImagePaste(
         return;
       }
       const pressedAt = Date.now();
-      if (fallbackTimer !== null) {
+      if (!isNull(fallbackTimer)) {
         window.clearTimeout(fallbackTimer);
       }
       fallbackTimer = window.setTimeout(() => {
@@ -158,7 +159,7 @@ export function useClipboardImagePaste(
     return () => {
       window.removeEventListener("paste", handlePaste);
       window.removeEventListener("keydown", handleKeyDown);
-      if (fallbackTimer !== null) {
+      if (!isNull(fallbackTimer)) {
         window.clearTimeout(fallbackTimer);
       }
     };

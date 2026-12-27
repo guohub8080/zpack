@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { App } from "@/App";
 import { reportClientErrorToKylinBridge } from "@/lib/polyfills";
 import "@/styles/index.css";
+import { defaultTo } from "es-toolkit/compat";
 
 interface ErrorBoundaryState {
   errorMessage: string;
@@ -21,7 +22,7 @@ class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryS
     reportClientErrorToKylinBridge(
       "react-error-boundary",
       error.message || "React 渲染异常",
-      `${error.stack ?? ""}\n${info.componentStack ?? ""}`.trim(),
+      `${defaultTo(error.stack, "")}\n${defaultTo(info.componentStack, "")}`.trim(),
     );
   }
 

@@ -35,6 +35,7 @@ import {
   type MediaInfoReport,
   type VideoBakeOptionMode,
 } from "@/lib/mediaSpec";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 偶数对齐：与后端 `extras::to_even` 保持一致 */
 function toEvenPx(side: number): number {
@@ -95,7 +96,7 @@ export function VideoMergeStudio() {
   const [defaultParentDir, setDefaultParentDir] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const firstItemPath = items[0]?.path ?? "";
+  const firstItemPath = defaultTo(items[0]?.path, "");
   useEffect(() => {
     let active = true;
     if (!firstItemPath) {
@@ -188,11 +189,11 @@ export function VideoMergeStudio() {
         return pinned;
       }
     }
-    return items.find((item) => !item.error) ?? items[0];
+    return defaultTo(items.find((item) => !item.error), items[0]);
   }, [items, referenceId]);
 
-  const refDims = resolveClipDisplayDims(effectiveReferenceItem?.info ?? null);
-  const refFps = formatFpsText(effectiveReferenceItem?.info?.video?.fps ?? 0);
+  const refDims = resolveClipDisplayDims(defaultTo(effectiveReferenceItem?.info, null));
+  const refFps = formatFpsText(defaultTo(effectiveReferenceItem?.info?.video?.fps, 0));
 
   const distinctResolutions = useMemo(() => {
     const seen = new Set<string>();
@@ -208,7 +209,7 @@ export function VideoMergeStudio() {
   const bakeableKinds = useMemo(() => {
     const kinds = new Set<string>();
     for (const item of validItems) {
-      for (const kind of item.info?.bakeable ?? []) {
+      for (const kind of defaultTo(item.info?.bakeable, [])) {
         kinds.add(kind);
       }
     }
@@ -237,16 +238,16 @@ export function VideoMergeStudio() {
   const repeatMetaById = useMemo(() => {
     const totals = new Map<string, number>();
     for (const item of items) {
-      totals.set(item.path, (totals.get(item.path) ?? 0) + 1);
+      totals.set(item.path, (defaultTo(totals.get(item.path), 0)) + 1);
     }
     const seen = new Map<string, number>();
     const meta = new Map<string, { occurrence: number; total: number }>();
     for (const item of items) {
-      const nextCount = (seen.get(item.path) ?? 0) + 1;
+      const nextCount = (defaultTo(seen.get(item.path), 0)) + 1;
       seen.set(item.path, nextCount);
       meta.set(item.id, {
         occurrence: nextCount,
-        total: totals.get(item.path) ?? 1,
+        total: defaultTo(totals.get(item.path), 1),
       });
     }
     return meta;
@@ -304,7 +305,7 @@ export function VideoMergeStudio() {
 
       const needPreBake =
         bakeMetadata &&
-        items.some((item) => (item.info?.bakeable.length ?? 0) > 0);
+        items.some((item) => (defaultTo(item.info?.bakeable.length, 0)) > 0);
 
       if (needPreBake) {
         const preBakeSteps: string[][] = [];
@@ -313,7 +314,7 @@ export function VideoMergeStudio() {
         const mappedPaths = new Map<string, string>();
 
         for (const item of items) {
-          if ((item.info?.bakeable.length ?? 0) > 0) {
+          if ((defaultTo(item.info?.bakeable.length, 0)) > 0) {
             let staged = stagedBySourcePath.get(item.path);
             if (!staged) {
               staged = await createTransientBakeTarget(item.path, outputPath);
@@ -327,9 +328,9 @@ export function VideoMergeStudio() {
           }
         }
 
-        const mergeInputs = items.map((item) => mappedPaths.get(item.id) ?? item.path);
+        const mergeInputs = items.map((item) => defaultTo(mappedPaths.get(item.id), item.path));
         const refInput =
-          mappedPaths.get(effectiveReferenceItem.id) ?? effectiveReferenceItem.path;
+          defaultTo(mappedPaths.get(effectiveReferenceItem.id), effectiveReferenceItem.path);
         const mergeStep = [
           "media",
           "merge",
@@ -408,9 +409,9 @@ export function VideoMergeStudio() {
     }
 
     const dims = resolveClipDisplayDims(item.info);
-    const fpsText = formatFpsText(item.info?.video?.fps ?? 0);
+    const fpsText = formatFpsText(defaultTo(item.info?.video?.fps, 0));
     const codec = item.info?.video?.codec ? item.info.video.codec.toUpperCase() : "";
-    const durationText = formatMediaDuration(item.info?.durationSeconds ?? 0);
+    const durationText = formatMediaDuration(defaultTo(item.info?.durationSeconds, 0));
     const differsFromRef =
       Boolean(dims && refDims) &&
       (dims!.width !== refDims!.width || dims!.height !== refDims!.height);

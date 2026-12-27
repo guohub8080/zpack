@@ -46,6 +46,7 @@ import {
   renderStyledQrSvg,
 } from "@/lib/qrSvgRenderer";
 import { contentAlignAtom } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
 
 const CHECKERBOARD_PREVIEW_STYLE: React.CSSProperties = {
   backgroundImage:
@@ -109,7 +110,7 @@ export function QrCodePage() {
 
   useEffect(() => {
     return () => {
-      if (copyResetRef.current !== null) {
+      if (!isNull(copyResetRef.current)) {
         window.clearTimeout(copyResetRef.current);
       }
     };
@@ -126,7 +127,7 @@ export function QrCodePage() {
     const timer = window.setTimeout(() => {
       setEncoding(true);
       const args = ["qr", "matrix", payload, "--ec", style.ecLevel];
-      if (style.lockedVersion !== null) {
+      if (!isNull(style.lockedVersion)) {
         args.push("--version", String(style.lockedVersion));
       }
       void runBriefCommand(args)
@@ -321,7 +322,7 @@ export function QrCodePage() {
       await copyPngBytesToClipboard(pngBytes);
       setCopiedImage(true);
       pushToast("success", "已复制二维码图片到剪贴板");
-      if (copyResetRef.current !== null) {
+      if (!isNull(copyResetRef.current)) {
         window.clearTimeout(copyResetRef.current);
       }
       copyResetRef.current = window.setTimeout(() => {

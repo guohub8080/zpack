@@ -1,6 +1,7 @@
 import { Checkbox as BaseCheckbox } from "@base-ui/react/checkbox";
 import { type ReactNode, useId } from "react";
 import { cn } from "@/lib/cn";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface CheckboxProps {
   checked: boolean;
@@ -27,7 +28,7 @@ export function Checkbox({
   className,
 }: CheckboxProps) {
   const generatedId = useId();
-  const checkboxId = id ?? generatedId;
+  const checkboxId = defaultTo(id, generatedId);
 
   const control = (
     <BaseCheckbox.Root

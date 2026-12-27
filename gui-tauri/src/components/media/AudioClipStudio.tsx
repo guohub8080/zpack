@@ -51,6 +51,8 @@ import {
   DEFAULT_AUDIO_PREVIEW_HEIGHT,
   audioPreviewHeightAtom,
 } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface AudioClipStudioProps {
   sourcePath: string;
@@ -269,7 +271,7 @@ function WaveformCanvas({
         if (srcPeaks[idx] > peakVal) {
           peakVal = srcPeaks[idx];
         }
-        rmsSum += srcRms[idx] ?? 0;
+        rmsSum += defaultTo(srcRms[idx], 0);
       }
       const rmsVal = Math.min(peakVal, rmsSum / Math.max(1, toSrc - fromSrc));
 
@@ -408,7 +410,7 @@ export function AudioClipStudio({
   boundsRef.current = { startSec, endSec, loopSegment };
 
   const waveformHeight = clampNumber(
-    draftHeight ?? storedHeight ?? DEFAULT_AUDIO_PREVIEW_HEIGHT,
+    defaultTo(defaultTo(draftHeight, storedHeight), DEFAULT_AUDIO_PREVIEW_HEIGHT),
     WAVEFORM_MIN_HEIGHT,
     WAVEFORM_MAX_HEIGHT,
   );
@@ -457,7 +459,7 @@ export function AudioClipStudio({
           }
           return;
         }
-        openedHandle = session?.handle ?? "";
+        openedHandle = defaultTo(session?.handle, "");
         setStreamSession(session);
       })
       .catch(() => {
@@ -597,7 +599,7 @@ export function AudioClipStudio({
     latestHeightRef.current = null;
     setDraftHeight(null);
     setResizingWaveform(false);
-    if (committed !== null) {
+    if (!isNull(committed)) {
       setStoredHeight(committed);
     }
   };
@@ -890,7 +892,7 @@ export function AudioClipStudio({
       } else if (event.key === "End") {
         target = totalDuration;
       }
-      if (target !== null) {
+      if (!isNull(target)) {
         event.preventDefault();
         if (bound === "start") {
           updateStartBound(target, true);
@@ -929,7 +931,7 @@ export function AudioClipStudio({
   const commitStartDraft = () => {
     setEditingField(null);
     const parsed = parseTimecodeText(startDraft);
-    if (parsed === null || totalDuration <= 0) {
+    if (isNull(parsed) || totalDuration <= 0) {
       setStartDraft(formatPreciseTimecode(startSec));
       return;
     }
@@ -939,7 +941,7 @@ export function AudioClipStudio({
   const commitEndDraft = () => {
     setEditingField(null);
     const parsed = parseTimecodeText(endDraft);
-    if (parsed === null || totalDuration <= 0) {
+    if (isNull(parsed) || totalDuration <= 0) {
       setEndDraft(formatPreciseTimecode(endSec));
       return;
     }
@@ -961,7 +963,7 @@ export function AudioClipStudio({
   const totalDisplay = splitPreciseTimecode(totalDuration, showHours);
   const selectedDisplay = splitPreciseTimecode(selectedSpanSec, selectedSpanSec >= 3600);
 
-  const activeAudioSrc = fallbackAudioUrl ?? streamSession?.url ?? "";
+  const activeAudioSrc = defaultTo(defaultTo(fallbackAudioUrl, streamSession?.url), "");
   const canExport = Boolean(sourcePath) && !submitting && endSec > startSec + 0.01;
 
   const handleExportClip = async () => {
@@ -973,7 +975,7 @@ export function AudioClipStudio({
     try {
       const targetExt = isVideoContainerInput
         ? extractTargetExt
-        : (nativeAudioExt ?? ".mp3");
+        : (defaultTo(nativeAudioExt, ".mp3"));
       const outputPath = await computeSuffixedOutput(sourcePath, `-clip${targetExt}`, outDirOverride);
       if (!outputPath) {
         pushToast("error", "无法推导输出路径");
@@ -1314,7 +1316,7 @@ export function AudioClipStudio({
               )}
 
               {/* 悬停定位游标细线与实时时间提示 */}
-              {hoverPercent !== null && !activeDrag && totalDuration > 0 && (
+              {!isNull(hoverPercent) && !activeDrag && totalDuration > 0 && (
                 <div
                   style={{ left: `${hoverPercent}%` }}
                   className="pointer-events-none absolute inset-y-0 z-10 w-px -translate-x-1/2 bg-[var(--foreground)]/28"

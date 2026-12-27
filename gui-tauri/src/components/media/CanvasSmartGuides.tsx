@@ -1,5 +1,7 @@
 import { cn } from "@/lib/cn";
 import { clampNumber } from "@/lib/timelineSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface SmartGuideLine {
   axis: "x" | "y";
@@ -62,7 +64,7 @@ export function solveBoxSnap1D(
     if (rawDist > thresholdPx) {
       return;
     }
-    const tone = target.tone ?? "primary";
+    const tone = defaultTo(target.tone, "primary");
     // 微小优先级偏置：画布中心/主参考线在同等距离内优先锁定
     const priorityBias =
       (tone === "primary" ? 0 : 0.25) + (isCenterAnchor ? 0 : 0.1);
@@ -86,7 +88,7 @@ export function solveBoxSnap1D(
     }
   }
 
-  if (bestCoord === null) {
+  if (isNull(bestCoord)) {
     return { delta: 0, guidePercent: null, guideTone: "primary" };
   }
 

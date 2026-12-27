@@ -20,6 +20,8 @@ import {
   type PdfOrientation,
 } from "@/lib/pdfSpec";
 import type { PdfPageDetail } from "@/types/app";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 首次默认渲染页上限（超长文档支持一键展开其余页） */
 const INITIAL_VISIBLE_CAP = 120;
@@ -284,7 +286,7 @@ export function PdfPageGrid({
       }
       const next = new Set(selectedPagesRef.current);
       const currentOrder = orderedPagesRef.current.map((item) => item.page);
-      if (shiftKey && lastClickedRef.current !== null) {
+      if (shiftKey && !isNull(lastClickedRef.current)) {
         const anchorIdx = currentOrder.indexOf(lastClickedRef.current);
         const currentIdx = currentOrder.indexOf(pageNumber);
         if (anchorIdx >= 0 && currentIdx >= 0) {
@@ -351,7 +353,7 @@ export function PdfPageGrid({
         let bestDist = Number.POSITIVE_INFINITY;
 
         for (const card of cards) {
-          const rawNum = Number.parseInt(card.dataset.pdfPage ?? "", 10);
+          const rawNum = Number.parseInt(defaultTo(card.dataset.pdfPage, ""), 10);
           if (!Number.isInteger(rawNum) || movingSet.has(rawNum)) {
             continue;
           }
@@ -379,7 +381,7 @@ export function PdfPageGrid({
             bestEdge = clientX < rect.left + rect.width / 2 ? "before" : "after";
           }
         }
-        return bestPage !== null ? { targetPage: bestPage, edge: bestEdge } : null;
+        return !isNull(bestPage) ? { targetPage: bestPage, edge: bestEdge } : null;
       };
 
       const cleanupListeners = () => {
@@ -560,9 +562,9 @@ export function PdfPageGrid({
 
     let orientation: PdfOrientation | "mixed" = 0;
     if (activeTargets.length > 0) {
-      const first = normalizeOrientation(pageRotations[activeTargets[0]] ?? 0);
+      const first = normalizeOrientation(defaultTo(pageRotations[activeTargets[0]], 0));
       orientation = activeTargets.every(
-        (pageNum) => normalizeOrientation(pageRotations[pageNum] ?? 0) === first,
+        (pageNum) => normalizeOrientation(defaultTo(pageRotations[pageNum], 0)) === first,
       )
         ? first
         : "mixed";
@@ -578,7 +580,7 @@ export function PdfPageGrid({
 
     const hasTransform = activeTargets.some(
       (pageNum) =>
-        normalizeOrientation(pageRotations[pageNum] ?? 0) !== 0 || Boolean(pageMirrors[pageNum]),
+        normalizeOrientation(defaultTo(pageRotations[pageNum], 0)) !== 0 || Boolean(pageMirrors[pageNum]),
     );
 
     return {
@@ -591,7 +593,7 @@ export function PdfPageGrid({
   }, [contextMenu, deletedPages, pageRotations, pageMirrors]);
 
   const movingSet = useMemo(
-    () => new Set(activeDrag?.movingPages ?? []),
+    () => new Set(defaultTo(activeDrag?.movingPages, [])),
     [activeDrag],
   );
 
@@ -599,7 +601,7 @@ export function PdfPageGrid({
   const rowStageHeight = useMemo(() => {
     let maxVisualH = 0;
     for (const page of visiblePages) {
-      const orientation = pageRotations[page.page] ?? 0;
+      const orientation = defaultTo(pageRotations[page.page], 0);
       const isQuarterTurn = orientation === 90 || orientation === -90;
       const safeW = Math.max(1, page.widthPt);
       const safeH = Math.max(1, page.heightPt);
@@ -619,7 +621,7 @@ export function PdfPageGrid({
   const reservePixelRow = useMemo(
     () =>
       visiblePages.some(
-        (item) => !item.text && item.widthPx !== null && item.heightPx !== null,
+        (item) => !item.text && !isNull(item.widthPx) && !isNull(item.heightPx),
       ),
     [visiblePages],
   );
@@ -709,8 +711,8 @@ export function PdfPageGrid({
         {visiblePages.map((page, visualIdx) => {
           const explicitSelected = selectedPages.has(page.page);
           const isDeleted = deletedPages.has(page.page);
-          const isResized = !isDeleted && (resizedPageSet?.has(page.page) ?? false);
-          const orientation: PdfOrientation = pageRotations[page.page] ?? 0;
+          const isResized = !isDeleted && (defaultTo(resizedPageSet?.has(page.page), false));
+          const orientation: PdfOrientation = defaultTo(pageRotations[page.page], 0);
           const mirrored = Boolean(pageMirrors[page.page]);
           const isBeingDragged = movingSet.has(page.page);
           const dropEdge =
@@ -805,14 +807,14 @@ export function PdfPageGrid({
       )}
 
       {/* 纯内存高清单页预览弹层（按当前视觉顺序翻页） */}
-      {modalPage !== null && (
+      {!isNull(modalPage) && (
         <PdfPageModal
           doc={pdfDoc}
           pages={orderedPages}
           pageNumber={modalPage}
           selected={selectedPages.has(modalPage)}
           deleted={deletedPages.has(modalPage)}
-          orientation={pageRotations[modalPage] ?? 0}
+          orientation={defaultTo(pageRotations[modalPage], 0)}
           mirrored={Boolean(pageMirrors[modalPage])}
           onToggleSelect={(targetPage) => handleTogglePage(targetPage, false)}
           onSetOrientation={(targetPage, next) => onSetPagesOrientation([targetPage], next)}
@@ -827,7 +829,7 @@ export function PdfPageGrid({
 }
 
 function docReadyForPreview(doc: PDFDocumentProxy | null, anchorPage: number | null): boolean {
-  return Boolean(doc && anchorPage !== null);
+  return Boolean(doc && !isNull(anchorPage));
 }
 
 interface PdfThumbnailCardProps {
@@ -973,7 +975,7 @@ function PdfThumbnailCard({
     metrics.paperName && footerMaxW >= 116
       ? `${metrics.paperName} · ${metrics.compactMmText}`
       : metrics.compactMmText;
-  const hasPixelInfo = metrics.widthPx !== null && metrics.heightPx !== null;
+  const hasPixelInfo = !isNull(metrics.widthPx) && !isNull(metrics.heightPx);
   const pxDisplayLine = hasPixelInfo
     ? footerMaxW >= 156 && metrics.dpi
       ? `${metrics.widthPx}×${metrics.heightPx} px · ${metrics.dpi} DPI`

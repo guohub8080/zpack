@@ -17,6 +17,8 @@ import { computeDirOutput, pickFiles, resolveParentDir } from "@/lib/bridge";
 import { displayLeafName, humanSize } from "@/lib/format";
 import { extractFileExtension } from "@/lib/mediaSpec";
 import { DOC_IMAGES_DIALOG_FILTERS } from "@/lib/pdfSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 const INPUT_CLASS =
   "h-8.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none";
@@ -42,7 +44,7 @@ export function DocImagesPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const firstPath = docImagesState.entries[0]?.path ?? "";
+  const firstPath = defaultTo(docImagesState.entries[0]?.path, "");
 
   useEffect(() => {
     if (!firstPath) {
@@ -52,7 +54,7 @@ export function DocImagesPage() {
     let cancelled = false;
     void resolveParentDir(firstPath).then((dir) => {
       if (!cancelled) {
-        setDefaultDir(dir ?? "");
+        setDefaultDir(defaultTo(dir, ""));
       }
     });
     return () => {
@@ -91,7 +93,7 @@ export function DocImagesPage() {
   };
 
   const totalBytes = useMemo(
-    () => docImagesState.entries.reduce((sum, item) => sum + (item.size ?? 0), 0),
+    () => docImagesState.entries.reduce((sum, item) => sum + (defaultTo(item.size, 0)), 0),
     [docImagesState.entries],
   );
 
@@ -114,7 +116,7 @@ export function DocImagesPage() {
 
   const handleStart = async () => {
     if (docImagesState.entries.length === 0) return;
-    if (resolvedMinKb === null) {
+    if (isNull(resolvedMinKb)) {
       pushToast("warning", "最小体积须为 ≥ 0 的数字（单位 KB）");
       return;
     }
@@ -287,7 +289,7 @@ export function DocImagesPage() {
         <Button
           variant="primary"
           size="lg"
-          disabled={submitting || resolvedMinKb === null}
+          disabled={submitting || isNull(resolvedMinKb)}
           onClick={() => void handleStart()}
         >
           {docImagesState.entries.length > 1

@@ -1,3 +1,4 @@
+import { isNull, isPlainObject, isString } from "es-toolkit/predicate";
 /**
  * 二维码工作台完整规格、内置色板/渐变/官方矢量 Logo 图库、8 套经典卡片模板、内容构造器与自定义样式持久化。
  */
@@ -481,10 +482,10 @@ export function loadSavedQrStyles(): SavedQrStyle[] {
     return parsed.filter(
       (item): item is SavedQrStyle =>
         Boolean(item) &&
-        typeof item.id === "string" &&
-        typeof item.name === "string" &&
-        typeof item.style === "object" &&
-        item.style !== null,
+        isString(item.id) &&
+        isString(item.name) &&
+        isPlainObject(item.style) &&
+        !isNull(item.style),
     );
   } catch {
     return [];

@@ -3,6 +3,16 @@
  * 必须在主线程入口（`main.tsx` 首行）与 PDF Web Worker 入口（`pdfWorkerEntry.ts` 首行）最先加载。
  */
 
+import { isObject } from "es-toolkit/compat";
+import {
+  isBrowser,
+  isFunction,
+  isNil,
+  isNotNil,
+  isNull,
+  isString,
+} from "es-toolkit/predicate";
+
 interface KylinTokenCarrier {
   __ZPACK_KYLIN_TOKEN__?: string;
 }
@@ -11,16 +21,36 @@ interface KylinTokenCarrier {
 const BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 function resolveGlobalScope(): Record<string, unknown> {
-  if (typeof globalThis !== "undefined") {
-    return globalThis as unknown as Record<string, unknown>;
+  try {
+    if (isNotNil(globalThis)) {
+      return globalThis as unknown as Record<string, unknown>;
+    }
+  } catch {
+    // 旧内核缺少 globalThis，继续尝试 self / window
   }
-  if (typeof self !== "undefined") {
-    return self as unknown as Record<string, unknown>;
+  try {
+    if (isNotNil(self)) {
+      return self as unknown as Record<string, unknown>;
+    }
+  } catch {
+    // 非浏览器 / Worker 环境缺少 self，继续尝试 window
   }
-  if (typeof window !== "undefined") {
+  if (isBrowser()) {
     return window as unknown as Record<string, unknown>;
   }
   return {};
+}
+
+function getOptionalPrototype(
+  globalScope: Record<string, unknown>,
+  ctorName: string,
+): object | undefined {
+  const ctor = globalScope[ctorName];
+  if (!isFunction(ctor)) {
+    return void 0;
+  }
+  const proto = (ctor as { prototype?: unknown }).prototype;
+  return isObject(proto) ? proto : void 0;
 }
 
 function installLegacyPolyfills(): void {
@@ -30,7 +60,7 @@ function installLegacyPolyfills(): void {
   }
 
   // queueMicrotask (Chrome 71+)
-  if (typeof globalScope.queueMicrotask !== "function") {
+  if (!isFunction(globalScope.queueMicrotask)) {
     const resolvedPromise = Promise.resolve();
     globalScope.queueMicrotask = (callback: () => void): void => {
       resolvedPromise.then(callback).catch((err: unknown) => {
@@ -43,19 +73,19 @@ function installLegacyPolyfills(): void {
 
   // Object.hasOwn (Chrome 93+)
   const objectCtor = Object as unknown as Record<string, unknown>;
-  if (typeof objectCtor.hasOwn !== "function") {
+  if (!isFunction(objectCtor.hasOwn)) {
     objectCtor.hasOwn = (target: object, propertyKey: PropertyKey): boolean =>
       Object.prototype.hasOwnProperty.call(target, propertyKey);
   }
 
   // Object.fromEntries (Chrome 73+)
-  if (typeof objectCtor.fromEntries !== "function") {
+  if (!isFunction(objectCtor.fromEntries)) {
     objectCtor.fromEntries = (
       entries: Iterable<readonly [PropertyKey, unknown]>,
     ): Record<PropertyKey, unknown> => {
       const result: Record<PropertyKey, unknown> = {};
       for (const entry of entries) {
-        if (entry && typeof entry === "object") {
+        if (isObject(entry)) {
           result[entry[0]] = entry[1];
         }
       }
@@ -64,7 +94,7 @@ function installLegacyPolyfills(): void {
   }
 
   // Object.groupBy / Map.groupBy (Chrome 117+)
-  if (typeof objectCtor.groupBy !== "function") {
+  if (!isFunction(objectCtor.groupBy)) {
     objectCtor.groupBy = <Item, Key extends PropertyKey>(
       items: Iterable<Item>,
       keySelector: (item: Item, index: number) => Key,
@@ -85,7 +115,7 @@ function installLegacyPolyfills(): void {
   }
 
   const mapCtor = Map as unknown as Record<string, unknown>;
-  if (typeof mapCtor.groupBy !== "function") {
+  if (!isFunction(mapCtor.groupBy)) {
     mapCtor.groupBy = <Item, Key>(
       items: Iterable<Item>,
       keySelector: (item: Item, index: number) => Key,
@@ -121,7 +151,7 @@ function installLegacyPolyfills(): void {
           normalized += len;
         }
         if (normalized < 0 || normalized >= len) {
-          return undefined;
+          return void 0;
         }
         return this[normalized];
       },
@@ -130,24 +160,24 @@ function installLegacyPolyfills(): void {
 
   defineAtMethod(Array.prototype);
   defineAtMethod(String.prototype);
-  const typedArrayProtos = [
-    typeof Int8Array !== "undefined" ? Int8Array.prototype : undefined,
-    typeof Uint8Array !== "undefined" ? Uint8Array.prototype : undefined,
-    typeof Uint8ClampedArray !== "undefined" ? Uint8ClampedArray.prototype : undefined,
-    typeof Int16Array !== "undefined" ? Int16Array.prototype : undefined,
-    typeof Uint16Array !== "undefined" ? Uint16Array.prototype : undefined,
-    typeof Int32Array !== "undefined" ? Int32Array.prototype : undefined,
-    typeof Uint32Array !== "undefined" ? Uint32Array.prototype : undefined,
-    typeof Float32Array !== "undefined" ? Float32Array.prototype : undefined,
-    typeof Float64Array !== "undefined" ? Float64Array.prototype : undefined,
+  const typedArrayNames = [
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
   ];
-  for (const proto of typedArrayProtos) {
-    defineAtMethod(proto);
+  for (const name of typedArrayNames) {
+    defineAtMethod(getOptionalPrototype(globalScope, name));
   }
 
   // Array.prototype.findLast / findLastIndex (Chrome 97+)
   const arrayProto = Array.prototype as unknown as Record<string, unknown>;
-  if (typeof arrayProto.findLast !== "function") {
+  if (!isFunction(arrayProto.findLast)) {
     Object.defineProperty(Array.prototype, "findLast", {
       configurable: true,
       writable: true,
@@ -162,11 +192,11 @@ function installLegacyPolyfills(): void {
             return item;
           }
         }
-        return undefined;
+        return void 0;
       },
     });
   }
-  if (typeof arrayProto.findLastIndex !== "function") {
+  if (!isFunction(arrayProto.findLastIndex)) {
     Object.defineProperty(Array.prototype, "findLastIndex", {
       configurable: true,
       writable: true,
@@ -186,7 +216,7 @@ function installLegacyPolyfills(): void {
   }
 
   // Array.prototype.toSorted / toReversed / toSpliced / with (Chrome 110+)
-  if (typeof arrayProto.toSorted !== "function") {
+  if (!isFunction(arrayProto.toSorted)) {
     Object.defineProperty(Array.prototype, "toSorted", {
       configurable: true,
       writable: true,
@@ -198,7 +228,7 @@ function installLegacyPolyfills(): void {
       },
     });
   }
-  if (typeof arrayProto.toReversed !== "function") {
+  if (!isFunction(arrayProto.toReversed)) {
     Object.defineProperty(Array.prototype, "toReversed", {
       configurable: true,
       writable: true,
@@ -207,7 +237,7 @@ function installLegacyPolyfills(): void {
       },
     });
   }
-  if (typeof arrayProto.toSpliced !== "function") {
+  if (!isFunction(arrayProto.toSpliced)) {
     Object.defineProperty(Array.prototype, "toSpliced", {
       configurable: true,
       writable: true,
@@ -221,13 +251,13 @@ function installLegacyPolyfills(): void {
         if (arguments.length === 1) {
           copy.splice(start);
         } else {
-          copy.splice(start, deleteCount ?? 0, ...items);
+          copy.splice(start, isNotNil(deleteCount) ? deleteCount : 0, ...items);
         }
         return copy;
       },
     });
   }
-  if (typeof arrayProto.with !== "function") {
+  if (!isFunction(arrayProto.with)) {
     Object.defineProperty(Array.prototype, "with", {
       configurable: true,
       writable: true,
@@ -248,7 +278,7 @@ function installLegacyPolyfills(): void {
 
   // String.prototype.replaceAll (Chrome 85+)
   const stringProto = String.prototype as unknown as Record<string, unknown>;
-  if (typeof stringProto.replaceAll !== "function") {
+  if (!isFunction(stringProto.replaceAll)) {
     Object.defineProperty(String.prototype, "replaceAll", {
       configurable: true,
       writable: true,
@@ -268,7 +298,7 @@ function installLegacyPolyfills(): void {
           return this;
         }
         return this.split(needle).join(
-          typeof replaceValue === "function" ? replaceValue(needle) : String(replaceValue),
+          isFunction(replaceValue) ? replaceValue(needle) : String(replaceValue),
         );
       },
     });
@@ -276,7 +306,7 @@ function installLegacyPolyfills(): void {
 
   // Promise.allSettled (Chrome 76+) & Promise.withResolvers (Chrome 119+)
   const promiseCtor = Promise as unknown as Record<string, unknown>;
-  if (typeof promiseCtor.allSettled !== "function") {
+  if (!isFunction(promiseCtor.allSettled)) {
     promiseCtor.allSettled = <Value>(
       promises: Iterable<PromiseLike<Value> | Value>,
     ): Promise<Array<{ status: "fulfilled"; value: Value } | { status: "rejected"; reason: unknown }>> =>
@@ -289,7 +319,7 @@ function installLegacyPolyfills(): void {
         ),
       );
   }
-  if (typeof promiseCtor.withResolvers !== "function") {
+  if (!isFunction(promiseCtor.withResolvers)) {
     promiseCtor.withResolvers = <Value>() => {
       let resolve!: (value: Value | PromiseLike<Value>) => void;
       let reject!: (reason?: unknown) => void;
@@ -302,13 +332,13 @@ function installLegacyPolyfills(): void {
   }
 
   // structuredClone (Chrome 98+)
-  if (typeof globalScope.structuredClone !== "function") {
+  if (!isFunction(globalScope.structuredClone)) {
     const cloneValue = (input: unknown, seen: WeakMap<object, unknown>): unknown => {
-      if (input === null || typeof input !== "object") {
+      if (isNull(input) || !isObject(input) || isFunction(input)) {
         return input;
       }
       const existing = seen.get(input);
-      if (existing !== undefined) {
+      if (isNotNil(existing)) {
         return existing;
       }
       if (input instanceof Date) {
@@ -322,7 +352,9 @@ function installLegacyPolyfills(): void {
       }
       if (ArrayBuffer.isView(input)) {
         if (input instanceof DataView) {
-          return new DataView(input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength));
+          return new DataView(
+            input.buffer.slice(input.byteOffset, input.byteOffset + input.byteLength),
+          );
         }
         const typedCtor = input.constructor as new (buffer: ArrayBufferLike) => unknown;
         return new typedCtor(
@@ -364,14 +396,15 @@ function installLegacyPolyfills(): void {
   }
 
   // crypto.randomUUID (Chrome 92+)
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID !== "function") {
+  const cryptoObj = globalScope.crypto as Crypto | undefined;
+  if (isNotNil(cryptoObj) && !isFunction(cryptoObj.randomUUID)) {
     try {
-      Object.defineProperty(crypto, "randomUUID", {
+      Object.defineProperty(cryptoObj, "randomUUID", {
         configurable: true,
         writable: true,
         value: (): string => {
           const bytes = new Uint8Array(16);
-          crypto.getRandomValues(bytes);
+          cryptoObj.getRandomValues(bytes);
           bytes[6] = (bytes[6] & 0x0f) | 0x40;
           bytes[8] = (bytes[8] & 0x3f) | 0x80;
           let hex = "";
@@ -387,10 +420,12 @@ function installLegacyPolyfills(): void {
   }
 
   // Uint8Array.prototype.toBase64 / toHex (Chrome 140+，pdfjs-dist 6.5 调用)
-  if (typeof Uint8Array !== "undefined") {
-    const u8Proto = Uint8Array.prototype as unknown as Record<string, unknown>;
-    if (typeof u8Proto.toBase64 !== "function") {
-      Object.defineProperty(Uint8Array.prototype, "toBase64", {
+  const u8Proto = getOptionalPrototype(globalScope, "Uint8Array") as
+    | Record<string, unknown>
+    | undefined;
+  if (isNotNil(u8Proto)) {
+    if (!isFunction(u8Proto.toBase64)) {
+      Object.defineProperty(u8Proto, "toBase64", {
         configurable: true,
         writable: true,
         value: function toBase64(this: Uint8Array): string {
@@ -418,8 +453,8 @@ function installLegacyPolyfills(): void {
         },
       });
     }
-    if (typeof u8Proto.toHex !== "function") {
-      Object.defineProperty(Uint8Array.prototype, "toHex", {
+    if (!isFunction(u8Proto.toHex)) {
+      Object.defineProperty(u8Proto, "toHex", {
         configurable: true,
         writable: true,
         value: function toHex(this: Uint8Array): string {
@@ -434,31 +469,35 @@ function installLegacyPolyfills(): void {
   }
 
   // Blob.prototype.arrayBuffer / text (Chrome 76+)
-  if (typeof Blob !== "undefined" && typeof FileReader !== "undefined") {
-    const blobProto = Blob.prototype as unknown as Record<string, unknown>;
-    if (typeof blobProto.arrayBuffer !== "function") {
-      Object.defineProperty(Blob.prototype, "arrayBuffer", {
+  const blobProto = getOptionalPrototype(globalScope, "Blob") as
+    | Record<string, unknown>
+    | undefined;
+  if (isNotNil(blobProto) && isFunction(globalScope.FileReader)) {
+    if (!isFunction(blobProto.arrayBuffer)) {
+      Object.defineProperty(blobProto, "arrayBuffer", {
         configurable: true,
         writable: true,
         value: function blobArrayBuffer(this: Blob): Promise<ArrayBuffer> {
           return new Promise<ArrayBuffer>((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result as ArrayBuffer);
-            reader.onerror = () => reject(reader.error ?? new Error("读取 Blob 失败"));
+            reader.onerror = () =>
+              reject(isNotNil(reader.error) ? reader.error : new Error("读取 Blob 失败"));
             reader.readAsArrayBuffer(this);
           });
         },
       });
     }
-    if (typeof blobProto.text !== "function") {
-      Object.defineProperty(Blob.prototype, "text", {
+    if (!isFunction(blobProto.text)) {
+      Object.defineProperty(blobProto, "text", {
         configurable: true,
         writable: true,
         value: function blobText(this: Blob): Promise<string> {
           return new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
-            reader.onload = () => resolve(String(reader.result ?? ""));
-            reader.onerror = () => reject(reader.error ?? new Error("读取文本失败"));
+            reader.onload = () => resolve(String(isNotNil(reader.result) ? reader.result : ""));
+            reader.onerror = () =>
+              reject(isNotNil(reader.error) ? reader.error : new Error("读取文本失败"));
             reader.readAsText(this);
           });
         },
@@ -467,10 +506,10 @@ function installLegacyPolyfills(): void {
   }
 
   // AbortSignal.timeout (Chrome 103+) & AbortSignal.any (Chrome 116+)
-  if (typeof AbortController !== "undefined" && typeof AbortSignal !== "undefined") {
-    const signalCtor = AbortSignal as unknown as Record<string, unknown>;
-    if (typeof signalCtor.timeout !== "function") {
-      signalCtor.timeout = (milliseconds: number): AbortSignal => {
+  const abortSignalCtor = globalScope.AbortSignal as Record<string, unknown> | undefined;
+  if (isFunction(globalScope.AbortController) && isNotNil(abortSignalCtor)) {
+    if (!isFunction(abortSignalCtor.timeout)) {
+      abortSignalCtor.timeout = (milliseconds: number): AbortSignal => {
         const controller = new AbortController();
         setTimeout(() => {
           controller.abort(new DOMException("TimeoutError", "TimeoutError"));
@@ -478,8 +517,8 @@ function installLegacyPolyfills(): void {
         return controller.signal;
       };
     }
-    if (typeof signalCtor.any !== "function") {
-      signalCtor.any = (signals: Iterable<AbortSignal>): AbortSignal => {
+    if (!isFunction(abortSignalCtor.any)) {
+      abortSignalCtor.any = (signals: Iterable<AbortSignal>): AbortSignal => {
         const controller = new AbortController();
         for (const sig of signals) {
           if (sig.aborted) {
@@ -494,22 +533,22 @@ function installLegacyPolyfills(): void {
   }
 
   // Element.prototype.replaceChildren (Chrome 86+)
-  if (typeof Element !== "undefined") {
-    const elemProto = Element.prototype as unknown as Record<string, unknown>;
-    if (typeof elemProto.replaceChildren !== "function") {
-      Object.defineProperty(Element.prototype, "replaceChildren", {
-        configurable: true,
-        writable: true,
-        value: function replaceChildren(this: Element, ...nodes: Array<Node | string>): void {
-          while (this.firstChild) {
-            this.removeChild(this.firstChild);
-          }
-          for (const item of nodes) {
-            this.appendChild(typeof item === "string" ? document.createTextNode(item) : item);
-          }
-        },
-      });
-    }
+  const elemProto = getOptionalPrototype(globalScope, "Element") as
+    | Record<string, unknown>
+    | undefined;
+  if (isNotNil(elemProto) && !isFunction(elemProto.replaceChildren)) {
+    Object.defineProperty(elemProto, "replaceChildren", {
+      configurable: true,
+      writable: true,
+      value: function replaceChildren(this: Element, ...nodes: Array<Node | string>): void {
+        while (this.firstChild) {
+          this.removeChild(this.firstChild);
+        }
+        for (const item of nodes) {
+          this.appendChild(isString(item) ? document.createTextNode(item) : item);
+        }
+      },
+    });
   }
 }
 
@@ -524,13 +563,14 @@ export function reportClientErrorToKylinBridge(
   message: string,
   detail?: string,
 ): void {
-  if (typeof window === "undefined") {
+  if (!isBrowser()) {
     return;
   }
   const token = (window as unknown as KylinTokenCarrier).__ZPACK_KYLIN_TOKEN__;
-  if (typeof token !== "string" || token.length === 0) {
+  if (!isString(token) || token.length === 0) {
     return;
   }
+  const nav = (window as unknown as { navigator?: Navigator }).navigator;
   try {
     void fetch(`/api/client-error?token=${encodeURIComponent(token)}`, {
       method: "POST",
@@ -541,9 +581,9 @@ export function reportClientErrorToKylinBridge(
       body: JSON.stringify({
         kind,
         message,
-        detail: detail ?? "",
+        detail: isNil(detail) ? "" : detail,
         url: window.location.href,
-        userAgent: typeof navigator !== "undefined" ? navigator.userAgent : "",
+        userAgent: isNotNil(nav) ? nav.userAgent : "",
       }),
     }).catch(() => {
       // 忽略上报网络异常

@@ -28,6 +28,8 @@ import {
 import { cn } from "@/lib/cn";
 import { IMAGE_DIALOG_FILTERS } from "@/lib/mediaSpec";
 import { parseDecodedQrPayload } from "@/lib/qrSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface DecodedQrCorner {
   x: number;
@@ -159,7 +161,7 @@ export function QrDecodeStudio({
 
   useEffect(() => {
     return () => {
-      if (copyTimerRef.current !== null) {
+      if (!isNull(copyTimerRef.current)) {
         window.clearTimeout(copyTimerRef.current);
       }
     };
@@ -208,7 +210,7 @@ export function QrDecodeStudio({
       try {
         await navigator.clipboard.writeText(text);
         setCopiedKey(key);
-        if (copyTimerRef.current !== null) {
+        if (!isNull(copyTimerRef.current)) {
           window.clearTimeout(copyTimerRef.current);
         }
         copyTimerRef.current = window.setTimeout(() => {
@@ -222,7 +224,7 @@ export function QrDecodeStudio({
   );
 
   const selectedResult = useMemo(
-    () => results.find((item) => item.input === selectedPath) ?? null,
+    () => defaultTo(results.find((item) => item.input === selectedPath), null),
     [results, selectedPath],
   );
 
@@ -356,7 +358,7 @@ export function QrDecodeStudio({
             {qrDecodeState.items.map((item) => {
               const fileRes = results.find((res) => res.input === item.path);
               const activeItem = item.path === selectedPath;
-              const codeCount = fileRes?.codes.length ?? 0;
+              const codeCount = defaultTo(fileRes?.codes.length, 0);
               return (
                 <div
                   key={item.path}

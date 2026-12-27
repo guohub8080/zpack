@@ -23,6 +23,8 @@ import { cn } from "@/lib/cn";
 import { PAGE_ICONS } from "@/lib/pageIcons";
 import { sidebarCollapsedGroupsAtom } from "@/store/preferences";
 import { NAV_GROUPS, type PageId } from "@/types/app";
+import { isBrowser } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 interface SearchableToolEntry {
   id: PageId;
@@ -39,8 +41,8 @@ const ALL_SEARCHABLE_TOOLS: SearchableToolEntry[] = [
       id: item.id,
       label: item.label,
       groupTitle: group.title,
-      keywords: item.keywords ?? "",
-      cliHint: item.cliHint ?? "",
+      keywords: defaultTo(item.keywords, ""),
+      cliHint: defaultTo(item.cliHint, ""),
       implemented: item.implemented,
     })),
   ),
@@ -142,7 +144,7 @@ export function Sidebar() {
   const isMac =
     engineInfo?.os === "macos" ||
     (!engineInfo?.os &&
-      typeof navigator !== "undefined" &&
+      isBrowser() &&
       /Mac/i.test(navigator.userAgent));
 
   // Ctrl+K / Cmd+K 快速呼出或收起工具搜索面板
@@ -272,7 +274,7 @@ export function Sidebar() {
               {!collapsed && (
                 <div className="mt-0.5 space-y-0.5">
                   {group.items.map((item) => {
-                    const Icon = PAGE_ICONS[item.id] ?? Sparkles;
+                    const Icon = defaultTo(PAGE_ICONS[item.id], Sparkles);
                     const selected = activePage === item.id;
                     return (
                       <button
@@ -408,7 +410,7 @@ export function Sidebar() {
 
       {/* 快速搜索工具命令面板（支持中文 / 拼音 / 扩展名秒搜与键盘上下回车直达） */}
       {searchOpen &&
-        typeof document !== "undefined" &&
+        isBrowser() &&
         createPortal(
           <div
             role="dialog"
@@ -448,7 +450,7 @@ export function Sidebar() {
                       }
                     } else if (event.key === "Enter") {
                       event.preventDefault();
-                      const picked = matchedTools[highlightedIdx] ?? matchedTools[0];
+                      const picked = defaultTo(matchedTools[highlightedIdx], matchedTools[0]);
                       if (picked) {
                         handleSelectTool(
                           picked.id,
@@ -488,7 +490,7 @@ export function Sidebar() {
                   </div>
                 ) : (
                   matchedTools.map((entry, idx) => {
-                    const Icon = PAGE_ICONS[entry.id] ?? Sparkles;
+                    const Icon = defaultTo(PAGE_ICONS[entry.id], Sparkles);
                     const isHighlighted = idx === highlightedIdx;
                     const isCurrent = activePage === entry.id;
                     return (

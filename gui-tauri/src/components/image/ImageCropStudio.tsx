@@ -25,6 +25,8 @@ import {
   DEFAULT_IMAGE_PREVIEW_HEIGHT,
   imagePreviewSizeAtom,
 } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface ImageCropStudioProps {
   entries: ImageStudioEntry[];
@@ -272,7 +274,7 @@ export function ImageCropStudio({
   const [resizingStage, setResizingStage] = useState(false);
 
   const firstEntry = entries[0];
-  const previewPath = firstEntry?.path ?? "";
+  const previewPath = defaultTo(firstEntry?.path, "");
   const probedW = firstEntry ? firstEntry.displayWidth || firstEntry.width || 0 : 0;
   const probedH = firstEntry ? firstEntry.displayHeight || firstEntry.height || 0 : 0;
 
@@ -306,7 +308,7 @@ export function ImageCropStudio({
   const seededKeyRef = useRef("");
 
   const stageHeight = clampNumber(
-    draftHeight ?? storedPreviewSize.height ?? DEFAULT_IMAGE_PREVIEW_HEIGHT,
+    defaultTo(defaultTo(draftHeight, storedPreviewSize.height), DEFAULT_IMAGE_PREVIEW_HEIGHT),
     STAGE_MIN_HEIGHT_PX,
     STAGE_MAX_HEIGHT_PX,
   );
@@ -361,8 +363,8 @@ export function ImageCropStudio({
     return null;
   }, [naturalDims, probedW, probedH]);
 
-  const frameW = frameDims?.width ?? 0;
-  const frameH = frameDims?.height ?? 0;
+  const frameW = defaultTo(frameDims?.width, 0);
+  const frameH = defaultTo(frameDims?.height, 0);
 
   // 切换首图或探测到新尺寸时重置裁切框为全画幅
   useEffect(() => {
@@ -410,7 +412,7 @@ export function ImageCropStudio({
   }, [containerBox.width, containerBox.height, frameW, frameH]);
 
   const activeRatio = useMemo(
-    () => IMAGE_CROP_ASPECT_OPTIONS.find((opt) => opt.value === aspectId)?.ratio ?? null,
+    () => defaultTo(IMAGE_CROP_ASPECT_OPTIONS.find((opt) => opt.value === aspectId)?.ratio, null),
     [aspectId],
   );
 
@@ -440,7 +442,7 @@ export function ImageCropStudio({
       return;
     }
     const ratio =
-      IMAGE_CROP_ASPECT_OPTIONS.find((opt) => opt.value === nextAspect)?.ratio ?? null;
+      defaultTo(IMAGE_CROP_ASPECT_OPTIONS.find((opt) => opt.value === nextAspect)?.ratio, null);
     if (ratio) {
       setCropBox(computeCenteredAspectBox(frameW, frameH, ratio));
     }
@@ -516,10 +518,10 @@ export function ImageCropStudio({
         frameW,
         frameH,
       );
-      if (snapX.guidePercent !== null) {
+      if (!isNull(snapX.guidePercent)) {
         guides.push({ axis: "x", percent: snapX.guidePercent, tone: "primary" });
       }
-      if (snapY.guidePercent !== null) {
+      if (!isNull(snapY.guidePercent)) {
         guides.push({ axis: "y", percent: snapY.guidePercent, tone: "primary" });
       }
     }
@@ -575,17 +577,17 @@ export function ImageCropStudio({
     }
     resizeOriginRef.current = null;
     setResizingStage(false);
-    if (latestHeightRef.current !== null) {
+    if (!isNull(latestHeightRef.current)) {
       setStoredPreviewSize((prev) => ({
         ...prev,
-        height: latestHeightRef.current ?? prev.height,
+        height: defaultTo(latestHeightRef.current, prev.height),
       }));
     }
     setDraftHeight(null);
   };
 
   const updateNumericField = (field: keyof CropBoxPx, nextVal: number | null) => {
-    if (nextVal === null || !Number.isFinite(nextVal) || frameW <= 0 || frameH <= 0) {
+    if (isNull(nextVal) || !Number.isFinite(nextVal) || frameW <= 0 || frameH <= 0) {
       return;
     }
     if (field === "width" || field === "height") {

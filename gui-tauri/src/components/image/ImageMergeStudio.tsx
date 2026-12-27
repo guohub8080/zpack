@@ -14,6 +14,8 @@ import { computeNamedOutput, resolveParentDir } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 import { displayLeafName, humanSize } from "@/lib/format";
 import { clampNumber } from "@/lib/timelineSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 // 单边最大像素（与 rust-core/src/image/geometry.rs MAX_SIDE_PIXELS 一致）
 const MERGE_MAX_SIDE_PX = 65_535;
@@ -66,7 +68,7 @@ function predictMergedDimensions(params: {
     return null;
   }
   const dimsList = entries.map(orientedDims);
-  if (dimsList.some((item) => item === null)) {
+  if (dimsList.some((item) => isNull(item))) {
     return null;
   }
   const refDims = orientedDims(referenceEntry);
@@ -94,7 +96,7 @@ function predictMergedDimensions(params: {
   let outW: number;
   let outH: number;
 
-  if (crossTarget !== null && crossTarget > 0) {
+  if (!isNull(crossTarget) && crossTarget > 0) {
     const alignAxis = crossTarget;
     let cursor = 0;
     for (let idx = 0; idx < validDims.length; idx += 1) {
@@ -106,7 +108,7 @@ function predictMergedDimensions(params: {
     }
     outW = horizontal ? cursor : alignAxis;
     outH = horizontal ? alignAxis : cursor;
-  } else if (longTarget !== null && longTarget > 0) {
+  } else if (!isNull(longTarget) && longTarget > 0) {
     const aspectSum = validDims.reduce((acc, item) => {
       const alignSide = horizontal ? item.height : item.width;
       const longSide = horizontal ? item.width : item.height;
@@ -202,7 +204,7 @@ export function ImageMergeStudio({
       customRefPath &&
       !entries.some((item) => item.path === customRefPath)
     ) {
-      setCustomRefPath(entries[0]?.path ?? "");
+      setCustomRefPath(defaultTo(entries[0]?.path, ""));
     }
   }, [entries, referenceMode, customRefPath]);
 
@@ -213,7 +215,7 @@ export function ImageMergeStudio({
   const resolvedReferenceEntry = useMemo<ImageStudioEntry | null>(() => {
     if (entries.length === 0) return null;
     if (referenceMode === "custom") {
-      return entries.find((item) => item.path === customRefPath) ?? entries[0];
+      return defaultTo(entries.find((item) => item.path === customRefPath), entries[0]);
     }
     if (referenceMode === "first") {
       return entries[0];
@@ -266,11 +268,11 @@ export function ImageMergeStudio({
   );
 
   const validTargetWidth =
-    targetWidthInput !== null && Number.isFinite(targetWidthInput) && targetWidthInput >= 1
+    !isNull(targetWidthInput) && Number.isFinite(targetWidthInput) && targetWidthInput >= 1
       ? Math.round(clampNumber(targetWidthInput, 1, MERGE_MAX_SIDE_PX))
       : null;
   const validTargetHeight =
-    targetHeightInput !== null && Number.isFinite(targetHeightInput) && targetHeightInput >= 1
+    !isNull(targetHeightInput) && Number.isFinite(targetHeightInput) && targetHeightInput >= 1
       ? Math.round(clampNumber(targetHeightInput, 1, MERGE_MAX_SIDE_PX))
       : null;
 
@@ -311,8 +313,8 @@ export function ImageMergeStudio({
   };
 
   const exportTargetMissing =
-    (exportSizeMode === "width" && validTargetWidth === null) ||
-    (exportSizeMode === "height" && validTargetHeight === null);
+    (exportSizeMode === "width" && isNull(validTargetWidth)) ||
+    (exportSizeMode === "height" && isNull(validTargetHeight));
 
   const canRun =
     !submitting &&
@@ -353,9 +355,9 @@ export function ImageMergeStudio({
       if (resolvedReferenceEntry) {
         args.push("--reference", resolvedReferenceEntry.path);
       }
-      if (exportSizeMode === "width" && validTargetWidth !== null) {
+      if (exportSizeMode === "width" && !isNull(validTargetWidth)) {
         args.push("--width", String(validTargetWidth));
-      } else if (exportSizeMode === "height" && validTargetHeight !== null) {
+      } else if (exportSizeMode === "height" && !isNull(validTargetHeight)) {
         args.push("--height", String(validTargetHeight));
       }
       if (outputExt !== ".png") {
@@ -404,7 +406,7 @@ export function ImageMergeStudio({
                   ? `${dims.width} × ${dims.height} px`
                   : "未知尺寸"}
             </span>
-            {entry.size !== null && (
+            {!isNull(entry.size) && (
               <>
                 <span>·</span>
                 <span className="font-mono">{humanSize(entry.size)}</span>
@@ -596,7 +598,7 @@ export function ImageMergeStudio({
                   已按导出{axisLabel}度统一
                 </span>
               ) : (
-                resolvedRefAxisPx !== null && (
+                !isNull(resolvedRefAxisPx) && (
                   <span className="font-mono text-[12px] text-[var(--muted-foreground)] tabular-nums">
                     {axisLabel} {resolvedRefAxisPx} px
                   </span>
@@ -607,7 +609,7 @@ export function ImageMergeStudio({
             {!crossAxisOverridden && referenceMode === "custom" && entries.length > 0 && (
               <Select<string>
                 ariaLabel="选择对齐基准图片"
-                value={resolvedReferenceEntry?.path ?? entries[0].path}
+                value={defaultTo(resolvedReferenceEntry?.path, entries[0].path)}
                 options={entries.map((item, idx) => {
                   const dims = orientedDims(item);
                   const dimSuffix = dims ? `（${dims.width}×${dims.height}）` : "";
@@ -647,7 +649,7 @@ export function ImageMergeStudio({
                     value={targetWidthInput}
                     onValueChange={(val) =>
                       setTargetWidthInput(
-                        val === null ? null : clampNumber(Math.round(val), 1, MERGE_MAX_SIDE_PX),
+                        isNull(val) ? null : clampNumber(Math.round(val), 1, MERGE_MAX_SIDE_PX),
                       )
                     }
                     min={1}
@@ -669,7 +671,7 @@ export function ImageMergeStudio({
                     value={targetHeightInput}
                     onValueChange={(val) =>
                       setTargetHeightInput(
-                        val === null ? null : clampNumber(Math.round(val), 1, MERGE_MAX_SIDE_PX),
+                        isNull(val) ? null : clampNumber(Math.round(val), 1, MERGE_MAX_SIDE_PX),
                       )
                     }
                     min={1}
@@ -710,7 +712,7 @@ export function ImageMergeStudio({
               <NumberField
                 value={gapPx}
                 onValueChange={(val) => {
-                  if (val !== null && Number.isFinite(val)) {
+                  if (!isNull(val) && Number.isFinite(val)) {
                     setGapPx(clampNumber(Math.round(val), 0, 2000));
                   }
                 }}
@@ -762,7 +764,7 @@ export function ImageMergeStudio({
                 <NumberField
                   value={quality}
                   onValueChange={(val) => {
-                    if (val !== null && Number.isFinite(val)) {
+                    if (!isNull(val) && Number.isFinite(val)) {
                       setQuality(clampNumber(Math.round(val), 1, 100));
                     }
                   }}

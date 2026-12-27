@@ -49,6 +49,8 @@ import { IMAGE_DIALOG_FILTERS } from "@/lib/mediaSpec";
 import { parseDecodedQrPayload } from "@/lib/qrSpec";
 import { ImagePreviewBox } from "@/pages/ImagePages";
 import { contentAlignAtom } from "@/store/preferences";
+import { isNull, isNumber, isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 interface OcrDetectState {
   loaded: boolean;
@@ -236,7 +238,7 @@ export function ImageOcrPage() {
 
   useEffect(() => {
     return () => {
-      if (copyTimerRef.current !== null) {
+      if (!isNull(copyTimerRef.current)) {
         window.clearTimeout(copyTimerRef.current);
       }
     };
@@ -247,7 +249,7 @@ export function ImageOcrPage() {
       try {
         await navigator.clipboard.writeText(text);
         setCopiedKey(key);
-        if (copyTimerRef.current !== null) {
+        if (!isNull(copyTimerRef.current)) {
           window.clearTimeout(copyTimerRef.current);
         }
         copyTimerRef.current = window.setTimeout(() => {
@@ -279,14 +281,14 @@ export function ImageOcrPage() {
         setDetectState({
           loaded: true,
           available: parsed.available === true,
-          engine: typeof parsed.engine === "string" ? parsed.engine : "",
+          engine: isString(parsed.engine) ? parsed.engine : "",
           builtinAvailable,
           systemAvailable,
-          systemEngine: typeof parsed.system_engine === "string" ? parsed.system_engine : "",
+          systemEngine: isString(parsed.system_engine) ? parsed.system_engine : "",
           languages: Array.isArray(parsed.languages)
-            ? parsed.languages.filter((item): item is string => typeof item === "string")
+            ? parsed.languages.filter((item): item is string => isString(item))
             : [],
-          note: typeof parsed.note === "string" ? parsed.note : "",
+          note: isString(parsed.note) ? parsed.note : "",
         });
         if (!builtinAvailable && systemAvailable) {
           setImageOcrState((prev) =>
@@ -321,9 +323,9 @@ export function ImageOcrPage() {
       }
       if (reply.exit_code === 0 && reply.data) {
         const parsed = JSON.parse(reply.data) as { files?: DecodedQrFileItem[] };
-        const first = Array.isArray(parsed.files) ? parsed.files[0] ?? null : null;
+        const first = Array.isArray(parsed.files) ? defaultTo(parsed.files[0], null) : null;
         setSingleQrResult(first);
-        return first?.codes.length ?? 0;
+        return defaultTo(first?.codes.length, 0);
       }
       setSingleQrResult(null);
       return 0;
@@ -374,9 +376,9 @@ export function ImageOcrPage() {
           line_count?: number;
           engine?: string;
         };
-        const text = typeof parsed.text === "string" ? parsed.text : "";
-        const lineCount = typeof parsed.line_count === "number" ? parsed.line_count : 0;
-        const engine = typeof parsed.engine === "string" ? parsed.engine : "";
+        const text = isString(parsed.text) ? parsed.text : "";
+        const lineCount = isNumber(parsed.line_count) ? parsed.line_count : 0;
+        const engine = isString(parsed.engine) ? parsed.engine : "";
         if (engine === "builtin-ppocrv5") {
           setDetectState((prev) =>
             prev.builtinAvailable ? prev : { ...prev, available: true, builtinAvailable: true },
@@ -563,7 +565,7 @@ export function ImageOcrPage() {
   const liveLineCount = imageOcrState.recognizedText
     ? imageOcrState.recognizedText.split(/\r?\n/).length
     : 0;
-  const detectedQrCodes = singleQrResult?.codes ?? [];
+  const detectedQrCodes = defaultTo(singleQrResult?.codes, []);
 
   const modeTabBar = (
     <div className="mb-4 flex items-center justify-between gap-3">

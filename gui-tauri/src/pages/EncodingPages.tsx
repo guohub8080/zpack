@@ -64,6 +64,8 @@ import {
   type UuidFormatVariant,
 } from "@/lib/cryptoSpec";
 import { displayLeafName, humanSize } from "@/lib/format";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 文件 Base64 直接复制到剪贴板的大小上限（16 MiB，超出建议落盘保存） */
 const MAX_CLIPBOARD_BASE64_BYTES = 16 * 1024 * 1024;
@@ -108,7 +110,7 @@ export function Base64Page() {
     let cancelled = false;
     void resolveParentDir(base64State.filePath).then((dir) => {
       if (!cancelled) {
-        setDefaultOutDir(dir ?? "");
+        setDefaultOutDir(defaultTo(dir, ""));
       }
     });
     return () => {
@@ -145,8 +147,8 @@ export function Base64Page() {
         }));
         return;
       }
-      const isBinary = reply.stdout === null && Boolean(reply.stdout_base64);
-      const outputText = isBinary ? (reply.stdout_base64 ?? "") : (reply.stdout ?? "");
+      const isBinary = isNull(reply.stdout) && Boolean(reply.stdout_base64);
+      const outputText = isBinary ? (defaultTo(reply.stdout_base64, "")) : (defaultTo(reply.stdout, ""));
       if (!outputText) {
         return;
       }
@@ -190,7 +192,7 @@ export function Base64Page() {
       return;
     }
     if (
-      base64State.fileSize !== null &&
+      !isNull(base64State.fileSize) &&
       base64State.fileSize > MAX_CLIPBOARD_BASE64_BYTES
     ) {
       pushToast("warning", "文件超过 16MB，建议改用「编码为 .b64.txt」保存");
@@ -208,7 +210,7 @@ export function Base64Page() {
         }));
         return;
       }
-      const encoded = reply.stdout ?? "";
+      const encoded = defaultTo(reply.stdout, "");
       if (!encoded) {
         setBase64State((prev) => ({ ...prev, error: "文件为空，未生成 Base64 内容" }));
         return;
@@ -266,7 +268,7 @@ export function Base64Page() {
       const parsed = parseFileOutputResult(reply.data);
       setBase64State((prev) => ({
         ...prev,
-        fileResult: parsed ?? { output: outputPath, sizeBytes: 0 },
+        fileResult: defaultTo(parsed, { output: outputPath, sizeBytes: 0 }),
         error: "",
       }));
       pushToast("success", direction === "encode" ? "文件已编码为 Base64" : "文件已解码还原");
@@ -312,7 +314,7 @@ export function Base64Page() {
               <Button
                 variant="primary"
                 size="md"
-                disabled={!base64State.textInput.trim() || runningAction !== null}
+                disabled={!base64State.textInput.trim() || !isNull(runningAction)}
                 onClick={() => void handleTextConvert("encode")}
               >
                 {runningAction === "encode" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -321,7 +323,7 @@ export function Base64Page() {
               <Button
                 variant="outline"
                 size="md"
-                disabled={!base64State.textInput.trim() || runningAction !== null}
+                disabled={!base64State.textInput.trim() || !isNull(runningAction)}
                 onClick={() => void handleTextConvert("decode")}
               >
                 {runningAction === "decode" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
@@ -384,7 +386,7 @@ export function Base64Page() {
                       </span>
                       {record.isBinary && (
                         <span className="rounded-md bg-[color-mix(in_srgb,var(--warning)_12%,transparent)] px-2 py-0.5 text-[11px] text-[var(--warning)]">
-                          二进制内容（{humanSize(record.byteCount ?? 0)}）
+                          二进制内容（{humanSize(defaultTo(record.byteCount, 0))}）
                         </span>
                       )}
                     </div>
@@ -511,7 +513,7 @@ export function Base64Page() {
                 <Button
                   variant="primary"
                   size="lg"
-                  disabled={runningAction !== null}
+                  disabled={!isNull(runningAction)}
                   onClick={() => void handleFileConvert("encode")}
                 >
                   {runningAction === "encode" && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -520,7 +522,7 @@ export function Base64Page() {
                 <Button
                   variant="outline"
                   size="lg"
-                  disabled={runningAction !== null}
+                  disabled={!isNull(runningAction)}
                   onClick={() => void handleFileEncodeToClipboard()}
                 >
                   {runningAction === "encode-copy" ? (
@@ -535,7 +537,7 @@ export function Base64Page() {
                 <Button
                   variant="outline"
                   size="lg"
-                  disabled={runningAction !== null}
+                  disabled={!isNull(runningAction)}
                   onClick={() => void handleFileConvert("decode")}
                 >
                   {runningAction === "decode" && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -648,8 +650,7 @@ export function HashPage() {
 
   const isSingleFile = hashState.entries.length === 1;
   const activeAlgoSpec =
-    HASH_ALGORITHM_SPECS.find((item) => item.value === hashState.algorithm) ??
-    HASH_ALGORITHM_SPECS[0];
+    defaultTo(HASH_ALGORITHM_SPECS.find((item) => item.value === hashState.algorithm), HASH_ALGORITHM_SPECS[0]);
 
   useEffect(() => {
     if (!isSingleFile || !hashState.expect.trim()) {
@@ -810,7 +811,7 @@ export function HashPage() {
     }
   };
 
-  const totalBytes = hashState.entries.reduce((acc, entry) => acc + (entry.size ?? 0), 0);
+  const totalBytes = hashState.entries.reduce((acc, entry) => acc + (defaultTo(entry.size, 0)), 0);
 
   return (
     <PageContainer size="lg">
@@ -1284,7 +1285,7 @@ export function RandomPasswordPage() {
         setRandomState((prev) => ({ ...prev, passwordError: reply.error_info || "生成失败" }));
         return;
       }
-      const lines = (reply.stdout ?? "")
+      const lines = (defaultTo(reply.stdout, ""))
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean);
@@ -1631,8 +1632,8 @@ export function RandomUuidPage() {
     uuidCount?: RandomCountPreset;
     uuidFormat?: UuidFormatVariant;
   }) => {
-    const nextCount = override?.uuidCount ?? randomState.uuidCount;
-    const nextFormat = override?.uuidFormat ?? randomState.uuidFormat;
+    const nextCount = defaultTo(override?.uuidCount, randomState.uuidCount);
+    const nextFormat = defaultTo(override?.uuidFormat, randomState.uuidFormat);
     const upper = nextFormat === "upper" || nextFormat === "upper-no-dash";
     const noDash = nextFormat === "no-dash" || nextFormat === "upper-no-dash";
 
@@ -1653,7 +1654,7 @@ export function RandomUuidPage() {
         setRandomState((prev) => ({ ...prev, uuidError: reply.error_info || "生成 UUID 失败" }));
         return;
       }
-      const lines = (reply.stdout ?? "")
+      const lines = (defaultTo(reply.stdout, ""))
         .split(/\r?\n/)
         .map((line) => line.trim())
         .filter(Boolean);

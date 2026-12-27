@@ -26,6 +26,7 @@ import {
   splitPreciseTimecode,
   type TimelineDragKind,
 } from "@/lib/timelineSpec";
+import { isNull } from "es-toolkit/predicate";
 
 /** 时间轴胶片缩略图采样格数 */
 const FILMSTRIP_SLOT_COUNT = 10;
@@ -64,14 +65,14 @@ export function resolveActiveTimeSpan(
   const parsedEnd = toTrim ? parseTimecodeText(toTrim) : null;
 
   const startSec =
-    parsedStart !== null
+    !isNull(parsedStart)
       ? maxDur > 0
         ? clampNumber(parsedStart, 0, maxDur)
         : Math.max(0, parsedStart)
       : 0;
 
   const rawEnd =
-    parsedEnd !== null
+    !isNull(parsedEnd)
       ? maxDur > 0
         ? clampNumber(parsedEnd, 0, maxDur)
         : Math.max(startSec, parsedEnd)
@@ -412,7 +413,7 @@ export function VideoTimelineRangeBar({
       } else if (event.key === "End") {
         target = totalDuration;
       }
-      if (target !== null) {
+      if (!isNull(target)) {
         event.preventDefault();
         if (bound === "start") {
           updateStartBound(target, true);
@@ -886,7 +887,7 @@ export function VideoTimeRangeInputs({
   const commitStart = () => {
     setEditingField(null);
     const parsed = parseTimecodeText(startDraft);
-    if (parsed === null || totalDuration <= 0) {
+    if (isNull(parsed) || totalDuration <= 0) {
       setStartDraft(formatPreciseTimecode(startSec));
       return;
     }
@@ -899,7 +900,7 @@ export function VideoTimeRangeInputs({
   const commitEnd = () => {
     setEditingField(null);
     const parsed = parseTimecodeText(endDraft);
-    if (parsed === null || totalDuration <= 0) {
+    if (isNull(parsed) || totalDuration <= 0) {
       setEndDraft(formatPreciseTimecode(safeEnd));
       return;
     }
@@ -995,7 +996,7 @@ export function VideoSingleTimeInput({
   const commit = () => {
     setEditing(false);
     const parsed = parseTimecodeText(draft);
-    if (parsed === null) {
+    if (isNull(parsed)) {
       setDraft(formatPreciseTimecode(timeSec));
       return;
     }

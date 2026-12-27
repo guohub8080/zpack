@@ -9,6 +9,7 @@ import { useApp } from "@/context/AppContext";
 import { pickFiles, runBriefCommand } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 import { displayLeafName } from "@/lib/format";
+import { defaultTo } from "es-toolkit/compat";
 
 interface RenamePreviewRow {
   from: string;
@@ -95,7 +96,7 @@ export function RenamePage() {
           const parsed = JSON.parse(reply.data) as {
             items?: RenamePreviewRow[];
           };
-          setPreviewRows(parsed.items ?? []);
+          setPreviewRows(defaultTo(parsed.items, []));
           setPreviewError("");
         } catch {
           setPreviewError("解析重命名预览失败");
@@ -147,14 +148,14 @@ export function RenamePage() {
         changed_count?: number;
         items?: RenamePreviewRow[];
       };
-      const items = parsed.items ?? [];
+      const items = defaultTo(parsed.items, []);
       const undoPairs = items
         .filter((item) => item.changed)
         .map((item) => ({ from: item.from, to: item.to }));
       setLastUndoPairs(undoPairs);
       // 将清单更新为改名后的新路径，方便继续叠加规则
       setRenameState({ paths: items.map((item) => item.to) });
-      pushToast("success", `已成功重命名 ${parsed.changed_count ?? undoPairs.length} 个文件`);
+      pushToast("success", `已成功重命名 ${defaultTo(parsed.changed_count, undoPairs.length)} 个文件`);
     } finally {
       setExecuting(false);
     }

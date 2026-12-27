@@ -1,5 +1,6 @@
 import { humanSize } from "@/lib/format";
 import type { EngineReply } from "@/types/app";
+import { isNumber, isPlainObject, isString } from "es-toolkit/predicate";
 
 /** 内容清单每页固定展示条数 */
 export const ARCHIVE_PAGE_SIZE = 100;
@@ -78,15 +79,15 @@ function failedListing(error: string): ArchiveListing {
 
 function readCountField(record: Record<string, unknown>, fieldName: string): number {
   const value = record[fieldName];
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+  return isNumber(value) && Number.isFinite(value) && value >= 0 ? value : 0;
 }
 
 function parseEntryRecord(rawItem: unknown): ArchiveEntry | null {
-  if (!rawItem || typeof rawItem !== "object") {
+  if (!isPlainObject(rawItem)) {
     return null;
   }
   const record = rawItem as Record<string, unknown>;
-  if (typeof record.name !== "string") {
+  if (!isString(record.name)) {
     return null;
   }
   return {
@@ -126,7 +127,7 @@ export function parseArchiveListing(reply: EngineReply): ArchiveListing {
   }
   try {
     const parsed = JSON.parse(reply.data) as Record<string, unknown>;
-    if (!parsed || typeof parsed.format !== "string" || parsed.format.length === 0) {
+    if (!parsed || !isString(parsed.format) || parsed.format.length === 0) {
       return failedListing(UNREADABLE_MESSAGE);
     }
     const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : [];
@@ -163,7 +164,7 @@ export function parseArchiveCheck(reply: EngineReply): ArchiveCheckState {
       testedEntries = readCountField(parsed, "tested_entries");
       if (Array.isArray(parsed.failures)) {
         failures = parsed.failures.filter(
-          (item): item is string => typeof item === "string" && item.length > 0,
+          (item): item is string => isString(item) && item.length > 0,
         );
       }
     } catch {

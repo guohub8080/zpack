@@ -1,4 +1,5 @@
 import type { FileDialogFilter } from "@/lib/bridge";
+import { isBoolean, isNumber, isPlainObject, isString } from "es-toolkit/predicate";
 
 /** RSA 密钥强度档位（与 `zpack crypto genkey --bits` 一致） */
 export type RsaKeyBits = "1024" | "2048" | "4096";
@@ -177,12 +178,12 @@ export function parseGenkeyResult(
   }
   try {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    const publicKey = typeof parsed.public_key === "string" ? parsed.public_key : "";
-    const privateKey = typeof parsed.private_key === "string" ? parsed.private_key : "";
+    const publicKey = isString(parsed.public_key) ? parsed.public_key : "";
+    const privateKey = isString(parsed.private_key) ? parsed.private_key : "";
     if (!publicKey || !privateKey) {
       return null;
     }
-    const bitsNum = typeof parsed.bits === "number" ? String(parsed.bits) : fallbackBits;
+    const bitsNum = isNumber(parsed.bits) ? String(parsed.bits) : fallbackBits;
     const bits: RsaKeyBits =
       bitsNum === "1024" || bitsNum === "2048" || bitsNum === "4096" ? bitsNum : fallbackBits;
     return {
@@ -190,8 +191,8 @@ export function parseGenkeyResult(
       bits,
       publicKey,
       privateKey,
-      publicB64: typeof parsed.public_b64 === "string" ? parsed.public_b64 : undefined,
-      privateB64: typeof parsed.private_b64 === "string" ? parsed.private_b64 : undefined,
+      publicB64: isString(parsed.public_b64) ? parsed.public_b64 : undefined,
+      privateB64: isString(parsed.private_b64) ? parsed.private_b64 : undefined,
     };
   } catch {
     return null;
@@ -205,8 +206,8 @@ export function parseFileOutputResult(rawJson: string | null): CipherFileResult 
   }
   try {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    const output = typeof parsed.output === "string" ? parsed.output : "";
-    const sizeBytes = typeof parsed.size_bytes === "number" ? parsed.size_bytes : 0;
+    const output = isString(parsed.output) ? parsed.output : "";
+    const sizeBytes = isNumber(parsed.size_bytes) ? parsed.size_bytes : 0;
     return output ? { output, sizeBytes } : null;
   } catch {
     return null;
@@ -220,16 +221,16 @@ export function parseHashComputeResult(rawJson: string | null): HashResultItem[]
   }
   try {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    const algorithm = typeof parsed.algorithm === "string" ? parsed.algorithm.toUpperCase() : "SHA256";
+    const algorithm = isString(parsed.algorithm) ? parsed.algorithm.toUpperCase() : "SHA256";
     // 单文件校验模式（`--expect`）返回顶层对象
-    if (typeof parsed.is_match === "boolean" && typeof parsed.hash === "string") {
+    if (isBoolean(parsed.is_match) && isString(parsed.hash)) {
       return [
         {
-          path: typeof parsed.path === "string" ? parsed.path : "",
-          sizeBytes: typeof parsed.size_bytes === "number" ? parsed.size_bytes : 0,
+          path: isString(parsed.path) ? parsed.path : "",
+          sizeBytes: isNumber(parsed.size_bytes) ? parsed.size_bytes : 0,
           hash: parsed.hash,
           algorithm,
-          expected: typeof parsed.expected === "string" ? parsed.expected : undefined,
+          expected: isString(parsed.expected) ? parsed.expected : undefined,
           matched: parsed.is_match,
         },
       ];
@@ -238,16 +239,16 @@ export function parseHashComputeResult(rawJson: string | null): HashResultItem[]
     const rawFiles = Array.isArray(parsed.files) ? parsed.files : [];
     const results: HashResultItem[] = [];
     for (const item of rawFiles) {
-      if (!item || typeof item !== "object") {
+      if (!isPlainObject(item)) {
         continue;
       }
       const record = item as Record<string, unknown>;
-      if (typeof record.hash !== "string") {
+      if (!isString(record.hash)) {
         continue;
       }
       results.push({
-        path: typeof record.path === "string" ? record.path : "",
-        sizeBytes: typeof record.size_bytes === "number" ? record.size_bytes : 0,
+        path: isString(record.path) ? record.path : "",
+        sizeBytes: isNumber(record.size_bytes) ? record.size_bytes : 0,
         hash: record.hash,
         algorithm,
       });
@@ -268,24 +269,24 @@ export function parseHashManifestCheck(
   }
   try {
     const parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    if (typeof parsed.checked !== "number") {
+    if (!isNumber(parsed.checked)) {
       return null;
     }
     const rawMismatched = Array.isArray(parsed.mismatched) ? parsed.mismatched : [];
     const mismatched = rawMismatched
-      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .filter((item): item is Record<string, unknown> => Boolean(isPlainObject(item)))
       .map((item) => ({
-        path: typeof item.path === "string" ? item.path : "",
-        algorithm: typeof item.algorithm === "string" ? item.algorithm.toUpperCase() : "",
-        expected: typeof item.expected === "string" ? item.expected : "",
-        actual: typeof item.actual === "string" ? item.actual : "",
+        path: isString(item.path) ? item.path : "",
+        algorithm: isString(item.algorithm) ? item.algorithm.toUpperCase() : "",
+        expected: isString(item.expected) ? item.expected : "",
+        actual: isString(item.actual) ? item.actual : "",
       }));
     const rawMissing = Array.isArray(parsed.missing) ? parsed.missing : [];
-    const missing = rawMissing.filter((item): item is string => typeof item === "string");
+    const missing = rawMissing.filter((item): item is string => isString(item));
     return {
       manifestPath,
       checked: parsed.checked,
-      matched: typeof parsed.matched === "number" ? parsed.matched : 0,
+      matched: isNumber(parsed.matched) ? parsed.matched : 0,
       mismatched,
       missing,
     };

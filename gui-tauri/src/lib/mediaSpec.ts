@@ -1,6 +1,7 @@
 import { extname } from "pathe";
 import { displayLeafName } from "@/lib/format";
 import type { FileDialogFilter } from "@/lib/bridge";
+import { isNumber, isPlainObject, isString } from "es-toolkit/predicate";
 
 /** 视频转换支持的输出容器格式 */
 export type VideoFormatExt =
@@ -342,53 +343,53 @@ export function parseMediaInfoReport(rawJson: string | null): MediaInfoReport | 
   try {
     const data = JSON.parse(rawJson) as Record<string, unknown>;
     const parseStream = (raw: unknown): MediaStreamInfo | null => {
-      if (!raw || typeof raw !== "object") {
+      if (!isPlainObject(raw)) {
         return null;
       }
       const rec = raw as Record<string, unknown>;
       return {
-        codec: typeof rec.codec === "string" ? rec.codec : "",
-        bitrate: typeof rec.bitrate === "number" ? rec.bitrate : 0,
-        width: typeof rec.width === "number" ? rec.width : 0,
-        height: typeof rec.height === "number" ? rec.height : 0,
-        fps: typeof rec.fps === "number" ? rec.fps : 0,
-        sarNum: typeof rec.sar_num === "number" ? rec.sar_num : 0,
-        sarDen: typeof rec.sar_den === "number" ? rec.sar_den : 0,
-        colorRange: typeof rec.color_range === "string" ? rec.color_range : "",
-        colorSpace: typeof rec.color_space === "string" ? rec.color_space : "",
-        transfer: typeof rec.transfer === "string" ? rec.transfer : "",
+        codec: isString(rec.codec) ? rec.codec : "",
+        bitrate: isNumber(rec.bitrate) ? rec.bitrate : 0,
+        width: isNumber(rec.width) ? rec.width : 0,
+        height: isNumber(rec.height) ? rec.height : 0,
+        fps: isNumber(rec.fps) ? rec.fps : 0,
+        sarNum: isNumber(rec.sar_num) ? rec.sar_num : 0,
+        sarDen: isNumber(rec.sar_den) ? rec.sar_den : 0,
+        colorRange: isString(rec.color_range) ? rec.color_range : "",
+        colorSpace: isString(rec.color_space) ? rec.color_space : "",
+        transfer: isString(rec.transfer) ? rec.transfer : "",
         isVfr: rec.is_vfr === true,
-        sampleRate: typeof rec.sample_rate === "number" ? rec.sample_rate : 0,
-        channels: typeof rec.channels === "number" ? rec.channels : 0,
+        sampleRate: isNumber(rec.sample_rate) ? rec.sample_rate : 0,
+        channels: isNumber(rec.channels) ? rec.channels : 0,
       };
     };
     const rawSuggestions = Array.isArray(data.suggestions) ? data.suggestions : [];
     const suggestions: MediaAdviceItem[] = [];
     for (const item of rawSuggestions) {
-      if (!item || typeof item !== "object") {
+      if (!isPlainObject(item)) {
         continue;
       }
       const rec = item as Record<string, unknown>;
-      if (typeof rec.note !== "string" || !rec.note) {
+      if (!isString(rec.note) || !rec.note) {
         continue;
       }
       suggestions.push({
-        kind: typeof rec.kind === "string" ? rec.kind : "",
-        order: typeof rec.order === "number" ? rec.order : 0,
-        flag: typeof rec.flag === "string" && rec.flag ? rec.flag : null,
+        kind: isString(rec.kind) ? rec.kind : "",
+        order: isNumber(rec.order) ? rec.order : 0,
+        flag: isString(rec.flag) && rec.flag ? rec.flag : null,
         note: rec.note,
-        estimatedRatio: typeof rec.estimated_ratio === "number" ? rec.estimated_ratio : 0,
+        estimatedRatio: isNumber(rec.estimated_ratio) ? rec.estimated_ratio : 0,
       });
     }
     const rawBakeable = Array.isArray(data.bakeable) ? data.bakeable : [];
-    const bakeable = rawBakeable.filter((item): item is string => typeof item === "string" && item.length > 0);
+    const bakeable = rawBakeable.filter((item): item is string => isString(item) && item.length > 0);
     return {
-      format: typeof data.format === "string" ? data.format : "",
-      durationSeconds: typeof data.duration_seconds === "number" ? data.duration_seconds : 0,
-      sizeBytes: typeof data.size_bytes === "number" ? data.size_bytes : 0,
-      rotation: typeof data.rotation === "number" ? data.rotation : 0,
-      displayWidth: typeof data.display_width === "number" ? data.display_width : 0,
-      displayHeight: typeof data.display_height === "number" ? data.display_height : 0,
+      format: isString(data.format) ? data.format : "",
+      durationSeconds: isNumber(data.duration_seconds) ? data.duration_seconds : 0,
+      sizeBytes: isNumber(data.size_bytes) ? data.size_bytes : 0,
+      rotation: isNumber(data.rotation) ? data.rotation : 0,
+      displayWidth: isNumber(data.display_width) ? data.display_width : 0,
+      displayHeight: isNumber(data.display_height) ? data.display_height : 0,
       video: parseStream(data.video),
       audio: parseStream(data.audio),
       suggestions,

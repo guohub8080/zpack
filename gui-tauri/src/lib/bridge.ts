@@ -13,6 +13,8 @@ import {
   type PageId,
   type PathInfo,
 } from "@/types/app";
+import { isBrowser, isFunction, isNil, isNull, isPlainObject, isString, isUndefined } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface StartTaskPayload {
   args: string[];
@@ -105,7 +107,7 @@ export function dispatchScopedNativeDrop(event: NativeDropEvent): boolean {
   }
   const isHoveringEvent = event.type === "enter" || event.type === "over";
   for (const zone of registeredDropZones) {
-    zone.onHoverChange(matched !== null && zone.id === matched.id && isHoveringEvent);
+    zone.onHoverChange(!isNull(matched) && zone.id === matched.id && isHoveringEvent);
   }
   if (!matched) {
     return false;
@@ -121,20 +123,20 @@ interface KylinWindowGlobal extends Window {
 }
 
 function getKylinBridgeToken(): string | null {
-  if (typeof window === "undefined") {
+  if (!isBrowser()) {
     return null;
   }
   const token = (window as KylinWindowGlobal).__ZPACK_KYLIN_TOKEN__;
-  return typeof token === "string" && token.length > 0 ? token : null;
+  return isString(token) && token.length > 0 ? token : null;
 }
 
 function isTauriWebview(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  return isBrowser() && "__TAURI_INTERNALS__" in window;
 }
 
 /** 是否运行在银河麒麟本地回环桌面桥接模式（`zpack-kylin` + 系统浏览器 `--app=` 独立窗） */
 export function isKylinBridgeRuntime(): boolean {
-  return !isTauriWebview() && getKylinBridgeToken() !== null;
+  return !isTauriWebview() && !isNull(getKylinBridgeToken());
 }
 
 /** 是否连接了本地原生后端（Tauri 2 桌面壳或 Kylin 本地桥接服务） */
@@ -162,7 +164,7 @@ async function invoke<T>(
   }
   const headers: Record<string, string> = {
     "X-Zpack-Token": token,
-    ...(options?.headers ?? {}),
+    ...(defaultTo(options?.headers, {})),
   };
   let body: BodyInit;
   if (args instanceof Uint8Array) {
@@ -172,7 +174,7 @@ async function invoke<T>(
     body = copy.buffer;
   } else {
     headers["Content-Type"] = "application/json";
-    body = JSON.stringify(args ?? {});
+    body = JSON.stringify(defaultTo(args, {}));
   }
   const response = await fetch(`/api/invoke/${encodeURIComponent(command)}`, {
     method: "POST",
@@ -183,7 +185,7 @@ async function invoke<T>(
     let message = `后端调用 ${command} 失败（HTTP ${response.status}）`;
     try {
       const parsed = (await response.json()) as { error?: string };
-      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+      if (isString(parsed.error) && parsed.error.trim().length > 0) {
         message = parsed.error;
       }
     } catch {
@@ -202,7 +204,7 @@ let sharedKylinSubscriberCount = 0;
 
 function acquireKylinEventSource(): EventSource | null {
   const token = getKylinBridgeToken();
-  if (!token || typeof EventSource === "undefined") {
+  if (!token || (!isBrowser() || !isFunction((window as unknown as Record<string, unknown>).EventSource))) {
     return null;
   }
   if (!sharedKylinEventSource) {
@@ -629,7 +631,7 @@ export async function validateMediaFieldRemote(
   return invoke<string>("validate_media_field", {
     kind,
     value,
-    extra: extra ?? null,
+    extra: defaultTo(extra, null),
   });
 }
 
@@ -664,8 +666,8 @@ export async function runBriefCommand(
   }
   return invoke<EngineReply>("run_brief_command", {
     args,
-    stdinText: options?.stdinText ?? null,
-    workingDir: options?.workingDir ?? null,
+    stdinText: defaultTo(options?.stdinText, null),
+    workingDir: defaultTo(options?.workingDir, null),
   });
 }
 
@@ -965,9 +967,9 @@ export async function probeMediaMetadataTags(
       const merged: Record<string, string> = {};
       const seenLower = new Set<string>();
       const formatTags = parsed.format?.tags;
-      if (formatTags && typeof formatTags === "object") {
+      if (isPlainObject(formatTags)) {
         for (const [rawKey, rawVal] of Object.entries(formatTags)) {
-          if (rawVal === null || rawVal === undefined) {
+          if (isNil(rawVal)) {
             continue;
           }
           const textVal = String(rawVal).trim();
@@ -980,11 +982,11 @@ export async function probeMediaMetadataTags(
       if (Array.isArray(parsed.streams)) {
         for (const stream of parsed.streams) {
           const streamTags = stream?.tags;
-          if (!streamTags || typeof streamTags !== "object") {
+          if (!isPlainObject(streamTags)) {
             continue;
           }
           for (const [rawKey, rawVal] of Object.entries(streamTags)) {
-            if (rawVal === null || rawVal === undefined) {
+            if (isNil(rawVal)) {
               continue;
             }
             const lower = rawKey.toLowerCase();
@@ -1076,7 +1078,7 @@ export async function beginGifEncodeSession(
     width: Math.round(options.width),
     height: Math.round(options.height),
     fps: options.fps,
-    maxColors: options.maxColors !== undefined ? Math.round(options.maxColors) : 256,
+    maxColors: !isUndefined(options.maxColors) ? Math.round(options.maxColors) : 256,
     transparentBg: options.transparentBg,
   });
 }
@@ -1186,11 +1188,11 @@ interface BrowserEyeDropper {
  * - Linux 走 Rust XDG Desktop Portal `PickColor`。
  */
 export async function pickScreenColor(): Promise<string | null> {
-  if (typeof window !== "undefined") {
+  if (isBrowser()) {
     const EyeDropperCtor = (
       window as Window & { EyeDropper?: new () => BrowserEyeDropper }
     ).EyeDropper;
-    if (typeof EyeDropperCtor === "function") {
+    if (isFunction(EyeDropperCtor)) {
       try {
         const picked = await new EyeDropperCtor().open();
         if (picked?.sRGBHex) {
@@ -1209,7 +1211,7 @@ export async function pickScreenColor(): Promise<string | null> {
     return null;
   }
   const hex = await invoke<string | null>("pick_screen_color");
-  return typeof hex === "string" && hex.trim().length > 0 ? hex.trim().toUpperCase() : null;
+  return isString(hex) && hex.trim().length > 0 ? hex.trim().toUpperCase() : null;
 }
 
 export async function writeTextFile(path: string, content: string): Promise<string> {
@@ -1316,7 +1318,7 @@ function mapRawSuggestActions(rawItems?: RawSuggestAction[]): SmartSuggestionIte
   }
   const mapped: SmartSuggestionItem[] = [];
   for (const item of rawItems) {
-    if (typeof item.page_id !== "string" || !isKnownPageId(item.page_id)) {
+    if (!isString(item.page_id) || !isKnownPageId(item.page_id)) {
       continue;
     }
     const hashMode: HashWorkMode | undefined =
@@ -1325,13 +1327,13 @@ function mapRawSuggestActions(rawItems?: RawSuggestAction[]): SmartSuggestionIte
         : undefined;
     const mode = item.mode === "direct" || item.mode === "gui" ? item.mode : undefined;
     const cliArgs = Array.isArray(item.cli_args)
-      ? item.cli_args.filter((arg): arg is string => typeof arg === "string")
+      ? item.cli_args.filter((arg): arg is string => isString(arg))
       : undefined;
     mapped.push({
       pageId: item.page_id,
-      title: typeof item.title === "string" ? item.title : PAGE_LABELS[item.page_id],
-      description: typeof item.description === "string" ? item.description : "",
-      badge: typeof item.badge === "string" ? item.badge : undefined,
+      title: isString(item.title) ? item.title : PAGE_LABELS[item.page_id],
+      description: isString(item.description) ? item.description : "",
+      badge: isString(item.badge) ? item.badge : undefined,
       hashMode,
       mode,
       cliArgs,
@@ -1359,7 +1361,7 @@ export async function suggestForPaths(
       return null;
     }
     const parsed = JSON.parse(reply.data) as RawSuggestPlan;
-    if (typeof parsed.kind_label !== "string" || typeof parsed.headline !== "string") {
+    if (!isString(parsed.kind_label) || !isString(parsed.headline)) {
       return null;
     }
     return {
@@ -1385,7 +1387,7 @@ export async function pickSaveFile(options: {
       defaultPath: options.defaultPath,
       filters: options.filters,
     });
-    return typeof picked === "string" && picked.trim().length > 0 ? picked : null;
+    return isString(picked) && picked.trim().length > 0 ? picked : null;
   }
   const token = getKylinBridgeToken();
   if (!token) {
@@ -1403,7 +1405,7 @@ export async function pickSaveFile(options: {
     return null;
   }
   const parsed = (await response.json()) as { path?: string | null };
-  return typeof parsed.path === "string" && parsed.path.trim().length > 0 ? parsed.path : null;
+  return isString(parsed.path) && parsed.path.trim().length > 0 ? parsed.path : null;
 }
 
 export async function pickFiles(options: {
@@ -1415,8 +1417,8 @@ export async function pickFiles(options: {
   if (isTauriWebview()) {
     const picked = await openDialog({
       title: options.title,
-      multiple: options.multiple ?? false,
-      directory: options.directory ?? false,
+      multiple: defaultTo(options.multiple, false),
+      directory: defaultTo(options.directory, false),
       filters: options.filters,
     });
     if (!picked) {
@@ -1583,13 +1585,13 @@ export async function subscribeNativeDrop(
     }
   };
 
-  if (typeof window !== "undefined") {
+  if (isBrowser()) {
     window.addEventListener("dragover", handleWindowDragOver);
     window.addEventListener("drop", handleWindowDrop);
   }
 
   const detachHtmlDrop = () => {
-    if (typeof window !== "undefined") {
+    if (isBrowser()) {
       window.removeEventListener("dragover", handleWindowDragOver);
       window.removeEventListener("drop", handleWindowDrop);
     }
@@ -1602,7 +1604,7 @@ export async function subscribeNativeDrop(
   const unlistenTauri = await getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;
     const dpr =
-      typeof window !== "undefined" && window.devicePixelRatio > 0
+      isBrowser() && window.devicePixelRatio > 0
         ? window.devicePixelRatio
         : 1;
     const toLogical = (pos?: { x: number; y: number }) =>

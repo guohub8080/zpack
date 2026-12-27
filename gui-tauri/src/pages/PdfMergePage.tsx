@@ -23,6 +23,8 @@ import { cn } from "@/lib/cn";
 import { displayLeafName, humanSize } from "@/lib/format";
 import { openPdfPreviewSession, renderPdfPageToCanvas } from "@/lib/pdfRenderer";
 import { PDF_DIALOG_FILTERS } from "@/lib/pdfSpec";
+import { isNull, isUndefined } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 合并清单封面微缩图内存缓存上限（防止超长会话占用过多内存） */
 const COVER_THUMB_CACHE_MAX = 64;
@@ -47,18 +49,18 @@ export function PdfMergePage() {
   const [showPasswordRow, setShowPasswordRow] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const firstPath = pdfMergeState.items[0]?.path ?? "";
+  const firstPath = defaultTo(pdfMergeState.items[0]?.path, "");
   const targetFileName = useMemo(
     () => normalizedPdfTargetName(pdfMergeState.nameOverride),
     [pdfMergeState.nameOverride],
   );
 
   const totalBytes = useMemo(
-    () => pdfMergeState.items.reduce((acc, item) => acc + (item.size ?? 0), 0),
+    () => pdfMergeState.items.reduce((acc, item) => acc + (defaultTo(item.size, 0)), 0),
     [pdfMergeState.items],
   );
   const totalPages = useMemo(
-    () => pdfMergeState.items.reduce((acc, item) => acc + (item.pageCount ?? 0), 0),
+    () => pdfMergeState.items.reduce((acc, item) => acc + (defaultTo(item.pageCount, 0)), 0),
     [pdfMergeState.items],
   );
   const anyInspecting = useMemo(
@@ -248,7 +250,7 @@ export function PdfMergePage() {
                     <span className="text-[13px] font-medium text-[var(--foreground)]">
                       {displayLeafName(activeItem.path)}
                     </span>
-                    {activeItem.pageCount !== null && (
+                    {!isNull(activeItem.pageCount) && (
                       <span className="rounded bg-[var(--surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)] tabular-nums">
                         {activeItem.pageCount} 页
                         {activeItem.paperLabel ? ` · ${activeItem.paperLabel}` : ""}
@@ -260,7 +262,7 @@ export function PdfMergePage() {
                   </div>
                 </div>
                 <span className="font-mono text-[12px] tabular-nums text-[var(--muted-foreground)]">
-                  {activeItem.size !== null ? humanSize(activeItem.size) : "—"}
+                  {!isNull(activeItem.size) ? humanSize(activeItem.size) : "—"}
                 </span>
               </div>
             );
@@ -298,7 +300,7 @@ export function PdfMergePage() {
                       </span>
                       {item.inspecting ? (
                         <Loader2 className="h-3 w-3 animate-spin text-[var(--muted-foreground)]" />
-                      ) : item.pageCount !== null ? (
+                      ) : !isNull(item.pageCount) ? (
                         <span className="rounded bg-[var(--surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)] tabular-nums">
                           {item.pageCount} 页{item.paperLabel ? ` · ${item.paperLabel}` : ""}
                         </span>
@@ -347,7 +349,7 @@ export function PdfMergePage() {
                     className="relative flex h-6 min-w-[64px] shrink-0 items-center justify-end"
                   >
                     <span className="font-mono text-[12px] tabular-nums text-[var(--muted-foreground)] transition-opacity duration-120 group-hover:opacity-0">
-                      {item.size !== null ? humanSize(item.size) : "—"}
+                      {!isNull(item.size) ? humanSize(item.size) : "—"}
                     </span>
                     <button
                       type="button"
@@ -474,7 +476,7 @@ function PdfCoverThumb({ path, password }: { path: string; password: string }) {
   const cacheKey = `${path}\0${password}`;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [cachedSrc, setCachedSrc] = useState<string | null>(
-    () => COVER_THUMB_CACHE.get(cacheKey) ?? null,
+    () => defaultTo(COVER_THUMB_CACHE.get(cacheKey), null),
   );
   const [ready, setReady] = useState(() => COVER_THUMB_CACHE.has(cacheKey));
 
@@ -513,7 +515,7 @@ function PdfCoverThumb({ path, password }: { path: string; password: string }) {
             const dataUrl = canvas.toDataURL("image/png");
             if (COVER_THUMB_CACHE.size >= COVER_THUMB_CACHE_MAX) {
               const oldestKey = COVER_THUMB_CACHE.keys().next().value;
-              if (oldestKey !== undefined) {
+              if (!isUndefined(oldestKey)) {
                 COVER_THUMB_CACHE.delete(oldestKey);
               }
             }

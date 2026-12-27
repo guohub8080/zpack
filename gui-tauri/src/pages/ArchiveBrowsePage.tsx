@@ -37,6 +37,7 @@ import { computeSuffixedOutput, pickFiles, resolveParentDir } from "@/lib/bridge
 import { cn } from "@/lib/cn";
 import { displayLeafName, humanSize } from "@/lib/format";
 import { COMPRESS_FORMATS, type CompressFormat } from "@/types/app";
+import { isNull, isNumber } from "es-toolkit/predicate";
 
 /** 开放式两列设置行（与压缩台保持统一视觉节奏） */
 function ArchiveSettingRow({
@@ -199,7 +200,7 @@ export function ArchiveBrowsePage() {
   const sizeSlotLabel =
     archiveState.volumes > 1
       ? `共 ${archiveState.volumes} 卷`
-      : archiveState.archiveSize !== null
+      : !isNull(archiveState.archiveSize)
         ? humanSize(archiveState.archiveSize)
         : "—";
 
@@ -485,7 +486,7 @@ export function ArchiveBrowsePage() {
                 </button>
 
                 {pageTokens.map((token) =>
-                  typeof token === "number" ? (
+                  isNumber(token) ? (
                     <button
                       key={token}
                       type="button"

@@ -46,6 +46,8 @@ import { displayLeafName, displayStem } from "@/lib/format";
 import { IMAGE_DIALOG_FILTERS } from "@/lib/mediaSpec";
 import { openPdfPreviewSession, renderPdfPageToImageBytes } from "@/lib/pdfRenderer";
 import { parsePagesSpecToSet, PDF_DIALOG_FILTERS } from "@/lib/pdfSpec";
+import { isNumber } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 const INPUT_CLASS =
   "h-8.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none";
@@ -67,7 +69,7 @@ function useAnchorParentDir(anchorPath: string): string {
     let cancelled = false;
     void resolveParentDir(anchorPath).then((resolved) => {
       if (!cancelled) {
-        setDir(resolved ?? "");
+        setDir(defaultTo(resolved, ""));
       }
     });
     return () => {
@@ -157,7 +159,7 @@ export function PdfFromImagesPage() {
   const [submitting, setSubmitting] = useState(false);
 
   const images = pdfToolsState.imagePaths;
-  const defaultDir = useAnchorParentDir(images[0] ?? "");
+  const defaultDir = useAnchorParentDir(defaultTo(images[0], ""));
 
   const handlePickImages = async () => {
     const picked = await pickFiles({
@@ -1002,7 +1004,7 @@ export function PdfToTextPage() {
           loaded: true,
           builtinAvailable,
           systemAvailable,
-          systemEngine: parsed.system_engine ?? "",
+          systemEngine: defaultTo(parsed.system_engine, ""),
         });
         if (!builtinAvailable && systemAvailable) {
           setOcrEngine("system");
@@ -1053,12 +1055,12 @@ export function PdfToTextPage() {
         ocr_pages?: number;
         ocr_engine?: string;
       };
-      setExtractedText(parsed.text ?? "");
+      setExtractedText(defaultTo(parsed.text, ""));
       const ocrNote =
-        typeof parsed.ocr_pages === "number" && parsed.ocr_pages > 0
+        isNumber(parsed.ocr_pages) && parsed.ocr_pages > 0
           ? `（含 ${parsed.ocr_pages} 页 ${formatPdfOcrUsedEngine(parsed.ocr_engine)}）`
           : "";
-      pushToast("success", `已提取 ${parsed.page_count ?? 0} 页文本${ocrNote}`);
+      pushToast("success", `已提取 ${defaultTo(parsed.page_count, 0)} 页文本${ocrNote}`);
     } catch (error) {
       pushToast("error", String(error));
     } finally {

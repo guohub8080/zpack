@@ -28,6 +28,8 @@ import { displayLeafName, displayStem } from "@/lib/format";
 import { extractFileExtension } from "@/lib/mediaSpec";
 import { OFFICE_DIALOG_FILTERS, OFFICE_TO_PDF_DIALOG_FILTERS } from "@/lib/pdfSpec";
 import type { OfficeEngine } from "@/types/app";
+import { isNull, isUndefined } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 type OfficeFamily = "doc" | "xls" | "ppt" | "ofd";
 
@@ -93,7 +95,7 @@ function engineServesFamily(
   }
   return engine.installs.some(
     (install) =>
-      install.usable && (install.family === null || family === null || install.family === family),
+      install.usable && (isNull(install.family) || isNull(family) || install.family === family),
   );
 }
 
@@ -152,7 +154,7 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
 
   // 当前文件族下实际生效的已启用引擎（严格按用户排序的 slot.priority）
   const effectivePriority = useMemo(() => {
-    const family = formatInfo?.family ?? null;
+    const family = defaultTo(formatInfo?.family, null);
     const engineMap = new Map(visibleEngines.map((item) => [item.engine, item]));
     return slot.priority.filter((name) => {
       const found = engineMap.get(name);
@@ -162,16 +164,16 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
 
   // 展示顺序：已启用按优先级 #1..#N 排在最前，其次为未勾选但可用的引擎，最后为未安装/不可用
   const orderedEngines = useMemo(() => {
-    const family = formatInfo?.family ?? null;
+    const family = defaultTo(formatInfo?.family, null);
     const rankMap = new Map(effectivePriority.map((name, idx) => [name, idx]));
     return [...visibleEngines].sort((left, right) => {
       const leftRank = rankMap.get(left.engine);
       const rightRank = rankMap.get(right.engine);
-      if (leftRank !== undefined && rightRank !== undefined) {
+      if (!isUndefined(leftRank) && !isUndefined(rightRank)) {
         return leftRank - rightRank;
       }
-      if (leftRank !== undefined) return -1;
-      if (rightRank !== undefined) return 1;
+      if (!isUndefined(leftRank)) return -1;
+      if (!isUndefined(rightRank)) return 1;
       const leftUsable = engineServesFamily(left, family, mode);
       const rightUsable = engineServesFamily(right, family, mode);
       if (leftUsable !== rightUsable) {
@@ -197,7 +199,7 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
     let cancelled = false;
     void resolveParentDir(slot.sourcePath).then((dir) => {
       if (!cancelled) {
-        setDefaultParentDir(dir ?? "");
+        setDefaultParentDir(defaultTo(dir, ""));
       }
     });
     if (targetFileName) {
@@ -298,7 +300,7 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
 
   const canConvert =
     Boolean(slot.sourcePath) &&
-    formatInfo !== null &&
+    !isNull(formatInfo) &&
     (isBuiltinDirect || effectivePriority.length > 0) &&
     !submitting;
 
@@ -473,7 +475,7 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
                         </span>
                         {engine.installs.map((install) => (
                           <span
-                            key={`${install.label}-${install.family ?? "all"}`}
+                            key={`${install.label}-${defaultTo(install.family, "all")}`}
                             className={cn(
                               "rounded px-1.5 py-0.5 font-mono text-[10.5px]",
                               install.usable
@@ -503,7 +505,7 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
             >
               <div className="divide-y divide-[var(--border)]/70">
                 {orderedEngines.map((engine) => {
-                  const usable = engineServesFamily(engine, formatInfo?.family ?? null, mode);
+                  const usable = engineServesFamily(engine, defaultTo(formatInfo?.family, null), mode);
                   const rankIdx = effectivePriority.indexOf(engine.engine);
                   const checked = usable && rankIdx >= 0;
                   const canDrag = checked && effectivePriority.length > 1;
@@ -550,7 +552,7 @@ function OfficeToolPage({ mode }: { mode: OfficeWorkMode }) {
                           </span>
                           {engine.installs.map((install) => (
                             <span
-                              key={`${install.label}-${install.family ?? "all"}`}
+                              key={`${install.label}-${defaultTo(install.family, "all")}`}
                               className={cn(
                                 "rounded px-1.5 py-0.5 font-mono text-[10.5px]",
                                 install.usable

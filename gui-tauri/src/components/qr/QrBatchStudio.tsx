@@ -17,6 +17,8 @@ import {
 } from "@/lib/bridge";
 import type { QrEcLevel, QrMatrixData, QrStyleConfig } from "@/lib/qrSpec";
 import { rasterizeSvgToPngBytes, renderStyledQrSvg } from "@/lib/qrSvgRenderer";
+import { isNull, isNumber } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 interface BatchLineEntry {
   content: string;
@@ -105,7 +107,7 @@ export function QrBatchStudio({
     const timer = window.setTimeout(() => {
       setEncoding(true);
       const args = ["qr", "matrix", "--batch", "--ec", style.ecLevel];
-      if (style.lockedVersion !== null) {
+      if (!isNull(style.lockedVersion)) {
         args.push("--version", String(style.lockedVersion));
       }
       for (const entry of parsedEntries) {
@@ -133,15 +135,15 @@ export function QrBatchStudio({
           setEncodedItems(
             parsedEntries.map((entry, idx) => {
               const found = rawItems[idx];
-              if (found?.ok && Array.isArray(found.rows) && typeof found.size === "number") {
+              if (found?.ok && Array.isArray(found.rows) && isNumber(found.size)) {
                 return {
                   content: entry.content,
                   titleOverride: entry.titleOverride,
                   ok: true,
                   matrix: {
-                    version: found.version ?? 1,
+                    version: defaultTo(found.version, 1),
                     size: found.size,
-                    ecLevel: found.ec_level ?? style.ecLevel,
+                    ecLevel: defaultTo(found.ec_level, style.ecLevel),
                     rows: found.rows,
                   },
                 };
@@ -179,8 +181,7 @@ export function QrBatchStudio({
   );
 
   const selectedSheetLayout =
-    SHEET_LAYOUT_PRESETS.find((item) => item.value === sheetLayoutKey) ??
-    SHEET_LAYOUT_PRESETS[2];
+    defaultTo(SHEET_LAYOUT_PRESETS.find((item) => item.value === sheetLayoutKey), SHEET_LAYOUT_PRESETS[2]);
 
   const handleBatchExportFiles = async () => {
     if (validItems.length === 0) {

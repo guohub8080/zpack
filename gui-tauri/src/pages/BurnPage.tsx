@@ -32,6 +32,8 @@ import {
   type DiscExistingEntry,
   type DiscExistingSummary,
 } from "@/types/app";
+import { isBrowser, isNull, isNumber, isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 视为直接刻录镜像的扩展名（已内置文件系统与卷标，不支持重设卷标） */
 const DISC_IMAGE_EXTENSIONS = new Set(["iso", "img", "bin"]);
@@ -46,7 +48,7 @@ const EMPTY_DISC_SUMMARY: DiscExistingSummary = {
 };
 
 function optionalByteCount(raw: unknown): number | null {
-  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
+  return isNumber(raw) && Number.isFinite(raw) && raw >= 0 ? raw : null;
 }
 
 function isDiscImageEntry(path: string, isDir: boolean): boolean {
@@ -174,12 +176,12 @@ function deviceCaution(
 
 function formatExistingEntrySize(entry: DiscExistingEntry): string {
   if (entry.isDir) {
-    if (entry.size !== null && entry.size > 0) {
+    if (!isNull(entry.size) && entry.size > 0) {
       return humanSize(entry.size);
     }
     return "文件夹";
   }
-  return humanSize(entry.size ?? 0);
+  return humanSize(defaultTo(entry.size, 0));
 }
 
 export function BurnPage() {
@@ -187,7 +189,7 @@ export function BurnPage() {
   const isMacHost =
     engineInfo?.os === "macos" ||
     (!engineInfo?.os &&
-      typeof navigator !== "undefined" &&
+      isBrowser() &&
       /Mac/i.test(navigator.userAgent));
   const [submitting, setSubmitting] = useState(false);
   const [hasNetworkSource, setHasNetworkSource] = useState(false);
@@ -217,14 +219,14 @@ export function BurnPage() {
       const parsed = reply.data ? (JSON.parse(reply.data) as { devices?: unknown[] }) : null;
       const rawList = Array.isArray(parsed?.devices) ? parsed.devices : [];
       const devices: BurnDevice[] = rawList.map((rawItem, idx) => {
-        const record = (rawItem ?? {}) as Record<string, unknown>;
+        const record = (defaultTo(rawItem, {})) as Record<string, unknown>;
         return {
-          index: typeof record.index === "number" ? record.index : idx,
-          path: typeof record.path === "string" ? record.path : "",
-          vendor: typeof record.vendor === "string" ? record.vendor : "",
-          product: typeof record.product === "string" ? record.product : "",
-          media: typeof record.media === "string" ? record.media : "",
-          status: typeof record.status === "string" ? record.status : "",
+          index: isNumber(record.index) ? record.index : idx,
+          path: isString(record.path) ? record.path : "",
+          vendor: isString(record.vendor) ? record.vendor : "",
+          product: isString(record.product) ? record.product : "",
+          media: isString(record.media) ? record.media : "",
+          status: isString(record.status) ? record.status : "",
           totalBytes: optionalByteCount(record.total_bytes),
           usedBytes: optionalByteCount(record.used_bytes),
           freeBytes: optionalByteCount(record.free_bytes),
@@ -239,7 +241,7 @@ export function BurnPage() {
           devices,
           selectedDeviceIndex: hasPrevSelected
             ? prev.selectedDeviceIndex
-            : (devices[0]?.index ?? 0),
+            : (defaultTo(devices[0]?.index, 0)),
           probing: false,
           probeFailed: false,
           probeError: "",
@@ -264,15 +266,14 @@ export function BurnPage() {
 
   const selectedDevice = useMemo(
     () =>
-      burnState.devices.find((item) => item.index === burnState.selectedDeviceIndex) ??
-      burnState.devices[0],
+      defaultTo(burnState.devices.find((item) => item.index === burnState.selectedDeviceIndex), burnState.devices[0]),
     [burnState.devices, burnState.selectedDeviceIndex],
   );
 
   // 跟随当前选中的刻录机与盘片状态，只读探测该光驱内光盘的已有内容（多台刻录机切换时即时联动）
-  const selectedDevicePath = selectedDevice?.path ?? "";
-  const selectedDeviceStatus = selectedDevice?.status ?? "";
-  const selectedDeviceIdx = selectedDevice?.index ?? -1;
+  const selectedDevicePath = defaultTo(selectedDevice?.path, "");
+  const selectedDeviceStatus = defaultTo(selectedDevice?.status, "");
+  const selectedDeviceIdx = defaultTo(selectedDevice?.index, -1);
 
   useEffect(() => {
     if (
@@ -347,23 +348,23 @@ export function BurnPage() {
   const volumeIdDisabled = holdsDiscImage || appendingExistingDisc;
 
   const totalBytes = useMemo(
-    () => burnState.entries.reduce((acc, item) => acc + (item.size ?? 0), 0),
+    () => burnState.entries.reduce((acc, item) => acc + (defaultTo(item.size, 0)), 0),
     [burnState.entries],
   );
 
   // 三端统一由 `burn devices` 提供物理光盘总容量 / 已用 / 剩余可用字节数
-  const discTotalBytes = selectedDevice?.totalBytes ?? null;
-  const discUsedBytes = selectedDevice?.usedBytes ?? null;
-  const discFreeBytes = selectedDevice?.freeBytes ?? null;
+  const discTotalBytes = defaultTo(selectedDevice?.totalBytes, null);
+  const discUsedBytes = defaultTo(selectedDevice?.usedBytes, null);
+  const discFreeBytes = defaultTo(selectedDevice?.freeBytes, null);
   const effectiveAvailableBytes = useMemo(() => {
     if (!selectedDevice || selectedDevice.status === "no-media") {
       return null;
     }
     if (willEraseExisting || overwritable) {
-      return discTotalBytes ?? discFreeBytes;
+      return defaultTo(discTotalBytes, discFreeBytes);
     }
     if (selectedDevice.status === "blank") {
-      return discFreeBytes ?? discTotalBytes;
+      return defaultTo(discFreeBytes, discTotalBytes);
     }
     if (selectedDevice.status === "appendable") {
       return discFreeBytes;
@@ -372,16 +373,16 @@ export function BurnPage() {
   }, [discFreeBytes, discTotalBytes, overwritable, selectedDevice, willEraseExisting]);
 
   const exceedsDiscCapacity = Boolean(
-    effectiveAvailableBytes !== null &&
+    !isNull(effectiveAvailableBytes) &&
       effectiveAvailableBytes > 0 &&
       totalBytes > effectiveAvailableBytes,
   );
 
   const existingEntriesBytes = useMemo(() => {
-    if (discUsedBytes !== null && discUsedBytes > 0) {
+    if (!isNull(discUsedBytes) && discUsedBytes > 0) {
       return discUsedBytes;
     }
-    const summed = discSummary.entries.reduce((acc, item) => acc + (item.size ?? 0), 0);
+    const summed = discSummary.entries.reduce((acc, item) => acc + (defaultTo(item.size, 0)), 0);
     return summed > 0 ? summed : null;
   }, [discSummary.entries, discUsedBytes]);
 
@@ -500,7 +501,7 @@ export function BurnPage() {
         "--device",
         String(selectedDevice.index),
       ];
-      const speed = BURN_SPEEDS[burnState.speedStep]?.value ?? 0;
+      const speed = defaultTo(BURN_SPEEDS[burnState.speedStep]?.value, 0);
       if (speed > 0) {
         args.push("--speed", String(speed));
       }
@@ -573,19 +574,19 @@ export function BurnPage() {
                   · 共 {discSummary.totalCount} 项
                 </span>
               )}
-              {existingEntriesBytes !== null && (
+              {!isNull(existingEntriesBytes) && (
                 <span className="font-mono tabular-nums">
                   · 已占 {humanSize(existingEntriesBytes)}
                 </span>
               )}
-              {discTotalBytes !== null && discTotalBytes > 0 && (
+              {!isNull(discTotalBytes) && discTotalBytes > 0 && (
                 <span className="font-mono tabular-nums">
                   · 总容量 {humanSize(discTotalBytes)}
                 </span>
               )}
               {selectedDevice.status === "appendable" &&
                 !willEraseExisting &&
-                discFreeBytes !== null &&
+                !isNull(discFreeBytes) &&
                 discFreeBytes > 0 && (
                   <span className="font-mono tabular-nums">
                     · 剩余可用 {humanSize(discFreeBytes)}
@@ -791,9 +792,9 @@ export function BurnPage() {
                 </div>
               ) : (
                 <RadioGroup
-                  value={selectedDevice?.index ?? 0}
+                  value={defaultTo(selectedDevice?.index, 0)}
                   onValueChange={(nextIndex) => {
-                    if (typeof nextIndex === "number") {
+                    if (isNumber(nextIndex)) {
                       setBurnState((prev) => ({
                         ...prev,
                         selectedDeviceIndex: nextIndex,
@@ -874,9 +875,9 @@ export function BurnPage() {
 
             {selectedDevice &&
               selectedDevice.status !== "no-media" &&
-              discTotalBytes !== null &&
+              !isNull(discTotalBytes) &&
               discTotalBytes > 0 && (() => {
-                const activeUsedBytes = willEraseExisting ? 0 : (discUsedBytes ?? 0);
+                const activeUsedBytes = willEraseExisting ? 0 : (defaultTo(discUsedBytes, 0));
                 const usedPct = Math.min(100, (activeUsedBytes / discTotalBytes) * 100);
                 const pendingPct = Math.min(
                   Math.max(0, 100 - usedPct),
@@ -910,7 +911,7 @@ export function BurnPage() {
                             待刻 {humanSize(totalBytes)}
                           </span>
                         )}
-                        {effectiveAvailableBytes !== null && (
+                        {!isNull(effectiveAvailableBytes) && (
                           <span>
                             {effectiveAvailableBytes > 0
                               ? `可用 ${humanSize(effectiveAvailableBytes)}`
@@ -940,7 +941,7 @@ export function BurnPage() {
                 );
               })()}
 
-            {exceedsDiscCapacity && effectiveAvailableBytes !== null && (
+            {exceedsDiscCapacity && !isNull(effectiveAvailableBytes) && (
               <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--danger)_35%,var(--border))] bg-[var(--danger-hover)] px-3 py-2 text-[12px] text-[var(--danger)]">
                 <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
                 <span>
@@ -1002,7 +1003,7 @@ export function BurnPage() {
               className="flex-1"
             />
             <span className="min-w-[44px] text-right font-mono text-[12.5px] font-medium text-[var(--foreground)] tabular-nums">
-              {BURN_SPEEDS[burnState.speedStep]?.label ?? "自动"}
+              {defaultTo(BURN_SPEEDS[burnState.speedStep]?.label, "自动")}
             </span>
           </div>
         </FieldRow>

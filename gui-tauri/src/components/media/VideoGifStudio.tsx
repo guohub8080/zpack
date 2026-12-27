@@ -92,6 +92,8 @@ import {
   splitPreciseTimecode,
 } from "@/lib/timelineSpec";
 import { donePolicyAtom } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface VideoGifStudioProps {
   sourcePath: string;
@@ -279,8 +281,8 @@ export function VideoGifStudio({
   const [bgMode, setBgMode] = useState<GifBackgroundMode>("black");
   const [bgColor, setBgColor] = useState("#1E293B");
 
-  const canvasW = clampNumber(Math.round(widthInput ?? 320), 48, 1280);
-  const canvasH = clampNumber(Math.round(heightInput ?? 320), 48, 1280);
+  const canvasW = clampNumber(Math.round(defaultTo(widthInput, 320)), 48, 1280);
+  const canvasH = clampNumber(Math.round(defaultTo(heightInput, 320)), 48, 1280);
 
   // 2. 视频层几何姿态与关键帧
   const [staticPose, setStaticPose] = useState<GifVideoPose>(DEFAULT_VIDEO_POSE);
@@ -436,7 +438,7 @@ export function VideoGifStudio({
   );
 
   const selectedTextTrack = useMemo(
-    () => textTracks.find((item) => item.id === selectedTextId) ?? textTracks[0] ?? null,
+    () => defaultTo(defaultTo(textTracks.find((item) => item.id === selectedTextId), textTracks[0]), null),
     [selectedTextId, textTracks],
   );
 
@@ -516,7 +518,7 @@ export function VideoGifStudio({
           if (session) void closeMediaStream(session.handle);
           return;
         }
-        openedHandle = session?.handle ?? "";
+        openedHandle = defaultTo(session?.handle, "");
         setStreamSession(session);
         if (!session) setUseFfmpegFallback(true);
       })
@@ -748,7 +750,7 @@ export function VideoGifStudio({
     [totalDuration, useFfmpegFallback],
   );
 
-  const effectiveSpeed = clampNumber(speedInput ?? 1, 0.25, 4);
+  const effectiveSpeed = clampNumber(defaultTo(speedInput, 1), 0.25, 4);
   const numericFps = clampNumber(Math.round(fpsValue || 12), 1, 30);
   const numericColors = clampNumber(Number.parseInt(paletteColors, 10) || 256, 4, 256);
 
@@ -846,7 +848,7 @@ export function VideoGifStudio({
   }, []);
 
   const togglePlay = useCallback(() => {
-    if (totalDuration <= 0 || exportProgress !== null) return;
+    if (totalDuration <= 0 || !isNull(exportProgress)) return;
     if (playing) {
       pausePlayback();
       return;
@@ -895,11 +897,11 @@ export function VideoGifStudio({
       }
       const base = evaluateVideoPoseAt(keyframes, staticPose, clipOffsetSec);
       const merged: GifVideoPose = {
-        x: Math.round((patch.x ?? base.x) * 10) / 10,
-        y: Math.round((patch.y ?? base.y) * 10) / 10,
-        scale: clampNumber(Number((patch.scale ?? base.scale).toFixed(4)), 0.1, 8),
+        x: Math.round((defaultTo(patch.x, base.x)) * 10) / 10,
+        y: Math.round((defaultTo(patch.y, base.y)) * 10) / 10,
+        scale: clampNumber(Number((defaultTo(patch.scale, base.scale)).toFixed(4)), 0.1, 8),
         rotationDeg: clampNumber(
-          Number((patch.rotationDeg ?? base.rotationDeg).toFixed(1)),
+          Number((defaultTo(patch.rotationDeg, base.rotationDeg)).toFixed(1)),
           -360,
           360,
         ),
@@ -980,9 +982,8 @@ export function VideoGifStudio({
     const sorted = sortVideoKeyframes(keyframes);
     const target =
       direction < 0
-        ? ([...sorted].reverse().find((kf) => kf.offsetSec < clipOffsetSec - 0.04) ?? sorted[0])
-        : (sorted.find((kf) => kf.offsetSec > clipOffsetSec + 0.04) ??
-          sorted[sorted.length - 1]);
+        ? (defaultTo([...sorted].reverse().find((kf) => kf.offsetSec < clipOffsetSec - 0.04), sorted[0]))
+        : (defaultTo(sorted.find((kf) => kf.offsetSec > clipOffsetSec + 0.04), sorted[sorted.length - 1]));
     setSelectedKfId(target.id);
     setSelectedLayer("video");
     setInspectorTab("video");
@@ -1004,11 +1005,11 @@ export function VideoGifStudio({
         clipSpanSec,
       ).toFixed(2),
     );
-    const defaultFont = systemFonts[0] ?? {
+    const defaultFont = defaultTo(systemFonts[0], {
       family: "MiSans Z",
       displayName: "MiSans（内置）",
       isCjk: true,
-    };
+    });
     const defaultSize = clampNumber(Math.round(Math.min(canvasW, canvasH) * 0.1), 16, 64);
 
     const created: GifTextTrack = {
@@ -1046,7 +1047,7 @@ export function VideoGifStudio({
       const next = prev.filter((item) => item.id !== targetId);
       setSelectedTextId((cur) => {
         if (cur !== targetId) return cur;
-        const fallback = next[0]?.id ?? null;
+        const fallback = defaultTo(next[0]?.id, null);
         if (!fallback) {
           setSelectedLayer("video");
           setInspectorTab("video");
@@ -1061,7 +1062,7 @@ export function VideoGifStudio({
     if (selectedLayer === "text" && selectedTextTrack) {
       handleRemoveTextTrack(selectedTextTrack.id);
     } else if (selectedLayer === "video" && (selectedKfId || activeKeyframeAtPlayhead)) {
-      handleRemoveKeyframe(selectedKfId ?? activeKeyframeAtPlayhead!.id);
+      handleRemoveKeyframe(defaultTo(selectedKfId, activeKeyframeAtPlayhead!.id));
     }
   }, [
     activeKeyframeAtPlayhead,
@@ -1233,7 +1234,7 @@ export function VideoGifStudio({
 
   // 画布鼠标按下：优先命中可见文字图层，否则选中并平移视频画面
   const handleStagePointerDown = (event: React.PointerEvent<HTMLCanvasElement>) => {
-    if (event.button !== 0 || exportProgress !== null) return;
+    if (event.button !== 0 || !isNull(exportProgress)) return;
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -1427,10 +1428,10 @@ export function VideoGifStudio({
         const snapY = solveBoxSnap1D(candTop, drag.boxH, canvasH, threshY, yTargets);
         corrX = snapX.delta;
         corrY = snapY.delta;
-        if (snapX.guidePercent !== null) {
+        if (!isNull(snapX.guidePercent)) {
           guides.push({ axis: "x", percent: snapX.guidePercent, tone: snapX.guideTone });
         }
-        if (snapY.guidePercent !== null) {
+        if (!isNull(snapY.guidePercent)) {
           guides.push({ axis: "y", percent: snapY.guidePercent, tone: snapY.guideTone });
         }
       }
@@ -1477,10 +1478,10 @@ export function VideoGifStudio({
         ]);
         nextX = rawX + snapX.delta;
         nextY = rawY + snapY.delta;
-        if (snapX.guidePercent !== null) {
+        if (!isNull(snapX.guidePercent)) {
           guides.push({ axis: "x", percent: snapX.guidePercent, tone: "primary" });
         }
-        if (snapY.guidePercent !== null) {
+        if (!isNull(snapY.guidePercent)) {
           guides.push({ axis: "y", percent: snapY.guidePercent, tone: "primary" });
         }
       }
@@ -1625,7 +1626,7 @@ export function VideoGifStudio({
   };
 
   const handleStageWheel = (event: React.WheelEvent<HTMLCanvasElement>) => {
-    if (exportProgress !== null) return;
+    if (!isNull(exportProgress)) return;
     event.preventDefault();
     pausePlayback();
     const factor = event.deltaY < 0 ? 1.06 : 1 / 1.06;
@@ -1759,7 +1760,7 @@ export function VideoGifStudio({
       } else if (event.key === "End") {
         target = totalDuration;
       }
-      if (target !== null) {
+      if (!isNull(target)) {
         event.preventDefault();
         pausePlayback();
         if (bound === "start") {
@@ -1876,7 +1877,7 @@ export function VideoGifStudio({
   }, []);
 
   const handleExportGif = async () => {
-    if (!sourcePath || exportProgress !== null) return;
+    if (!sourcePath || !isNull(exportProgress)) return;
     if (totalOutputFrames > MAX_ALLOWED_EXPORT_FRAMES) {
       pushToast(
         "warning",
@@ -2213,7 +2214,7 @@ export function VideoGifStudio({
           onLoadedData={paintStageCanvas}
           onSeeked={(event) => {
             const queued = pendingSeekRef.current;
-            if (queued !== null) {
+            if (!isNull(queued)) {
               pendingSeekRef.current = null;
               try {
                 event.currentTarget.currentTime = queued;
@@ -2307,7 +2308,7 @@ export function VideoGifStudio({
             variant="primary"
             size="md"
             disabled={
-              exportProgress !== null ||
+              !isNull(exportProgress) ||
               !sourcePath ||
               totalDuration <= 0 ||
               totalOutputFrames > MAX_ALLOWED_EXPORT_FRAMES
@@ -2680,7 +2681,7 @@ export function VideoGifStudio({
                       <NumberField
                         value={Math.round(currentPose.x)}
                         onValueChange={(val) => {
-                          if (val !== null && Number.isFinite(val)) {
+                          if (!isNull(val) && Number.isFinite(val)) {
                             applyPosePatch({ x: clampNumber(val, -2000, 2000) });
                           }
                         }}
@@ -2696,7 +2697,7 @@ export function VideoGifStudio({
                       <NumberField
                         value={Math.round(currentPose.y)}
                         onValueChange={(val) => {
-                          if (val !== null && Number.isFinite(val)) {
+                          if (!isNull(val) && Number.isFinite(val)) {
                             applyPosePatch({ y: clampNumber(val, -2000, 2000) });
                           }
                         }}
@@ -2748,7 +2749,7 @@ export function VideoGifStudio({
                     <NumberField
                       value={Math.round(currentPose.scale * 100)}
                       onValueChange={(val) => {
-                        if (val !== null && Number.isFinite(val)) {
+                        if (!isNull(val) && Number.isFinite(val)) {
                           applyPosePatch({ scale: clampNumber(val / 100, 0.1, 8) });
                         }
                       }}
@@ -2847,7 +2848,7 @@ export function VideoGifStudio({
                     <NumberField
                       value={Number(currentPose.rotationDeg.toFixed(1))}
                       onValueChange={(val) => {
-                        if (val !== null && Number.isFinite(val)) {
+                        if (!isNull(val) && Number.isFinite(val)) {
                           applyPosePatch({ rotationDeg: clampNumber(val, -360, 360) });
                         }
                       }}
@@ -2884,7 +2885,7 @@ export function VideoGifStudio({
                   </div>
                   <SegmentedControl<GifKeyEasing>
                     ariaLabel="关键帧插值曲线"
-                    value={activeKeyframeAtPlayhead?.easing ?? defaultEasing}
+                    value={defaultTo(activeKeyframeAtPlayhead?.easing, defaultEasing)}
                     options={[
                       { value: "smooth", label: "平滑缓动" },
                       { value: "linear", label: "匀速线性" },
@@ -3022,7 +3023,7 @@ export function VideoGifStudio({
                           const matched = systemFonts.find((item) => item.family === fam);
                           updateTextTrack(selectedTextTrack.id, {
                             fontFamily: fam,
-                            fontDisplayName: matched?.displayName ?? fam,
+                            fontDisplayName: defaultTo(matched?.displayName, fam),
                           });
                         }}
                         minMenuWidth={280}
@@ -3095,7 +3096,7 @@ export function VideoGifStudio({
                           key={`font-size-${selectedTextTrack.id}`}
                           value={selectedTextTrack.fontSizePx}
                           onValueChange={(val) => {
-                            if (val !== null && Number.isFinite(val)) {
+                            if (!isNull(val) && Number.isFinite(val)) {
                               updateTextTrack(selectedTextTrack.id, {
                                 fontSizePx: clampNumber(Math.round(val), 10, 200),
                               });
@@ -3149,7 +3150,7 @@ export function VideoGifStudio({
                               : defaultGifLineSpacingPx(selectedTextTrack.fontSizePx)
                           }
                           onValueChange={(val) => {
-                            if (val !== null && Number.isFinite(val)) {
+                            if (!isNull(val) && Number.isFinite(val)) {
                               updateTextTrack(selectedTextTrack.id, {
                                 lineSpacingPx: clampNumber(Math.round(val), -40, 120),
                               });
@@ -3215,7 +3216,7 @@ export function VideoGifStudio({
                           key={`stroke-width-${selectedTextTrack.id}`}
                           value={selectedTextTrack.strokeWidthPx}
                           onValueChange={(val) => {
-                            if (val !== null && Number.isFinite(val)) {
+                            if (!isNull(val) && Number.isFinite(val)) {
                               updateTextTrack(selectedTextTrack.id, {
                                 strokeWidthPx: clampNumber(Number(val.toFixed(1)), 0, 24),
                               });
@@ -3281,7 +3282,7 @@ export function VideoGifStudio({
                     <NumberField
                       value={widthInput}
                       onValueChange={(val) =>
-                        setWidthInput(val === null ? null : clampNumber(Math.round(val), 48, 1280))
+                        setWidthInput(isNull(val) ? null : clampNumber(Math.round(val), 48, 1280))
                       }
                       min={48}
                       max={1280}
@@ -3293,7 +3294,7 @@ export function VideoGifStudio({
                     <NumberField
                       value={heightInput}
                       onValueChange={(val) =>
-                        setHeightInput(val === null ? null : clampNumber(Math.round(val), 48, 1280))
+                        setHeightInput(isNull(val) ? null : clampNumber(Math.round(val), 48, 1280))
                       }
                       min={48}
                       max={1280}
@@ -3352,7 +3353,7 @@ export function VideoGifStudio({
                     <NumberField
                       value={numericFps}
                       onValueChange={(val) => {
-                        if (val !== null && Number.isFinite(val)) {
+                        if (!isNull(val) && Number.isFinite(val)) {
                           setFpsValue(clampNumber(Math.round(val), 1, 30));
                         }
                       }}
@@ -3399,7 +3400,7 @@ export function VideoGifStudio({
                       value={speedInput}
                       onValueChange={(val) =>
                         setSpeedInput(
-                          val === null ? null : clampNumber(Number(val.toFixed(2)), 0.25, 4),
+                          isNull(val) ? null : clampNumber(Number(val.toFixed(2)), 0.25, 4),
                         )
                       }
                       min={0.25}
@@ -4275,7 +4276,7 @@ export function VideoGifStudio({
                             drag.viewEnd,
                           );
                           const rawOff = clampNumber(nextAbs - clipStartSec, 0, clipSpanSec);
-                          const barW = nleTrackInnerRef.current?.getBoundingClientRect().width ?? 0;
+                          const barW = defaultTo(nleTrackInnerRef.current?.getBoundingClientRect().width, 0);
                           const vSpan = Math.max(0.05, drag.viewEnd - drag.viewStart);
                           const kfSnapThresh =
                             !event.altKey && barW > 0 ? (6 / barW) * vSpan : 0;

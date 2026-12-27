@@ -38,6 +38,8 @@ import {
   DEFAULT_VIDEO_PREVIEW_HEIGHT,
   videoPreviewHeightAtom,
 } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface VideoFrameStudioProps {
   mode: "gif" | "screenshot" | "insert-frame";
@@ -108,7 +110,7 @@ export function VideoFrameStudio({
   const fallbackSeqRef = useRef(0);
 
   const monitorHeight = clampNumber(
-    draftHeight ?? storedHeight ?? DEFAULT_VIDEO_PREVIEW_HEIGHT,
+    defaultTo(defaultTo(draftHeight, storedHeight), DEFAULT_VIDEO_PREVIEW_HEIGHT),
     MONITOR_MIN_HEIGHT,
     MONITOR_MAX_HEIGHT,
   );
@@ -156,7 +158,7 @@ export function VideoFrameStudio({
           }
           return;
         }
-        openedHandle = session?.handle ?? "";
+        openedHandle = defaultTo(session?.handle, "");
         setStreamSession(session);
         if (!session) {
           setUseFfmpegFallback(true);
@@ -396,7 +398,7 @@ export function VideoFrameStudio({
     latestHeightRef.current = null;
     setDraftHeight(null);
     setResizingMonitor(false);
-    if (committed !== null) {
+    if (!isNull(committed)) {
       setStoredHeight(committed);
     }
   };
@@ -603,7 +605,7 @@ export function VideoFrameStudio({
               }}
               onSeeked={(event) => {
                 const queued = pendingSeekRef.current;
-                if (queued !== null) {
+                if (!isNull(queued)) {
                   pendingSeekRef.current = null;
                   try {
                     event.currentTarget.currentTime = queued;
@@ -826,7 +828,7 @@ export function VideoFrameStudio({
                 <NumberField
                   value={insertDurationSec}
                   onValueChange={(val) => {
-                    if (val !== null && Number.isFinite(val)) {
+                    if (!isNull(val) && Number.isFinite(val)) {
                       setInsertDurationSec(clampNumber(val, 0.2, 120));
                     }
                   }}

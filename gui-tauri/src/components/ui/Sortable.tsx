@@ -38,6 +38,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { cn } from "@/lib/cn";
+import { isBrowser, isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 拖拽激活最小位移（px），避免轻点行内交互时误触发拖拽 */
 const POINTER_ACTIVATION_DISTANCE_PX = 4;
@@ -173,7 +175,7 @@ export function SortableList<TId extends string = string>({
   );
 
   const restoreBodyCursor = () => {
-    if (prevBodyCursorRef.current !== null) {
+    if (!isNull(prevBodyCursorRef.current)) {
       document.body.style.cursor = prevBodyCursorRef.current;
       prevBodyCursorRef.current = null;
     }
@@ -247,10 +249,10 @@ export function SortableList<TId extends string = string>({
         </SortableContext>
 
         {renderOverlay &&
-          typeof document !== "undefined" &&
+          isBrowser() &&
           createPortal(
             <DragOverlay dropAnimation={DROP_ANIMATION} adjustScale={false} zIndex={60}>
-              {activeId !== null ? (
+              {!isNull(activeId) ? (
                 <div
                   className={cn(
                     "cursor-grabbing overflow-hidden rounded-xl border border-[var(--primary)]/35 bg-[var(--surface)] shadow-[0_14px_34px_rgba(15,23,42,0.16),0_3px_8px_rgba(15,23,42,0.08)] ring-1 ring-[var(--primary)]/15",
@@ -341,7 +343,7 @@ export function SortableItem({
     className: cn(
       "relative outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--primary)]/50",
       asHandle && !disabled && "cursor-grab select-none touch-none active:cursor-grabbing",
-      isDragging && (draggingClassName ?? "opacity-30 bg-[var(--surface-hover)]/65"),
+      isDragging && (defaultTo(draggingClassName, "opacity-30 bg-[var(--surface-hover)]/65")),
       className,
     ),
   };
@@ -367,7 +369,7 @@ export function SortableDragHandle({
   children,
 }: SortableDragHandleProps) {
   const item = useContext(SortableItemContext);
-  const bindHandle = item !== null && !item.asHandle && !item.disabled;
+  const bindHandle = !isNull(item) && !item.asHandle && !item.disabled;
 
   return (
     <span
@@ -381,7 +383,7 @@ export function SortableDragHandle({
         className,
       )}
     >
-      {children ?? <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />}
+      {defaultTo(children, <GripVertical className="h-3.5 w-3.5" aria-hidden="true" />)}
     </span>
   );
 }

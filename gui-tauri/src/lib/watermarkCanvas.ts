@@ -1,4 +1,5 @@
 import type { WatermarkPosition } from "@/lib/mediaSpec";
+import { defaultTo } from "es-toolkit/compat";
 
 // 与 rust-core/src/image/edit.rs WatermarkOptions::default().margin 保持一致
 const ENGINE_DEFAULT_MARGIN_PX = 24;
@@ -120,10 +121,10 @@ export async function renderTextWatermarkPng(options: {
   if (!text) {
     throw new Error("水印文字不能为空");
   }
-  const fontSize = Math.max(14, Math.min(200, Math.round(options.fontSizePx ?? 40)));
+  const fontSize = Math.max(14, Math.min(200, Math.round(defaultTo(options.fontSizePx, 40))));
   const color = options.color?.trim() || "#ffffff";
   const strokeColor = options.strokeColor?.trim() || "rgba(15, 23, 42, 0.45)";
-  const angleRad = ((options.angleDeg ?? 0) * Math.PI) / 180;
+  const angleRad = ((defaultTo(options.angleDeg, 0)) * Math.PI) / 180;
 
   const fontSpec = `600 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
   const measureCanvas = document.createElement("canvas");

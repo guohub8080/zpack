@@ -44,6 +44,8 @@ import {
   type RsaKeyBits,
 } from "@/lib/cryptoSpec";
 import { displayLeafName, humanSize } from "@/lib/format";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 复制文本到剪贴板并给出轻提示 */
 async function copyTextSafe(text: string): Promise<boolean> {
@@ -118,7 +120,7 @@ export function KeysPage() {
   };
 
   const bitsSpec =
-    RSA_BITS_OPTIONS.find((item) => item.value === keysState.bits) ?? RSA_BITS_OPTIONS[1];
+    defaultTo(RSA_BITS_OPTIONS.find((item) => item.value === keysState.bits), RSA_BITS_OPTIONS[1]);
   const hasConflict = keysState.saveMode === "file" && Boolean(plan?.conflict_path);
 
   const handleGenerate = async () => {
@@ -391,7 +393,7 @@ export function KeysPage() {
                     variant="ghost"
                     size="sm"
                     onClick={() =>
-                      void handleCopy("mem-pub-b64", result.publicB64 ?? "", "公钥 Base64")
+                      void handleCopy("mem-pub-b64", defaultTo(result.publicB64, ""), "公钥 Base64")
                     }
                   >
                     {copiedSlot === "mem-pub-b64" ? (
@@ -509,7 +511,7 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
       computeCipherOutput(state.filePath, direction, state.outDirOverride),
     ]).then(([parentDir, nextOutput]) => {
       if (!cancelled) {
-        setDefaultOutDir(parentDir ?? "");
+        setDefaultOutDir(defaultTo(parentDir, ""));
         setPlannedOutput(nextOutput);
       }
     });
@@ -538,7 +540,7 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
     }));
     const infos = await measurePaths([keyPath], false);
     const info = infos[0];
-    if (info && !info.is_dir && info.size !== null) {
+    if (info && !info.is_dir && !isNull(info.size)) {
       setState((prev) => (prev.keyPath === keyPath ? { ...prev, keySize: info.size } : prev));
     }
   };
@@ -563,7 +565,7 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
     }));
     const infos = await measurePaths([filePath], false);
     const info = infos[0];
-    if (info && !info.is_dir && info.size !== null) {
+    if (info && !info.is_dir && !isNull(info.size)) {
       setState((prev) => (prev.filePath === filePath ? { ...prev, fileSize: info.size } : prev));
     }
   };
@@ -611,18 +613,18 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
           }));
           return;
         }
-        if (reply.stdout !== null) {
+        if (!isNull(reply.stdout)) {
           setState((prev) => ({
             ...prev,
-            textResult: reply.stdout ?? "",
+            textResult: defaultTo(reply.stdout, ""),
             textResultBinaryBytes: null,
             error: "",
           }));
         } else if (reply.stdout_base64) {
           setState((prev) => ({
             ...prev,
-            textResult: reply.stdout_base64 ?? "",
-            textResultBinaryBytes: base64DecodedByteLength(reply.stdout_base64 ?? ""),
+            textResult: defaultTo(reply.stdout_base64, ""),
+            textResultBinaryBytes: base64DecodedByteLength(defaultTo(reply.stdout_base64, "")),
             error: "",
           }));
         } else {
@@ -660,7 +662,7 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
         const parsed = parseFileOutputResult(reply.data);
         setState((prev) => ({
           ...prev,
-          fileResult: parsed ?? { output: outputPath, sizeBytes: 0 },
+          fileResult: defaultTo(parsed, { output: outputPath, sizeBytes: 0 }),
           error: "",
         }));
         pushToast("success", isEncrypt ? "文件加密完成" : "文件解密完成");
@@ -746,7 +748,7 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
               <div className="flex shrink-0 items-center gap-1.5">
                 <div className="relative flex h-6 min-w-[46px] items-center justify-end">
                   <span className="font-mono text-[11.5px] tabular-nums text-[var(--muted-foreground)] transition-opacity duration-120 group-hover:opacity-0">
-                    {state.keySize !== null ? humanSize(state.keySize) : ""}
+                    {!isNull(state.keySize) ? humanSize(state.keySize) : ""}
                   </span>
                   <button
                     type="button"
@@ -881,7 +883,7 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
                 </div>
                 <div className="relative flex h-6 min-w-[60px] shrink-0 items-center justify-end">
                   <span className="font-mono text-[11.5px] tabular-nums text-[var(--muted-foreground)] transition-opacity duration-120 group-hover:opacity-0">
-                    {state.fileSize !== null ? humanSize(state.fileSize) : "—"}
+                    {!isNull(state.fileSize) ? humanSize(state.fileSize) : "—"}
                   </span>
                   <button
                     type="button"
@@ -986,7 +988,7 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
               <ArtIcon kind="done" className="h-4 w-4" />
               {isEncrypt
                 ? "密文结果（Base64）"
-                : state.textResultBinaryBytes !== null
+                : !isNull(state.textResultBinaryBytes)
                   ? `二进制结果（${humanSize(state.textResultBinaryBytes)}，Base64 展示）`
                   : "明文结果"}
             </span>
@@ -1017,7 +1019,7 @@ function CipherStudioPage({ direction }: { direction: "encrypt" | "decrypt" }) {
               )}
             </div>
           </div>
-          {state.textResultBinaryBytes !== null && (
+          {!isNull(state.textResultBinaryBytes) && (
             <div className="border-b border-[var(--border)]/70 bg-[color-mix(in_srgb,var(--warning)_7%,var(--surface))] px-3.5 py-2 text-[12px] text-[var(--warning)]">
               该密文还原为非 UTF-8 二进制内容，若需落盘还原原文件请切至「解密文件」。
             </div>

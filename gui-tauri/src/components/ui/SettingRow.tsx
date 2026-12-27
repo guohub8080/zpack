@@ -6,6 +6,8 @@ import { FilePickActions } from "@/components/ui/FilePickActions";
 import { cn } from "@/lib/cn";
 import { humanSize } from "@/lib/format";
 import { contentAlignAtom } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /**
  * 极简空态 Hero：跟随全局 Jotai「内容对齐」设置（居中 / 居左），全站空态统一对齐轴线。
@@ -131,7 +133,7 @@ export function SingleFileCard({
         <ArtIcon kind="file" className="h-[16px] w-[16px]" />
         <div className="min-w-0 flex-1">
           <div className="select-text break-all font-mono text-[12px] leading-relaxed text-[var(--foreground)]">
-            {displayLabel ?? path}
+            {defaultTo(displayLabel, path)}
           </div>
           {metaBadge && (
             <div className="mt-0.5 font-mono text-[11px] text-[var(--muted-foreground)]">
@@ -141,7 +143,7 @@ export function SingleFileCard({
         </div>
         <div className="relative flex h-6 min-w-[68px] shrink-0 items-center justify-end">
           <span className="font-mono text-[12px] tabular-nums text-[var(--muted-foreground)] transition-opacity duration-120 group-hover:opacity-0">
-            {sizeBytes !== null ? humanSize(sizeBytes) : "—"}
+            {!isNull(sizeBytes) ? humanSize(sizeBytes) : "—"}
           </span>
           <button
             type="button"

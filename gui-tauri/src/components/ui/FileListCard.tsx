@@ -3,6 +3,8 @@ import { ArtIcon } from "@/components/ui/ArtIcon";
 import { SortableDragHandle, SortableItem, SortableList } from "@/components/ui/Sortable";
 import { humanSize } from "@/lib/format";
 import type { TrackedEntry } from "@/types/app";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 interface FileListCardProps {
   entries: TrackedEntry[];
@@ -14,10 +16,10 @@ function formatEntrySize(entry: TrackedEntry): string {
   if (entry.sizing) {
     return "计算中…";
   }
-  if (entry.isDir && (entry.size === null || entry.size === 0)) {
+  if (entry.isDir && (isNull(entry.size) || entry.size === 0)) {
     return "文件夹";
   }
-  return humanSize(entry.size ?? 0);
+  return humanSize(defaultTo(entry.size, 0));
 }
 
 /** 统一单卡片清单：原版蓝纸文件 / 琥珀文件夹图钉 + 完整路径自动换行 + hover 同槽交叉淡换为红底减号徽章；传入 onMove 时自动启用 shadcn 风格 @dnd-kit 拖拽排序 */

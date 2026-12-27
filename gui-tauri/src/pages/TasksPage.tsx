@@ -16,6 +16,8 @@ import { openFolderInExplorer, revealPathInExplorer } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 import { humanDuration } from "@/lib/format";
 import type { TaskItem, TaskStatus } from "@/types/app";
+import { isNull, isNumber, isUndefined } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 const RING_RADIUS = 8.75;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
@@ -33,7 +35,7 @@ function TaskStatusEmblem({
 }) {
   if (status === "running") {
     const dashOffset =
-      percent !== null
+      !isNull(percent)
         ? RING_CIRCUMFERENCE * (1 - Math.max(0.06, Math.min(1, percent / 100)))
         : undefined;
     return (
@@ -50,7 +52,7 @@ function TaskStatusEmblem({
             strokeOpacity="0.2"
             strokeWidth="2.15"
           />
-          {dashOffset !== undefined ? (
+          {!isUndefined(dashOffset) ? (
             <>
               <circle
                 cx="12"
@@ -218,10 +220,10 @@ function formatSubtitle(task: TaskItem): string {
     return `${task.verb} · 已取消`;
   }
   if (task.status === "failed") {
-    const reason = (task.result ?? "").trim() || "执行出错";
+    const reason = (defaultTo(task.result, "")).trim() || "执行出错";
     return reason.startsWith(task.verb) ? reason : `${task.verb}失败 · ${reason}`;
   }
-  const summary = (task.result ?? "").trim() || "已完成";
+  const summary = (defaultTo(task.result, "")).trim() || "已完成";
   return summary.startsWith(task.verb) ? summary : `${task.verb} · ${summary}`;
 }
 
@@ -245,7 +247,7 @@ function TaskCard({ task, nowMs }: { task: TaskItem; nowMs: number }) {
       summarizeKind: task.summarizeKind,
       summaryHint: task.summaryHint,
       args: task.retryArgs,
-      workingDir: task.retryWorkingDir ?? task.folder,
+      workingDir: defaultTo(task.retryWorkingDir, task.folder),
       folder: task.folder,
       product: task.product,
       openAfterOverride: task.openAfter,
@@ -281,7 +283,7 @@ function TaskCard({ task, nowMs }: { task: TaskItem; nowMs: number }) {
   const isRunningOrQueued = task.status === "running" || task.status === "queued";
   const hasOutputLocation = Boolean(task.product || task.folder);
   const clampedPercent =
-    typeof task.percent === "number" && Number.isFinite(task.percent)
+    isNumber(task.percent) && Number.isFinite(task.percent)
       ? Math.max(0, Math.min(100, task.percent))
       : null;
   const liveRunningSec =
@@ -320,20 +322,20 @@ function TaskCard({ task, nowMs }: { task: TaskItem; nowMs: number }) {
 
             {task.status === "running" ? (
               <div className="flex shrink-0 items-baseline gap-2 pt-0.5 text-right text-[12.5px] tabular-nums">
-                {clampedPercent !== null && (
+                {!isNull(clampedPercent) && (
                   <span className="font-semibold text-[var(--primary)]">
                     {clampedPercent.toFixed(1)}%
                   </span>
                 )}
-                {liveRunningSec !== null && liveRunningSec >= 0.5 && (
+                {!isNull(liveRunningSec) && liveRunningSec >= 0.5 && (
                   <span className="text-[12px] text-[var(--muted-foreground)]">
-                    {clampedPercent !== null
+                    {!isNull(clampedPercent)
                       ? `已用 ${humanDuration(liveRunningSec)}`
                       : humanDuration(liveRunningSec)}
                   </span>
                 )}
               </div>
-            ) : task.elapsedSeconds !== null ? (
+            ) : !isNull(task.elapsedSeconds) ? (
               <span className="shrink-0 pt-0.5 text-[12px] text-[var(--muted-foreground)] tabular-nums">
                 {humanDuration(task.elapsedSeconds)}
               </span>
@@ -431,7 +433,7 @@ function TaskCard({ task, nowMs }: { task: TaskItem; nowMs: number }) {
               <Button
                 variant="primary"
                 size="sm"
-                title={task.product ?? task.folder ?? undefined}
+                title={defaultTo(defaultTo(task.product, task.folder), undefined)}
                 onClick={() => void handleLocateOutput()}
               >
                 <FolderOpen className="size-3.5" />

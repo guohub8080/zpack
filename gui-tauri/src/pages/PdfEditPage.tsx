@@ -22,6 +22,8 @@ import {
   type PdfOrientation,
 } from "@/lib/pdfSpec";
 import type { PdfPageDetail } from "@/types/app";
+import { isUndefined } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 const CUSTOM_PRESET_KEY = "custom";
 
@@ -55,8 +57,8 @@ export function PdfEditPage() {
   const [resizeDialogOpen, setResizeDialogOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
-  const rawPages = pdfEditState.report?.pages ?? [];
-  const totalPages = pdfEditState.report?.pageCount ?? 0;
+  const rawPages = defaultTo(pdfEditState.report?.pages, []);
+  const totalPages = defaultTo(pdfEditState.report?.pageCount, 0);
 
   const pageDetailMap = useMemo(() => {
     const map = new Map<number, PdfPageDetail>();
@@ -84,7 +86,7 @@ export function PdfEditPage() {
     () =>
       effectiveOrder
         .map((pageNum) => pageDetailMap.get(pageNum))
-        .filter((item): item is PdfPageDetail => item !== undefined),
+        .filter((item): item is PdfPageDetail => !isUndefined(item)),
     [effectiveOrder, pageDetailMap],
   );
 
@@ -116,7 +118,7 @@ export function PdfEditPage() {
     const left: number[] = [];
     const flip180: number[] = [];
     for (const origPage of keptPages) {
-      const orientation = normalizeOrientation(pdfEditState.pageRotations[origPage] ?? 0);
+      const orientation = normalizeOrientation(defaultTo(pdfEditState.pageRotations[origPage], 0));
       if (orientation === 90) {
         right.push(origPage);
       } else if (orientation === -90) {
@@ -454,7 +456,7 @@ export function PdfEditPage() {
       const mirroredMapped = targetsInOrder
         .filter((origPage) => Boolean(pdfEditState.pageMirrors[origPage]))
         .map((origPage) => origToNew.get(origPage))
-        .filter((val): val is number => val !== undefined);
+        .filter((val): val is number => !isUndefined(val));
       if (mirroredMapped.length > 0) {
         const mirrorArgs = ["pdf", "mirror", currentInput, "--output", outputPath];
         if (mirroredMapped.length < targetsInOrder.length) {
@@ -470,7 +472,7 @@ export function PdfEditPage() {
       ];
       let transformedCount = 0;
       for (const origPage of targetsInOrder) {
-        const orientation = normalizeOrientation(pdfEditState.pageRotations[origPage] ?? 0);
+        const orientation = normalizeOrientation(defaultTo(pdfEditState.pageRotations[origPage], 0));
         const isMirrored = Boolean(pdfEditState.pageMirrors[origPage]);
         if (orientation !== 0 || isMirrored) {
           transformedCount += 1;
@@ -624,7 +626,7 @@ export function PdfEditPage() {
       if (hasMirror) {
         const mappedMirrors = mirroredKeptPages
           .map((orig) => origToNew.get(orig))
-          .filter((val): val is number => val !== undefined);
+          .filter((val): val is number => !isUndefined(val));
         if (mappedMirrors.length > 0) {
           const mirrorArgs = ["pdf", "mirror", currentInput, "--output", outputPath];
           if (mappedMirrors.length < keptPages.length) {
@@ -641,19 +643,19 @@ export function PdfEditPage() {
           "rotate-right",
           rotatedKeptPages.right
             .map((orig) => origToNew.get(orig))
-            .filter((val): val is number => val !== undefined),
+            .filter((val): val is number => !isUndefined(val)),
         ],
         [
           "rotate-left",
           rotatedKeptPages.left
             .map((orig) => origToNew.get(orig))
-            .filter((val): val is number => val !== undefined),
+            .filter((val): val is number => !isUndefined(val)),
         ],
         [
           "rotate-180",
           rotatedKeptPages.flip180
             .map((orig) => origToNew.get(orig))
-            .filter((val): val is number => val !== undefined),
+            .filter((val): val is number => !isUndefined(val)),
         ],
       ];
       for (const [cmd, mappedList] of rotateBuckets) {
@@ -672,7 +674,7 @@ export function PdfEditPage() {
       if (hasResize) {
         const mappedResizePages = resizeTargetOrigPages
           .map((orig) => origToNew.get(orig))
-          .filter((val): val is number => val !== undefined);
+          .filter((val): val is number => !isUndefined(val));
         const resizeArgs = [
           "pdf",
           "resize",

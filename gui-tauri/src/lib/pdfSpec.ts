@@ -1,5 +1,7 @@
 import { runBriefCommand, type FileDialogFilter } from "@/lib/bridge";
 import type { PdfInfoReport, PdfPageDetail } from "@/types/app";
+import { isNull, isNumber, isPlainObject, isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export const PDF_DIALOG_FILTERS: FileDialogFilter[] = [
   { name: "PDF 文档", extensions: ["pdf"] },
@@ -235,7 +237,7 @@ export function formatMmDimensions(
 
 /** 按毫米宽高识别常见纸型名（±4mm 容差）；识别不到则回落为 `WxH mm` */
 export function identifyPaperLabel(widthMm: number, heightMm: number): string {
-  return matchKnownPaperName(widthMm, heightMm) ?? formatMmDimensions(widthMm, heightMm, true);
+  return defaultTo(matchKnownPaperName(widthMm, heightMm), formatMmDimensions(widthMm, heightMm, true));
 }
 
 export function identifyPagePaperLabel(page: PdfPageDetail): string {
@@ -281,7 +283,7 @@ export function resolvePageViewingMetrics(
   let heightPx: number | null = null;
   let dpi: number | null = null;
 
-  if (!page.text && page.widthPx !== null && page.heightPx !== null && page.widthPx > 0 && page.heightPx > 0) {
+  if (!page.text && !isNull(page.widthPx) && !isNull(page.heightPx) && page.widthPx > 0 && page.heightPx > 0) {
     widthPx = isQuarterTurn ? page.heightPx : page.widthPx;
     heightPx = isQuarterTurn ? page.widthPx : page.heightPx;
     if (widthPt > 0 && heightPt > 0) {
@@ -316,12 +318,12 @@ export interface PdfInspectResult {
 
 function readNum(obj: Record<string, unknown>, key: string): number {
   const val = obj[key];
-  return typeof val === "number" && Number.isFinite(val) ? val : 0;
+  return isNumber(val) && Number.isFinite(val) ? val : 0;
 }
 
 function readStr(obj: Record<string, unknown>, key: string): string {
   const val = obj[key];
-  return typeof val === "string" ? val : "";
+  return isString(val) ? val : "";
 }
 
 /** 经 `zpack pdf info <路径> --all-pages --quiet` 体检 PDF 元信息与逐页几何属性 */
@@ -346,7 +348,7 @@ export async function inspectPdfDocument(
     const parsed = JSON.parse(reply.data) as Record<string, unknown>;
     const rawPages = Array.isArray(parsed.pages) ? parsed.pages : [];
     const pages: PdfPageDetail[] = rawPages
-      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+      .filter((item): item is Record<string, unknown> => Boolean(isPlainObject(item)))
       .map((item) => {
         const isText = item.text === true;
         const rawWidthPx = readNum(item, "width_px");

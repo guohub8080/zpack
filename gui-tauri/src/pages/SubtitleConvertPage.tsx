@@ -22,6 +22,7 @@ import {
 import { cn } from "@/lib/cn";
 import { displayLeafName, humanSize } from "@/lib/format";
 import { extractFileExtension, SUBTITLE_DIALOG_FILTERS } from "@/lib/mediaSpec";
+import { defaultTo } from "es-toolkit/compat";
 
 const OFFSET_PRESETS: { label: string; ms: number }[] = [
   { label: "-1s", ms: -1000 },
@@ -47,7 +48,7 @@ export function SubtitleConvertPage() {
   const [defaultDir, setDefaultDir] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const firstPath = subtitleConvertState.entries[0]?.path ?? "";
+  const firstPath = defaultTo(subtitleConvertState.entries[0]?.path, "");
 
   useEffect(() => {
     if (!firstPath) {
@@ -57,7 +58,7 @@ export function SubtitleConvertPage() {
     let cancelled = false;
     void resolveParentDir(firstPath).then((dir) => {
       if (!cancelled) {
-        setDefaultDir(dir ?? "");
+        setDefaultDir(defaultTo(dir, ""));
       }
     });
     return () => {
@@ -101,7 +102,7 @@ export function SubtitleConvertPage() {
   };
 
   const totalBytes = useMemo(
-    () => subtitleConvertState.entries.reduce((sum, item) => sum + (item.size ?? 0), 0),
+    () => subtitleConvertState.entries.reduce((sum, item) => sum + (defaultTo(item.size, 0)), 0),
     [subtitleConvertState.entries],
   );
 
@@ -229,7 +230,7 @@ export function SubtitleConvertPage() {
               onValueChange={(val) =>
                 setSubtitleConvertState((prev) => ({
                   ...prev,
-                  offsetMs: Math.round(val ?? 0),
+                  offsetMs: Math.round(defaultTo(val, 0)),
                 }))
               }
               className="w-[128px]"

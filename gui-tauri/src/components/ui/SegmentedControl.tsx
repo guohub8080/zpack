@@ -1,6 +1,7 @@
 import { Tabs as BaseTabs } from "@base-ui/react/tabs";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/cn";
+import { isString } from "es-toolkit/predicate";
 
 export interface SegmentOption<T extends string> {
   value: T;
@@ -42,7 +43,7 @@ export function SegmentedControl<T extends string>({
     <BaseTabs.Root
       value={encodeTabValue(value)}
       onValueChange={(nextEncoded) => {
-        if (typeof nextEncoded === "string") {
+        if (isString(nextEncoded)) {
           onChange(decodeTabValue<T>(nextEncoded));
         }
       }}

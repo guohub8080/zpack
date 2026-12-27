@@ -45,6 +45,7 @@ import {
   renderDataModulesMarkup,
   renderEyeMarkup,
 } from "@/lib/qrSvgRenderer";
+import { isNull } from "es-toolkit/predicate";
 
 const CONTENT_MODE_OPTIONS: { value: QrContentMode; label: string }[] = [
   { value: "text", label: "文本 / 网址" },
@@ -1198,7 +1199,7 @@ export function QrStyleInspector({
         <div className="flex items-center justify-between gap-3 py-2.5 pl-4 pr-2.5">
           <span className="text-[13px] text-[var(--foreground)]">锁定码版本</span>
           <Select
-            value={style.lockedVersion === null ? "auto" : String(style.lockedVersion)}
+            value={isNull(style.lockedVersion) ? "auto" : String(style.lockedVersion)}
             onChange={(val) =>
               onChangeStyle((prev) => ({
                 ...prev,

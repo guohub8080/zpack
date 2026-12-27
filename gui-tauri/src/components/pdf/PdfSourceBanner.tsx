@@ -24,6 +24,8 @@ import {
   resolvePageViewingMetrics,
 } from "@/lib/pdfSpec";
 import type { PdfInfoReport } from "@/types/app";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 interface PdfSourceBannerProps {
   sourcePath: string;
@@ -53,7 +55,7 @@ export function PdfSourceBanner({
 }: PdfSourceBannerProps) {
   const [showPassword, setShowPassword] = useState(false);
 
-  const firstPage = report?.pages[0] ?? null;
+  const firstPage = defaultTo(report?.pages[0], null);
   const firstPageMetrics = firstPage ? resolvePageViewingMetrics(firstPage) : null;
   const firstPageSizeText = (() => {
     if (firstPageMetrics) {
@@ -69,8 +71,8 @@ export function PdfSourceBanner({
   const firstPagePixelText =
     firstPageMetrics &&
     !firstPage?.text &&
-    firstPageMetrics.widthPx !== null &&
-    firstPageMetrics.heightPx !== null
+    !isNull(firstPageMetrics.widthPx) &&
+    !isNull(firstPageMetrics.heightPx)
       ? `${firstPageMetrics.widthPx}×${firstPageMetrics.heightPx} px${firstPageMetrics.dpi ? ` · ${firstPageMetrics.dpi} DPI` : ""}`
       : "";
   const textPageCount = report ? report.pages.filter((page) => page.text).length : 0;

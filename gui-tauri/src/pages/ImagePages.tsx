@@ -90,6 +90,8 @@ import {
   imagePreviewSizeAtom,
 } from "@/store/preferences";
 import type { TrackedEntry } from "@/types/app";
+import { isNumber, isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /** JPG 导出画质快捷档位 */
 const IMAGE_QUALITY_CHIPS: { value: number; label: string }[] = [
@@ -212,9 +214,9 @@ export function ImagePreviewBox({
         }
         if (reply.exit_code === 0 && reply.data) {
           const parsed = JSON.parse(reply.data) as Record<string, unknown>;
-          const width = typeof parsed.width === "number" ? parsed.width : 0;
-          const height = typeof parsed.height === "number" ? parsed.height : 0;
-          const format = typeof parsed.format === "string" ? parsed.format : "";
+          const width = isNumber(parsed.width) ? parsed.width : 0;
+          const height = isNumber(parsed.height) ? parsed.height : 0;
+          const format = isString(parsed.format) ? parsed.format : "";
           if (width > 0 && height > 0) {
             const nextMeta = { format, width, height };
             setMeta(nextMeta);
@@ -248,7 +250,7 @@ export function ImagePreviewBox({
     event.currentTarget.setPointerCapture(event.pointerId);
     const maxWidth = Math.max(
       PREVIEW_DEFAULT_WIDTH,
-      Math.floor(wrapperRect?.width ?? boxRect.width),
+      Math.floor(defaultTo(wrapperRect?.width, boxRect.width)),
     );
     dragOriginRef.current = {
       axis,
@@ -268,7 +270,7 @@ export function ImagePreviewBox({
     if (!origin || event.buttons !== 1) {
       return;
     }
-    const prev = latestDragSizeRef.current ?? { width: boxWidth, height: boxHeight };
+    const prev = defaultTo(latestDragSizeRef.current, { width: boxWidth, height: boxHeight });
     let nextWidth = prev.width;
     let nextHeight = prev.height;
     if (origin.axis === "height" || origin.axis === "both") {
@@ -463,7 +465,7 @@ export function ImagePreviewBox({
     };
   }, [effect?.watermark, naturalSize, stageSize]);
 
-  const filterSpec = effect?.filter ?? null;
+  const filterSpec = defaultTo(effect?.filter, null);
   const hasActiveFilter = Boolean(
     filterSpec &&
       (filterSpec.grayscale ||
@@ -503,7 +505,7 @@ export function ImagePreviewBox({
       ? Number((0.45 + filterSpec.sharpen * 0.22).toFixed(3))
       : 0;
 
-  const effectiveWidth = boxWidth ?? PREVIEW_DEFAULT_WIDTH;
+  const effectiveWidth = defaultTo(boxWidth, PREVIEW_DEFAULT_WIDTH);
 
   return (
     <div ref={wrapperRef} className="w-full">
@@ -865,7 +867,7 @@ export function ImageStudioPage() {
   const [keepExif, setKeepExif] = useState(false);
   const [svgToPdf, setSvgToPdf] = useState(false);
 
-  const firstPath = imageStudioState.entries[0]?.path ?? "";
+  const firstPath = defaultTo(imageStudioState.entries[0]?.path, "");
   const allSvgSources = useMemo(
     () =>
       imageStudioState.entries.length > 0 &&
@@ -898,7 +900,7 @@ export function ImageStudioPage() {
     let cancelled = false;
     void resolveParentDir(firstPath).then((dir) => {
       if (!cancelled) {
-        setDefaultParentDir(dir ?? "");
+        setDefaultParentDir(defaultTo(dir, ""));
       }
     });
     return () => {
@@ -962,7 +964,7 @@ export function ImageStudioPage() {
   };
 
   const totalBytes = useMemo(
-    () => imageStudioState.entries.reduce((acc, item) => acc + (item.size ?? 0), 0),
+    () => imageStudioState.entries.reduce((acc, item) => acc + (defaultTo(item.size, 0)), 0),
     [imageStudioState.entries],
   );
 
@@ -1412,7 +1414,7 @@ function StandaloneImageToolPage({
   const slot = imageToolSlots[toolKey];
   const [defaultParentDir, setDefaultParentDir] = useState("");
   const [previewEffect, setPreviewEffect] = useState<ImagePreviewEffect | null>(null);
-  const firstPath = slot.entries[0]?.path ?? "";
+  const firstPath = defaultTo(slot.entries[0]?.path, "");
 
   useEffect(() => {
     setPreviewEffect(null);
@@ -1426,7 +1428,7 @@ function StandaloneImageToolPage({
     let cancelled = false;
     void resolveParentDir(firstPath).then((dir) => {
       if (!cancelled) {
-        setDefaultParentDir(dir ?? "");
+        setDefaultParentDir(defaultTo(dir, ""));
       }
     });
     return () => {
@@ -1490,7 +1492,7 @@ function StandaloneImageToolPage({
   };
 
   const totalBytes = useMemo(
-    () => slot.entries.reduce((acc, item) => acc + (item.size ?? 0), 0),
+    () => slot.entries.reduce((acc, item) => acc + (defaultTo(item.size, 0)), 0),
     [slot.entries],
   );
 
@@ -1547,7 +1549,7 @@ function StandaloneImageToolPage({
           {singleEntry ? (
             <>
               {toolKey !== "image-crop" && (
-                <ImagePreviewBox path={singleEntry.path} effect={previewEffect ?? undefined} />
+                <ImagePreviewBox path={singleEntry.path} effect={defaultTo(previewEffect, undefined)} />
               )}
               <div className={columnClass}>
                 <SingleFileCard
@@ -1565,7 +1567,7 @@ function StandaloneImageToolPage({
                 toolKey === "image-watermark" ||
                 toolKey === "image-filter") &&
                 firstPath && (
-                  <ImagePreviewBox path={firstPath} effect={previewEffect ?? undefined} />
+                  <ImagePreviewBox path={firstPath} effect={defaultTo(previewEffect, undefined)} />
                 )}
               <div className={columnClass}>
                 <FileListCard
@@ -1695,7 +1697,7 @@ export function ImageLivePhotoPage() {
     let cancelled = false;
     void resolveParentDir(livePhotoMakeState.videoPath).then((dir) => {
       if (!cancelled) {
-        setMakeDefaultDir(dir ?? "");
+        setMakeDefaultDir(defaultTo(dir, ""));
       }
     });
     return () => {
@@ -1895,7 +1897,7 @@ export function ImageLivePhotoPage() {
                   onValueChange={(val) =>
                     setLivePhotoMakeState((prev) => ({
                       ...prev,
-                      timeSec: Math.max(0, Number((val ?? 0).toFixed(2))),
+                      timeSec: Math.max(0, Number((defaultTo(val, 0)).toFixed(2))),
                     }))
                   }
                   className="w-[116px]"

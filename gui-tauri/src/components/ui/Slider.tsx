@@ -1,5 +1,6 @@
 import { Slider as BaseSlider } from "@base-ui/react/slider";
 import { cn } from "@/lib/cn";
+import { isNumber } from "es-toolkit/predicate";
 
 interface SliderProps {
   value: number;
@@ -40,7 +41,7 @@ export function Slider({
       disabled={disabled || max <= min}
       thumbAlignment="edge"
       onValueChange={(nextValue) => {
-        if (typeof nextValue === "number") {
+        if (isNumber(nextValue)) {
           onChange(nextValue);
         }
       }}

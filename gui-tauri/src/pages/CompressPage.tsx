@@ -24,6 +24,7 @@ import {
   type CompressFormat,
   type DonePolicy,
 } from "@/types/app";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 默认压缩级别（与引擎及原版 GUI 保持一致） */
 const DEFAULT_COMPRESS_LEVEL = 6;
@@ -142,13 +143,12 @@ export function CompressPage() {
 
   const selectedFormat = useMemo(
     () =>
-      COMPRESS_FORMATS.find((item) => item.suffix === compressState.format) ??
-      COMPRESS_FORMATS[0],
+      defaultTo(COMPRESS_FORMATS.find((item) => item.suffix === compressState.format), COMPRESS_FORMATS[0]),
     [compressState.format],
   );
 
   const totalBytes = useMemo(
-    () => compressState.entries.reduce((acc, item) => acc + (item.size ?? 0), 0),
+    () => compressState.entries.reduce((acc, item) => acc + (defaultTo(item.size, 0)), 0),
     [compressState.entries],
   );
 
@@ -346,8 +346,7 @@ export function CompressPage() {
       : compressState.volumeValue === "custom"
         ? "支持 KB / MB / GB 或模板名（如 300MB、dvd）"
         : `超过 ${
-            VOLUME_PRESETS.find((preset) => preset.value === compressState.volumeValue)?.sizeText ??
-            ""
+            defaultTo(VOLUME_PRESETS.find((preset) => preset.value === compressState.volumeValue)?.sizeText, "")
           } 自动切为多卷（.001、.002…）`;
 
   return (
@@ -394,7 +393,7 @@ export function CompressPage() {
                 setCompressState((prev) => ({ ...prev, outDirOverride }))
               }
               onPickDir={handleBrowseOutDir}
-              defaultDir={storageLoc?.defaultOutDir ?? ""}
+              defaultDir={defaultTo(storageLoc?.defaultOutDir, "")}
               placeholder="保存到文件旁"
             />
             {storageLoc?.rootFallbackToDesktop && !compressState.outDirOverride.trim() && (

@@ -108,6 +108,8 @@ import { SettingsPage } from "@/pages/SettingsPage";
 import { SubtitleConvertPage } from "@/pages/SubtitleConvertPage";
 import { TasksPage } from "@/pages/TasksPage";
 import { PAGE_LABELS, type PageId } from "@/types/app";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 function dropTargetPrompt(page: PageId): string | null {
   switch (page) {
@@ -338,7 +340,7 @@ function AppShell() {
       if (!active || !intent) {
         return;
       }
-      const requestedPage = intent.pageId?.trim() ?? "";
+      const requestedPage = defaultTo(intent.pageId?.trim(), "");
       const validPage =
         requestedPage.length > 0 &&
         Object.prototype.hasOwnProperty.call(PAGE_LABELS, requestedPage)
@@ -392,7 +394,7 @@ function AppShell() {
         return;
       }
       const page = activePageRef.current;
-      const acceptsDrop = dropTargetPrompt(page) !== null;
+      const acceptsDrop = !isNull(dropTargetPrompt(page));
       if (event.type === "enter" || event.type === "over") {
         setDropHovering(acceptsDrop);
         return;

@@ -2,6 +2,8 @@ import { Select as BaseSelect } from "@base-ui/react/select";
 import { Check, ChevronsUpDown } from "lucide-react";
 import { useMemo } from "react";
 import { cn } from "@/lib/cn";
+import { isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface SelectOption<T extends string = string> {
   value: T;
@@ -58,7 +60,7 @@ export function Select<T extends string = string>({
   className,
 }: SelectProps<T>) {
   const selectedOption = useMemo(
-    () => options.find((item) => item.value === value) ?? null,
+    () => defaultTo(options.find((item) => item.value === value), null),
     [options, value],
   );
 
@@ -66,14 +68,14 @@ export function Select<T extends string = string>({
     () =>
       options.map((item) => ({
         value: encodeOptionValue(item.value),
-        label: item.triggerLabel ?? item.label,
+        label: defaultTo(item.triggerLabel, item.label),
       })),
     [options],
   );
 
   const encodedSelectedValue = selectedOption ? encodeOptionValue(selectedOption.value) : null;
   const triggerText = selectedOption
-    ? (selectedOption.triggerLabel ?? selectedOption.label)
+    ? (defaultTo(selectedOption.triggerLabel, selectedOption.label))
     : placeholder;
 
   return (
@@ -83,7 +85,7 @@ export function Select<T extends string = string>({
       disabled={disabled}
       value={encodedSelectedValue}
       onValueChange={(nextEncoded) => {
-        if (typeof nextEncoded === "string") {
+        if (isString(nextEncoded)) {
           onChange(decodeOptionValue<T>(nextEncoded));
         }
       }}

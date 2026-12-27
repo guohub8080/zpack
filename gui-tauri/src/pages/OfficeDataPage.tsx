@@ -26,6 +26,8 @@ import {
   OFFICE_EXTRACT_DIALOG_FILTERS,
   OFFICE_SHEET_DIALOG_FILTERS,
 } from "@/lib/pdfSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 const INPUT_CLASS =
   "h-8.5 w-full max-w-[280px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none";
@@ -79,7 +81,7 @@ export function OfficeDataPage() {
     let cancelled = false;
     void resolveParentDir(officeDataState.sourcePath).then((dir) => {
       if (!cancelled) {
-        setDefaultDir(dir ?? "");
+        setDefaultDir(defaultTo(dir, ""));
       }
     });
     return () => {
@@ -400,7 +402,7 @@ export function OfficeDataPage() {
               variant="primary"
               size="lg"
               disabled={
-                submitting || (officeDataState.subMode === "clean" && cleanSuffix === null)
+                submitting || (officeDataState.subMode === "clean" && isNull(cleanSuffix))
               }
               onClick={() => void handleRun()}
             >

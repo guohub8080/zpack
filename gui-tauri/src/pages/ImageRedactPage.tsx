@@ -15,6 +15,7 @@ import {
   useClipboardImagePaste,
 } from "@/lib/clipboardImage";
 import { IMAGE_DIALOG_FILTERS } from "@/lib/mediaSpec";
+import { defaultTo } from "es-toolkit/compat";
 
 /**
  * 独立图片打码页（支持拖拽/选图/Ctrl+V 或 ⌘V 粘贴截图，手动框选马赛克/高斯模糊 + OCR 智能定位隐私文字）。
@@ -46,7 +47,7 @@ export function ImageRedactPage() {
       : resolveParentDir(imageRedactState.sourcePath);
     void loader.then((dir) => {
       if (!cancelled) {
-        setDefaultDir(dir ?? "");
+        setDefaultDir(defaultTo(dir, ""));
       }
     });
     return () => {

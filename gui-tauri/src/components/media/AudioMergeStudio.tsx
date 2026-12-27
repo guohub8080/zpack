@@ -30,6 +30,7 @@ import {
   formatMediaDuration,
   type AudioFormatExt,
 } from "@/lib/mediaSpec";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 音频拼接支持的输出格式（排除仅支持 8kHz 单声道的窄带 AMR） */
 const AUDIO_MERGE_FORMAT_OPTIONS: SelectOption<AudioFormatExt>[] = AUDIO_FORMAT_OPTIONS.filter(
@@ -90,7 +91,7 @@ export function AudioMergeStudio() {
   const [defaultParentDir, setDefaultParentDir] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const firstItemPath = items[0]?.path ?? "";
+  const firstItemPath = defaultTo(items[0]?.path, "");
   useEffect(() => {
     let active = true;
     if (!firstItemPath) {
@@ -171,16 +172,16 @@ export function AudioMergeStudio() {
   const repeatMetaById = useMemo(() => {
     const totals = new Map<string, number>();
     for (const item of items) {
-      totals.set(item.path, (totals.get(item.path) ?? 0) + 1);
+      totals.set(item.path, (defaultTo(totals.get(item.path), 0)) + 1);
     }
     const seen = new Map<string, number>();
     const meta = new Map<string, { occurrence: number; total: number }>();
     for (const item of items) {
-      const nextCount = (seen.get(item.path) ?? 0) + 1;
+      const nextCount = (defaultTo(seen.get(item.path), 0)) + 1;
       seen.set(item.path, nextCount);
       meta.set(item.id, {
         occurrence: nextCount,
-        total: totals.get(item.path) ?? 1,
+        total: defaultTo(totals.get(item.path), 1),
       });
     }
     return meta;
@@ -200,8 +201,7 @@ export function AudioMergeStudio() {
   const totalDurationSeconds = clipsDurationSeconds + totalGapSeconds;
 
   const targetFormatLabel =
-    AUDIO_MERGE_FORMAT_OPTIONS.find((opt) => opt.value === targetExt)?.label ??
-    targetExt.slice(1).toUpperCase();
+    defaultTo(AUDIO_MERGE_FORMAT_OPTIONS.find((opt) => opt.value === targetExt)?.label, targetExt.slice(1).toUpperCase());
 
   const blockerText = useMemo(() => {
     if (anyInspecting) {
@@ -297,7 +297,7 @@ export function AudioMergeStudio() {
     const channelsText = audio && audio.channels > 0 ? formatAudioChannels(audio.channels) : "";
     const bitrateText = audio?.bitrate ? formatMediaBitrate(audio.bitrate) : "";
     const specParts = [codec, sampleRateText, channelsText, bitrateText].filter(Boolean);
-    const durationText = formatMediaDuration(item.info?.durationSeconds ?? 0);
+    const durationText = formatMediaDuration(defaultTo(item.info?.durationSeconds, 0));
 
     return (
       <>
@@ -565,7 +565,7 @@ export function AudioMergeStudio() {
               onValueChange={(nextVal) =>
                 setAudioMergeState((prev) => ({
                   ...prev,
-                  gapSec: Math.max(0, Math.min(60, nextVal ?? 0)),
+                  gapSec: Math.max(0, Math.min(60, defaultTo(nextVal, 0))),
                 }))
               }
               className="w-[116px]"

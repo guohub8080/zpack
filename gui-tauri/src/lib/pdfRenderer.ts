@@ -10,6 +10,8 @@ import {
 import PdfClassicWorker from "@/lib/pdfWorkerEntry?worker";
 import pdfWorkerUrl from "@/lib/pdfWorkerEntry?worker&url";
 import { closePdfStream, isTauriRuntime, openPdfStream, readPdfRange } from "@/lib/bridge";
+import { isFunction } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -127,7 +129,7 @@ export async function openPdfPreviewSession(
   const transport = new TauriPdfRangeTransport(streamInfo.handle, streamInfo.size);
   let rawWorker: Worker | null = null;
   let dedicatedPdfWorker: PDFWorker | null = null;
-  if (typeof Worker === "function") {
+  if (isFunction(Worker)) {
     try {
       rawWorker = new PdfClassicWorker();
       dedicatedPdfWorker = PDFWorker.create({ port: rawWorker });
@@ -141,7 +143,7 @@ export async function openPdfPreviewSession(
     range: transport,
     rangeChunkSize: RANGE_CHUNK_BYTES,
     password: password || undefined,
-    worker: dedicatedPdfWorker ?? undefined,
+    worker: defaultTo(dedicatedPdfWorker, undefined),
     disableAutoFetch: true,
     disableStream: true,
     disableWorkerRendering: true,

@@ -7,6 +7,7 @@ import {
   subscribeWindowMaximized,
   toggleMaximizeWindow,
 } from "@/lib/bridge";
+import { isBrowser } from "es-toolkit/predicate";
 
 /**
  * Windows 11 原生标题栏字形（系统内置 Segoe Fluent Icons，Win10 自动回退 Segoe MDL2 Assets），
@@ -27,7 +28,7 @@ function isWindowsHost(os?: string): boolean {
   if (os) {
     return os === "windows";
   }
-  return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  return isBrowser() && /Windows/i.test(navigator.userAgent);
 }
 
 /**

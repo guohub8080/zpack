@@ -1,3 +1,4 @@
+import { defaultTo } from "es-toolkit/compat";
 /** 音视频剪辑时间轴公共刻度、时间码格式化与解析工具（VideoClipStudio 与 AudioClipStudio 共用） */
 
 /** 每个主刻度之间的细分短刻度段数 */
@@ -121,8 +122,7 @@ export function buildViewportRulerScale(
     0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 2700, 3600, 7200,
   ];
   const majorStep =
-    candidateSteps.find((step) => spanSeconds / step <= 7) ??
-    Math.ceil(spanSeconds / 6);
+    defaultTo(candidateSteps.find((step) => spanSeconds / step <= 7), Math.ceil(spanSeconds / 6));
 
   const rawMajorSecs: { sec: number; wantLabel: boolean }[] = [
     { sec: Number(safeStart.toFixed(4)), wantLabel: true },
@@ -140,7 +140,7 @@ export function buildViewportRulerScale(
     });
   }
 
-  const lastGridSec = rawMajorSecs[rawMajorSecs.length - 1]?.sec ?? safeStart;
+  const lastGridSec = defaultTo(rawMajorSecs[rawMajorSecs.length - 1]?.sec, safeStart);
   if (safeEnd - lastGridSec > 1e-3) {
     const farEnoughForEndLabel = safeEnd - lastGridSec >= majorStep * 0.65;
     rawMajorSecs.push({

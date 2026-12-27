@@ -42,6 +42,8 @@ import {
   type WatermarkPosition,
 } from "@/lib/mediaSpec";
 import { renderTextWatermarkPng } from "@/lib/watermarkCanvas";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 interface VideoPanelBaseProps {
   sourcePath: string;
@@ -86,7 +88,7 @@ function useVideoToolTaskRunner(
       return launchTask(spec);
     }
 
-    const subCmd = spec.args[0] === "media" ? (spec.args[1] ?? "") : "";
+    const subCmd = spec.args[0] === "media" ? (defaultTo(spec.args[1], "")) : "";
     if (PRE_BAKE_STAGE_SUBCOMMANDS.has(subCmd)) {
       const stagedInput = await createTransientBakeTarget(sourcePath, spec.product);
       const rewrittenArgs = spec.args.map((arg, idx) =>
@@ -102,7 +104,7 @@ function useVideoToolTaskRunner(
         folder: spec.folder,
         product: spec.product,
         partialOutput: spec.product,
-        cleanupFiles: [...(spec.cleanupFiles ?? []), stagedInput],
+        cleanupFiles: [...(defaultTo(spec.cleanupFiles, [])), stagedInput],
         openAfterOverride: spec.openAfterOverride,
         navigateToTasks: spec.navigateToTasks,
       });
@@ -162,7 +164,7 @@ function VideoTimelinePanel({
   const [speedFactor, setSpeedFactor] = useState<number | null>(1.5);
   const [submitting, setSubmitting] = useState(false);
   const validSpeedFactor =
-    speedFactor !== null &&
+    !isNull(speedFactor) &&
     Number.isFinite(speedFactor) &&
     speedFactor >= 0.25 &&
     speedFactor <= 4
@@ -234,7 +236,7 @@ function VideoTimelinePanel({
           product: outDir,
         });
       } else {
-        if (validSpeedFactor === null) {
+        if (isNull(validSpeedFactor)) {
           pushToast("warning", "播放倍率需在 0.25× – 4.0× 之间");
           return;
         }
@@ -360,7 +362,7 @@ function VideoTimelinePanel({
             />
             {[0.5, 0.75, 1.25, 1.5, 2, 3].map((preset) => {
               const active =
-                validSpeedFactor !== null && Math.abs(validSpeedFactor - preset) < 1e-6;
+                !isNull(validSpeedFactor) && Math.abs(validSpeedFactor - preset) < 1e-6;
               return (
                 <button
                   key={preset}
@@ -397,7 +399,7 @@ function VideoTimelinePanel({
             submitting ||
             (subAction === "clip" && !endTime.trim()) ||
             (subAction === "split" && !splitValue.trim()) ||
-            (subAction === "speed" && validSpeedFactor === null)
+            (subAction === "speed" && isNull(validSpeedFactor))
           }
           onClick={() => void handleRun()}
         >
@@ -1351,7 +1353,7 @@ function VideoVisualPanel({
                 min={0}
                 max={32}
                 step={1}
-                onValueChange={(val) => setSubTrack(String(Math.max(0, Math.round(val ?? 0))))}
+                onValueChange={(val) => setSubTrack(String(Math.max(0, Math.round(defaultTo(val, 0)))))}
                 className="w-[108px]"
               />
             </OpenSettingRow>
@@ -1670,7 +1672,7 @@ export function VideoCoverPanel({
   const [naturalDims, setNaturalDims] = useState<{ width: number; height: number } | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
-  const coverPath = extraPaths[0] ?? "";
+  const coverPath = defaultTo(extraPaths[0], "");
   const targetW = info?.displayWidth || info?.video?.width || 1280;
   const targetH = info?.displayHeight || info?.video?.height || 720;
 

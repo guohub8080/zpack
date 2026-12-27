@@ -17,6 +17,8 @@ import {
   isVideoFileExtension,
   type MediaInfoReport,
 } from "@/lib/mediaSpec";
+import { isUndefined } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface MediaMetadataStudioProps {
   mediaKind: "video" | "audio";
@@ -262,7 +264,7 @@ export function MediaMetadataStudio({
         const nextInit = emptyEditableMap();
         for (const spec of EDITABLE_FIELD_SPECS) {
           if (spec.key === "encoder") {
-            const rawEncoder = lowerLookup.get("encoder")?.trim() ?? "";
+            const rawEncoder = defaultTo(lowerLookup.get("encoder")?.trim(), "");
             const rawEncodedBy =
               lowerLookup.get("encoded_by")?.trim() ||
               lowerLookup.get("encoding_tool")?.trim() ||
@@ -281,7 +283,7 @@ export function MediaMetadataStudio({
           }
           for (const alias of spec.aliases) {
             const matched = lowerLookup.get(alias.toLowerCase());
-            if (matched !== undefined && matched.trim().length > 0) {
+            if (!isUndefined(matched) && matched.trim().length > 0) {
               nextInit[spec.key] = matched.trim();
               break;
             }

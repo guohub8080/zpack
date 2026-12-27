@@ -84,6 +84,8 @@ import {
   type VideoScreenPreset,
   type VideoTargetMode,
 } from "@/lib/mediaSpec";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 /** 复用父目录解析 hook */
 function useDefaultParentDir(sourcePath: string): string {
@@ -96,7 +98,7 @@ function useDefaultParentDir(sourcePath: string): string {
     let cancelled = false;
     void resolveParentDir(sourcePath).then((dir) => {
       if (!cancelled) {
-        setDefaultDir(dir ?? "");
+        setDefaultDir(defaultTo(dir, ""));
       }
     });
     return () => {
@@ -284,7 +286,7 @@ function isHdrTransfer(transfer: string): boolean {
 function parseAdviceAction(
   advice: MediaAdviceItem,
 ): { label: string; screen?: VideoScreenPreset; codec?: VideoCodecOption } | null {
-  const flag = advice.flag?.trim() ?? "";
+  const flag = defaultTo(advice.flag?.trim(), "");
   if (flag.startsWith("--screen ")) {
     const value = flag.slice("--screen ".length).trim() as VideoScreenPreset;
     if (VIDEO_SCREEN_OPTIONS.some((opt) => opt.value === value && value !== "")) {
@@ -322,19 +324,19 @@ function VideoInfoInspectSection({
 }) {
   const { pushToast } = useApp();
 
-  const videoStream = info?.video ?? null;
-  const audioStream = info?.audio ?? null;
+  const videoStream = defaultTo(info?.video, null);
+  const audioStream = defaultTo(info?.audio, null);
   const displayWidth = info?.displayWidth || videoStream?.width || 0;
   const displayHeight = info?.displayHeight || videoStream?.height || 0;
   const storageDiffers =
     Boolean(videoStream) &&
-    videoStream !== null &&
+    !isNull(videoStream) &&
     videoStream.width > 0 &&
     videoStream.height > 0 &&
     (displayWidth !== videoStream.width || displayHeight !== videoStream.height);
   const hasNonSquareSar =
     Boolean(videoStream) &&
-    videoStream !== null &&
+    !isNull(videoStream) &&
     videoStream.sarNum > 0 &&
     videoStream.sarDen > 0 &&
     videoStream.sarNum !== videoStream.sarDen;
@@ -621,15 +623,15 @@ export function VideoStudioPage() {
           };
           const unique: HwAccelFamily[] = [];
           const codecsMap: Record<string, string[]> = {};
-          for (const item of parsed.encoders ?? []) {
-            const normalized = (item.family ?? "").trim().toLowerCase() as HwAccelFamily;
-            const codec = (item.codec ?? "").trim().toLowerCase();
+          for (const item of defaultTo(parsed.encoders, [])) {
+            const normalized = (defaultTo(item.family, "")).trim().toLowerCase() as HwAccelFamily;
+            const codec = (defaultTo(item.codec, "")).trim().toLowerCase();
             if (KNOWN_HWACCEL_FAMILIES.has(normalized)) {
               if (!unique.includes(normalized)) {
                 unique.push(normalized);
               }
               if (codec) {
-                const list = codecsMap[normalized] ?? [];
+                const list = defaultTo(codecsMap[normalized], []);
                 if (!list.includes(codec)) {
                   list.push(codec);
                 }
@@ -881,7 +883,7 @@ export function VideoStudioPage() {
     );
   }
   const activePreset =
-    VIDEO_SCENE_PRESETS.find((item) => item.id === videoStudioState.presetId) ?? null;
+    defaultTo(VIDEO_SCENE_PRESETS.find((item) => item.id === videoStudioState.presetId), null);
   const presetHasCap = Boolean(activePreset && activePreset.maxSizeBytes > 0);
   const effectiveRateControl: VideoRateControlMode = activePreset
     ? presetHasCap
@@ -947,7 +949,7 @@ export function VideoStudioPage() {
   const hasVisualTransform =
     screenActuallyShrinks || Boolean(effectiveCodec) || videoStudioState.bakeMetadata;
 
-  const sourceCodecName = info?.video?.codec ?? "";
+  const sourceCodecName = defaultTo(info?.video?.codec, "");
   const sourceVideoFitsContainer = canRemuxVideoStreamIntoContainer(
     sourceCodecName,
     sourceExtLower,
@@ -965,7 +967,7 @@ export function VideoStudioPage() {
     videoStudioState.bakeMetadata;
 
   const plannedTargetCodec = resolvePlannedEncodeVideoCodec(
-    activePreset?.id ?? "",
+    defaultTo(activePreset?.id, ""),
     effectiveExt,
     effectiveCodec,
     sourceCodecName,
@@ -1007,7 +1009,7 @@ export function VideoStudioPage() {
     if (videoStudioState.hwaccel === "auto") {
       return allowedHwFamilies.length > 1
         ? "auto"
-        : (allowedHwFamilies[0] ?? "off");
+        : (defaultTo(allowedHwFamilies[0], "off"));
     }
     return allowedHwFamilies.includes(videoStudioState.hwaccel)
       ? videoStudioState.hwaccel
@@ -1044,7 +1046,7 @@ export function VideoStudioPage() {
     if (sourceAlreadyFitsTarget) {
       return null;
     }
-    const duration = info?.durationSeconds ?? 0;
+    const duration = defaultTo(info?.durationSeconds, 0);
     const outW = scaledBox?.width || srcDisplayWidth;
     const outH = scaledBox?.height || srcDisplayHeight;
     const fps = info?.video?.fps && info.video.fps > 0 ? info.video.fps : 30;
@@ -1282,7 +1284,7 @@ export function VideoStudioPage() {
                         type="button"
                         onClick={() =>
                           setVideoStudioState((prev) => {
-                            const nextCodec = action.codec ?? prev.codec;
+                            const nextCodec = defaultTo(action.codec, prev.codec);
                             const nextPresetId = action.screen ? "" : prev.presetId;
                             const currentFormat: VideoFormatExt = nextPresetId ? ".mp4" : prev.format;
                             const nextFormat: VideoFormatExt = isVideoCodecCompatible(
@@ -1295,7 +1297,7 @@ export function VideoStudioPage() {
                               ...prev,
                               presetId: nextPresetId,
                               format: nextFormat,
-                              screen: action.screen ?? prev.screen,
+                              screen: defaultTo(action.screen, prev.screen),
                               codec: nextCodec,
                             };
                           })
@@ -2122,17 +2124,16 @@ export function AudioStudioPage() {
   const info: MediaInfoReport | null = audioStudioState.info;
   const sourceExtLower = extractFileExtension(audioStudioState.sourcePath).toLowerCase();
   const isVideoSource = Boolean(info?.video) || (!info && isVideoFileExtension(sourceExtLower));
-  const audioStream = info?.audio ?? null;
+  const audioStream = defaultTo(info?.audio, null);
   const videoMissingAudio = Boolean(info?.video && !info.audio);
-  const nativeTarget = resolveNativeAudioTarget(audioStream?.codec ?? "");
+  const nativeTarget = resolveNativeAudioTarget(defaultTo(audioStream?.codec, ""));
 
   const isKeepMode = audioStudioState.outputChoice === "keep";
   const resolvedTargetExt: AudioFormatExt =
     audioStudioState.outputChoice === "keep"
       ? isVideoSource
         ? nativeTarget.ext
-        : ((AUDIO_FORMAT_OPTIONS.find((item) => item.value === sourceExtLower)?.value ??
-            nativeTarget.ext) as AudioFormatExt)
+        : ((defaultTo(AUDIO_FORMAT_OPTIONS.find((item) => item.value === sourceExtLower)?.value, nativeTarget.ext)) as AudioFormatExt)
       : audioStudioState.outputChoice;
   const isLosslessOutput =
     audioStudioState.outputChoice === "keep"
@@ -2184,7 +2185,7 @@ export function AudioStudioPage() {
   }
 
   const sourceBytes = info?.sizeBytes || audioStudioState.sourceSize || 0;
-  const durationSec = info?.durationSeconds ?? 0;
+  const durationSec = defaultTo(info?.durationSeconds, 0);
   const durationLabel = info ? formatMediaDuration(durationSec) : "";
   const selectedBitrate = isLosslessOutput ? "" : audioStudioState.bitrate.trim();
   const selectedSampleRate = audioStudioState.sampleRate.trim();
@@ -2243,7 +2244,7 @@ export function AudioStudioPage() {
       : selectedBitrate;
 
   const activeKbps =
-    AUDIO_BITRATE_SELECT_OPTIONS.find((item) => item.value === effectiveBitrateValue)?.kbps ?? 0;
+    defaultTo(AUDIO_BITRATE_SELECT_OPTIONS.find((item) => item.value === effectiveBitrateValue)?.kbps, 0);
   const estimatedSizeBytes =
     !isLosslessOutput && durationSec > 0 && activeKbps > 0
       ? Math.round((activeKbps * 1000 * durationSec) / 8)
@@ -2687,7 +2688,7 @@ function StandaloneAudioToolPage({
   };
 
   if (!slot.sourcePath) {
-    const stagedCover = toolKey === "audio-cover" ? slot.extraPaths[0] ?? "" : "";
+    const stagedCover = toolKey === "audio-cover" ? defaultTo(slot.extraPaths[0], "") : "";
     return (
       <EmptyDropHero
         title={emptyTitle}
@@ -2721,7 +2722,7 @@ function StandaloneAudioToolPage({
   }
 
   const info = slot.info;
-  const audioStream = info?.audio ?? null;
+  const audioStream = defaultTo(info?.audio, null);
   const sourceBytes = info?.sizeBytes || slot.sourceSize || 0;
   const durationLabel = info ? formatMediaDuration(info.durationSeconds) : "";
 

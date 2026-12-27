@@ -16,6 +16,8 @@ import {
   type QrMatrixData,
   type QrStyleConfig,
 } from "@/lib/qrSpec";
+import { isBrowser } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface RenderedQrSvg {
   svg: string;
@@ -54,7 +56,7 @@ function resolveLogoHref(style: QrStyleConfig): string {
     return style.logoDataUrl;
   }
   if (style.logoId) {
-    return BUILTIN_QR_LOGOS.find((item) => item.id === style.logoId)?.dataUrl ?? "";
+    return defaultTo(BUILTIN_QR_LOGOS.find((item) => item.id === style.logoId)?.dataUrl, "");
   }
   return "";
 }
@@ -695,9 +697,9 @@ export function renderStyledQrSvg(
     idPrefix?: string;
   },
 ): RenderedQrSvg {
-  const idPrefix = options?.idPrefix ?? "zqr";
-  const title = (options?.titleOverride ?? style.frameTitle).trim();
-  const subtitle = (options?.subtitleOverride ?? style.frameSubtitle).trim();
+  const idPrefix = defaultTo(options?.idPrefix, "zqr");
+  const title = (defaultTo(options?.titleOverride, style.frameTitle)).trim();
+  const subtitle = (defaultTo(options?.subtitleOverride, style.frameSubtitle)).trim();
   const footer = style.frameFooter.trim();
   const accent = style.frameAccentColor || "#111827";
 
@@ -859,7 +861,7 @@ export function renderStyledQrSvg(
     }
   }
 
-  const exportWidth = Math.max(128, Math.min(4096, Math.round(options?.exportWidthPx ?? vbWidth)));
+  const exportWidth = Math.max(128, Math.min(4096, Math.round(defaultTo(options?.exportWidthPx, vbWidth))));
   const exportHeight = Math.max(128, Math.round((exportWidth * vbHeight) / vbWidth));
 
   const svg = [
@@ -917,7 +919,7 @@ export async function rasterizeSvgToPngBytes(
 
 /** 将 PNG 二进制写入系统剪贴板 */
 export async function copyPngBytesToClipboard(pngBytes: Uint8Array): Promise<void> {
-  if (typeof navigator === "undefined" || !navigator.clipboard?.write) {
+  if (!isBrowser() || !navigator.clipboard?.write) {
     throw new Error("当前环境不支持图片剪贴板写入");
   }
   const copyBuffer = new Uint8Array(pngBytes.byteLength);

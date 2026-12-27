@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, normalizePath, type Plugin } from "vite";
+import { isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 const currentDir = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const repoRoot = path.resolve(currentDir, "..");
@@ -320,7 +322,7 @@ function legacyChromiumCssCompatPlugin(): Plugin {
           continue;
         }
         const rawBytes =
-          typeof chunkOrAsset.source === "string"
+          isString(chunkOrAsset.source)
             ? Buffer.from(chunkOrAsset.source, "utf8")
             : chunkOrAsset.source;
         chunkOrAsset.source = lowerCssForLegacyChromium(rawBytes, assetName);
@@ -344,7 +346,7 @@ function pdfjsStaticAssetsPlugin(): Plugin {
     },
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
-        const rawUrl = (req.url ?? "").split("?")[0];
+        const rawUrl = (defaultTo(req.url, "")).split("?")[0];
         for (const mount of PDFJS_ASSET_MOUNTS) {
           if (!rawUrl.startsWith(mount.prefix)) {
             continue;

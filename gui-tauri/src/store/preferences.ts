@@ -6,6 +6,7 @@ import type {
   ThemeMode,
   UiScaleKey,
 } from "@/types/app";
+import { isBrowser } from "es-toolkit/predicate";
 
 /** 旧版单键 localStorage 设置键（首次迁移后平滑沿用旧偏好） */
 const LEGACY_SETTINGS_KEY = "zpack.tauri.settings.v1";
@@ -67,7 +68,7 @@ function readLegacyDefaults(): LegacySettingsSnapshot {
     scale: null,
     donePolicy: "nothing",
   };
-  if (typeof window === "undefined") {
+  if (!isBrowser()) {
     return fallback;
   }
   try {

@@ -112,6 +112,8 @@ import {
   type TrackedEntry,
   type UiScaleKey,
 } from "@/types/app";
+import { isBrowser, isFunction, isNil, isNotNil, isNull, isNumber, isPlainObject, isString } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 const MAX_LOGS_PER_TASK = 300;
 const MAX_PERSISTED_TASKS = 40;
@@ -865,15 +867,16 @@ interface AppContextValue {
 const APP_CONTEXT_GLOBAL_KEY = Symbol.for("zpack.gui.AppContext");
 
 const globalRegistry = globalThis as Record<symbol, React.Context<AppContextValue | null> | undefined>;
-const AppContext =
-  globalRegistry[APP_CONTEXT_GLOBAL_KEY] ??
-  (globalRegistry[APP_CONTEXT_GLOBAL_KEY] = createContext<AppContextValue | null>(null));
+if (isNil(globalRegistry[APP_CONTEXT_GLOBAL_KEY])) {
+  globalRegistry[APP_CONTEXT_GLOBAL_KEY] = createContext<AppContextValue | null>(null);
+}
+const AppContext = globalRegistry[APP_CONTEXT_GLOBAL_KEY] as React.Context<AppContextValue | null>;
 
 function defaultScaleForOs(osName: string | undefined): UiScaleKey {
   if (osName === "windows") {
     return "115";
   }
-  if (!osName && typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent)) {
+  if (!osName && isBrowser() && /Windows/i.test(navigator.userAgent)) {
     return "115";
   }
   return "100";
@@ -885,7 +888,7 @@ function parseReplyData(reply: EngineReply): Record<string, unknown> | null {
   }
   try {
     const parsed: unknown = JSON.parse(reply.data);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    if (isPlainObject(parsed) && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
     return null;
@@ -896,12 +899,12 @@ function parseReplyData(reply: EngineReply): Record<string, unknown> | null {
 
 function readStringField(data: Record<string, unknown> | null, key: string): string | null {
   const value = data?.[key];
-  return typeof value === "string" && value.length > 0 ? value : null;
+  return isString(value) && value.length > 0 ? value : null;
 }
 
 function readNumberField(data: Record<string, unknown> | null, key: string): number {
   const value = data?.[key];
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return isNumber(value) && Number.isFinite(value) ? value : 0;
 }
 
 function formatLocalTimestamp(date: Date): string {
@@ -1116,14 +1119,11 @@ async function applyTaskSummary(task: TaskItem, reply: EngineReply): Promise<Tas
     task.summarizeKind === "generic"
   ) {
     const outputFile =
-      readStringField(data, "output") ??
-      readStringField(data, "archive") ??
-      readStringField(data, "extracted") ??
-      readStringField(data, "photo");
+      defaultTo(defaultTo(defaultTo(readStringField(data, "output"), readStringField(data, "archive")), readStringField(data, "extracted")), readStringField(data, "photo"));
     const outputDir = readStringField(data, "output_dir");
     if (outputFile) {
       product = outputFile;
-      folder = outputDir ?? (await resolveParentDir(outputFile));
+      folder = (isNotNil(outputDir) ? outputDir : (await resolveParentDir(outputFile)));
     } else if (outputDir) {
       product = outputDir;
       folder = outputDir;
@@ -1134,7 +1134,7 @@ async function applyTaskSummary(task: TaskItem, reply: EngineReply): Promise<Tas
       readNumberField(data, "part_count") ||
       readNumberField(data, "count") ||
       readNumberField(data, "page_count");
-    const detail = readStringField(data, "detail") ?? readStringField(data, "engine");
+    const detail = defaultTo(readStringField(data, "detail"), readStringField(data, "engine"));
     const parts: string[] = [];
     if (task.summaryHint) {
       parts.push(task.summaryHint);
@@ -1178,7 +1178,7 @@ function isDiscImagePath(rawPath: string, isDir: boolean): boolean {
 
 /** 从 localStorage 恢复最近已完成任务历史（重启后自动丢弃旧 running/queued 脏态） */
 function loadPersistedTaskHistory(): TaskItem[] {
-  if (typeof window === "undefined") {
+  if (!isBrowser()) {
     return [];
   }
   try {
@@ -1193,8 +1193,8 @@ function loadPersistedTaskHistory(): TaskItem[] {
     return parsed
       .filter(
         (item): item is TaskItem =>
-          Boolean(item && typeof item === "object") &&
-          typeof (item as TaskItem).id === "string" &&
+          Boolean(isPlainObject(item)) &&
+          isString((item as TaskItem).id) &&
           ((item as TaskItem).status === "done" ||
             (item as TaskItem).status === "failed" ||
             (item as TaskItem).status === "cancelled"),
@@ -1664,7 +1664,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       document.documentElement.classList.toggle("dark", useDark);
     };
     syncTheme();
-    if (typeof mediaQuery.addEventListener === "function") {
+    if (isFunction(mediaQuery.addEventListener)) {
       mediaQuery.addEventListener("change", syncTheme);
       return () => mediaQuery.removeEventListener("change", syncTheme);
     }
@@ -1673,7 +1673,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [settings.theme]);
 
   const effectiveScaleKey: UiScaleKey =
-    settings.scale ?? defaultScaleForOs(engineInfo?.os);
+    isNotNil(settings.scale) ? settings.scale : defaultScaleForOs(engineInfo?.os);
 
   // 同步全局缩放比例到 Tauri WebView
   useEffect(() => {
@@ -1699,7 +1699,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const stepScale = useCallback(
     (delta: 1 | -1) => {
       setScaleAtom((prevScale) => {
-        const currentKey = prevScale ?? defaultScaleForOs(engineInfo?.os);
+        const currentKey = isNotNil(prevScale) ? prevScale : defaultScaleForOs(engineInfo?.os);
         const currentIndex = UI_SCALES.findIndex((item) => item.key === currentKey);
         const nextIndex = Math.max(
           0,
@@ -1805,7 +1805,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         return;
       }
       if (payload.kind === "log" && payload.message) {
-        const logEntry = { time: payload.time ?? null, message: payload.message };
+        const logEntry = { time: defaultTo(payload.time, null), message: payload.message };
         setTasks((prev) =>
           prev.map((task) => {
             if (task.id !== payload.taskId) {
@@ -1830,8 +1830,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
             return {
               ...task,
               percent:
-                typeof payload.percent === "number" ? payload.percent : task.percent,
-              detail: payload.detail ?? task.detail,
+                isNumber(payload.percent) ? payload.percent : task.percent,
+              detail: defaultTo(payload.detail, task.detail),
             };
           }),
         );
@@ -1905,7 +1905,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               };
             }),
           );
-          pushToast("success", `${updated.title} · ${updated.result ?? "已完成"}`);
+          pushToast("success", `${updated.title} · ${defaultTo(updated.result, "已完成")}`);
           if (updated.summarizeKind === "burn") {
             setBurnState((prev) => ({ ...prev, probedOnce: false }));
           }
@@ -1943,27 +1943,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         const autoPartialSingle =
           entry.kind === "single"
-            ? (entry.spec.partialArchive ??
-              (entry.spec.summarizeKind !== "extract" &&
+            ? (defaultTo(entry.spec.partialArchive, (entry.spec.summarizeKind !== "extract" &&
               entry.spec.summarizeKind !== "rename" &&
               entry.spec.summarizeKind !== "burn"
-                ? (entry.spec.product ?? null)
-                : null))
+                ? (defaultTo(entry.spec.product, null))
+                : null)))
             : null;
         const realTaskId =
           entry.kind === "single"
             ? await startEngineTask({
                 args: entry.spec.args,
-                workingDir: entry.spec.workingDir ?? null,
-                stdinText: entry.spec.stdinText ?? null,
+                workingDir: defaultTo(entry.spec.workingDir, null),
+                stdinText: defaultTo(entry.spec.stdinText, null),
                 partialArchive: autoPartialSingle,
-                cleanupFiles: entry.spec.cleanupFiles ?? null,
+                cleanupFiles: defaultTo(entry.spec.cleanupFiles, null),
               })
             : await startEngineTaskPipeline({
                 steps: entry.spec.steps,
-                workingDir: entry.spec.workingDir ?? null,
-                partialOutput: entry.spec.partialOutput ?? entry.spec.product ?? null,
-                cleanupFiles: entry.spec.cleanupFiles ?? null,
+                workingDir: defaultTo(entry.spec.workingDir, null),
+                partialOutput: defaultTo(defaultTo(entry.spec.partialOutput, entry.spec.product), null),
+                cleanupFiles: defaultTo(entry.spec.cleanupFiles, null),
               });
         setTasks((prev) =>
           prev.map((task) =>
@@ -2025,14 +2024,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
           percent: null,
           detail: "排队等待执行…",
           result: null,
-          folder: spec.folder ?? null,
-          product: spec.product ?? null,
+          folder: defaultTo(spec.folder, null),
+          product: defaultTo(spec.product, null),
           startedAt: Date.now(),
           elapsedSeconds: null,
-          openAfter: spec.openAfterOverride ?? settings.donePolicy,
+          openAfter: defaultTo(spec.openAfterOverride, settings.donePolicy),
           logs: [],
           retryArgs: canRetry ? spec.args : undefined,
-          retryWorkingDir: canRetry ? (spec.workingDir ?? null) : undefined,
+          retryWorkingDir: canRetry ? (defaultTo(spec.workingDir, null)) : undefined,
         };
         pendingQueueRef.current.push({ placeholderId, kind: "single", spec });
         setTasks((prev) => [queuedTask, ...prev]);
@@ -2043,18 +2042,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       try {
         const autoPartial =
-          spec.partialArchive ??
-          (spec.summarizeKind !== "extract" &&
+          defaultTo(spec.partialArchive, (spec.summarizeKind !== "extract" &&
           spec.summarizeKind !== "rename" &&
           spec.summarizeKind !== "burn"
-            ? (spec.product ?? null)
-            : null);
+            ? (defaultTo(spec.product, null))
+            : null));
         const taskId = await startEngineTask({
           args: spec.args,
-          workingDir: spec.workingDir ?? null,
-          stdinText: spec.stdinText ?? null,
+          workingDir: defaultTo(spec.workingDir, null),
+          stdinText: defaultTo(spec.stdinText, null),
           partialArchive: autoPartial,
-          cleanupFiles: spec.cleanupFiles ?? null,
+          cleanupFiles: defaultTo(spec.cleanupFiles, null),
         });
         const canRetry = !spec.cleanupFiles || spec.cleanupFiles.length === 0;
         const newTask: TaskItem = {
@@ -2067,14 +2065,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
           percent: null,
           detail: "启动中…",
           result: null,
-          folder: spec.folder ?? null,
-          product: spec.product ?? null,
+          folder: defaultTo(spec.folder, null),
+          product: defaultTo(spec.product, null),
           startedAt: Date.now(),
           elapsedSeconds: null,
-          openAfter: spec.openAfterOverride ?? settings.donePolicy,
+          openAfter: defaultTo(spec.openAfterOverride, settings.donePolicy),
           logs: [],
           retryArgs: canRetry ? spec.args : undefined,
-          retryWorkingDir: canRetry ? (spec.workingDir ?? null) : undefined,
+          retryWorkingDir: canRetry ? (defaultTo(spec.workingDir, null)) : undefined,
         };
         setTasks((prev) => [newTask, ...prev]);
         if (spec.navigateToTasks !== false) {
@@ -2109,11 +2107,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           percent: null,
           detail: "排队等待执行…",
           result: null,
-          folder: spec.folder ?? null,
-          product: spec.product ?? null,
+          folder: defaultTo(spec.folder, null),
+          product: defaultTo(spec.product, null),
           startedAt: Date.now(),
           elapsedSeconds: null,
-          openAfter: spec.openAfterOverride ?? settings.donePolicy,
+          openAfter: defaultTo(spec.openAfterOverride, settings.donePolicy),
           logs: [],
         };
         pendingQueueRef.current.push({ placeholderId, kind: "pipeline", spec });
@@ -2126,9 +2124,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       try {
         const taskId = await startEngineTaskPipeline({
           steps: spec.steps,
-          workingDir: spec.workingDir ?? null,
-          partialOutput: spec.partialOutput ?? spec.product ?? null,
-          cleanupFiles: spec.cleanupFiles ?? null,
+          workingDir: defaultTo(spec.workingDir, null),
+          partialOutput: defaultTo(defaultTo(spec.partialOutput, spec.product), null),
+          cleanupFiles: defaultTo(spec.cleanupFiles, null),
         });
         const newTask: TaskItem = {
           id: taskId,
@@ -2140,11 +2138,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           percent: null,
           detail: spec.steps.length > 1 ? `步骤 1/${spec.steps.length}…` : "启动中…",
           result: null,
-          folder: spec.folder ?? null,
-          product: spec.product ?? null,
+          folder: defaultTo(spec.folder, null),
+          product: defaultTo(spec.product, null),
           startedAt: Date.now(),
           elapsedSeconds: null,
-          openAfter: spec.openAfterOverride ?? settings.donePolicy,
+          openAfter: defaultTo(spec.openAfterOverride, settings.donePolicy),
           logs: [],
         };
         setTasks((prev) => [newTask, ...prev]);
@@ -2246,7 +2244,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const deepInfos = await measurePaths(addedDirs, true);
         const sizeMap = new Map<string, number>();
         for (const info of deepInfos) {
-          if (typeof info.size === "number") {
+          if (isNumber(info.size)) {
             sizeMap.set(info.path, info.size);
           }
         }
@@ -2254,7 +2252,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ...prev,
           entries: prev.entries.map((entry) =>
             addedDirs.includes(entry.path)
-              ? { ...entry, size: sizeMap.get(entry.path) ?? 0, sizing: false }
+              ? { ...entry, size: defaultTo(sizeMap.get(entry.path), 0), sizing: false }
               : entry,
           ),
         }));
@@ -2264,7 +2262,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   );
 
   const clearArchiveBrowse = useCallback(() => {
-    if (archiveRelistTimerRef.current !== null) {
+    if (!isNull(archiveRelistTimerRef.current)) {
       window.clearTimeout(archiveRelistTimerRef.current);
       archiveRelistTimerRef.current = null;
     }
@@ -2283,11 +2281,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const relistArchiveBrowse = useCallback(
     async (archivePathOverride?: string, passwordOverride?: string) => {
-      const targetArchive = archivePathOverride ?? archiveStateRef.current.archivePath;
+      const targetArchive = defaultTo(archivePathOverride, archiveStateRef.current.archivePath);
       if (!targetArchive) {
         return;
       }
-      const targetPassword = passwordOverride ?? archiveStateRef.current.password;
+      const targetPassword = defaultTo(passwordOverride, archiveStateRef.current.password);
       const generation = archiveGenerationRef.current;
 
       setArchiveState((prev) =>
@@ -2360,7 +2358,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         pushToast("info", "归档浏览一次查看一个归档，已载入首个文件");
       }
 
-      if (archiveRelistTimerRef.current !== null) {
+      if (!isNull(archiveRelistTimerRef.current)) {
         window.clearTimeout(archiveRelistTimerRef.current);
         archiveRelistTimerRef.current = null;
       }
@@ -2397,7 +2395,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const updateArchiveBrowsePassword = useCallback(
     (nextPassword: string) => {
-      if (archiveRelistTimerRef.current !== null) {
+      if (!isNull(archiveRelistTimerRef.current)) {
         window.clearTimeout(archiveRelistTimerRef.current);
         archiveRelistTimerRef.current = null;
       }
@@ -2553,7 +2551,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const deepInfos = await measurePaths(addedDirs, true);
         const sizeMap = new Map<string, number>();
         for (const info of deepInfos) {
-          if (typeof info.size === "number") {
+          if (isNumber(info.size)) {
             sizeMap.set(info.path, info.size);
           }
         }
@@ -2561,7 +2559,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           ...prev,
           entries: prev.entries.map((entry) =>
             addedDirs.includes(entry.path)
-              ? { ...entry, size: sizeMap.get(entry.path) ?? 0, sizing: false }
+              ? { ...entry, size: defaultTo(sizeMap.get(entry.path), 0), sizing: false }
               : entry,
           ),
         }));
@@ -3130,17 +3128,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
               return;
             }
             const parsed = JSON.parse(reply.data) as Record<string, unknown>;
-            const format = typeof parsed.format === "string" ? parsed.format : "";
-            const width = typeof parsed.width === "number" ? parsed.width : null;
-            const height = typeof parsed.height === "number" ? parsed.height : null;
-            const colorModel = typeof parsed.color_model === "string" ? parsed.color_model : "";
-            const orientation = typeof parsed.orientation === "number" ? parsed.orientation : 0;
+            const format = isString(parsed.format) ? parsed.format : "";
+            const width = isNumber(parsed.width) ? parsed.width : null;
+            const height = isNumber(parsed.height) ? parsed.height : null;
+            const colorModel = isString(parsed.color_model) ? parsed.color_model : "";
+            const orientation = isNumber(parsed.orientation) ? parsed.orientation : 0;
             const displayWidth =
-              typeof parsed.display_width === "number" ? parsed.display_width : null;
+              isNumber(parsed.display_width) ? parsed.display_width : null;
             const displayHeight =
-              typeof parsed.display_height === "number" ? parsed.display_height : null;
+              isNumber(parsed.display_height) ? parsed.display_height : null;
             let isLivePhoto = parsed.is_livephoto === true;
-            let liveVideoPath = typeof parsed.video_path === "string" ? parsed.video_path : "";
+            let liveVideoPath = isString(parsed.video_path) ? parsed.video_path : "";
             let livePhotoKind: "" | "apple-paired" | "android-motion" = isLivePhoto
               ? "apple-paired"
               : "";
@@ -3162,7 +3160,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
                   if (liveParsed.has_video === true) {
                     isLivePhoto = true;
                     liveVideoPath =
-                      typeof liveParsed.video_path === "string" ? liveParsed.video_path : "";
+                      isString(liveParsed.video_path) ? liveParsed.video_path : "";
                     livePhotoKind =
                       liveParsed.kind === "android" || liveParsed.kind === "android-motion"
                         ? "android-motion"
@@ -3503,7 +3501,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             info: null,
             error: "",
           });
-          const bucket = pathsToProbe.get(fileInfo.path) ?? [];
+          const bucket = defaultTo(pathsToProbe.get(fileInfo.path), []);
           bucket.push(nextId);
           pathsToProbe.set(fileInfo.path, bucket);
         }
@@ -3624,7 +3622,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             info: null,
             error: "",
           });
-          const bucket = pathsToProbe.get(fileInfo.path) ?? [];
+          const bucket = defaultTo(pathsToProbe.get(fileInfo.path), []);
           bucket.push(nextId);
           pathsToProbe.set(fileInfo.path, bucket);
         }
@@ -3764,7 +3762,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             const firstPage = result.report.pages[0];
             if (firstPage) {
               const metrics = resolvePageViewingMetrics(firstPage);
-              if (!firstPage.text && metrics.widthPx !== null && metrics.heightPx !== null) {
+              if (!firstPage.text && !isNull(metrics.widthPx) && !isNull(metrics.heightPx)) {
                 return `${metrics.titledMmText} · ${metrics.widthPx}×${metrics.heightPx} px`;
               }
               return metrics.titledMmText;
@@ -3783,7 +3781,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 ? {
                     ...item,
                     inspecting: false,
-                    pageCount: result.report?.pageCount ?? null,
+                    pageCount: defaultTo(result.report?.pageCount, null),
                     paperLabel,
                     error: result.ok ? "" : result.error,
                   }
@@ -3857,26 +3855,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const parsed = parseReplyData(reply);
       const rawEngines = Array.isArray(parsed?.engines) ? parsed.engines : [];
       const engines: OfficeEngine[] = rawEngines
-        .filter((row): row is Record<string, unknown> => Boolean(row && typeof row === "object"))
+        .filter((row): row is Record<string, unknown> => Boolean(isPlainObject(row)))
         .map((row) => {
           const rawInstalls = Array.isArray(row.installs) ? row.installs : [];
           const installs: OfficeInstall[] = rawInstalls
             .filter((item): item is Record<string, unknown> =>
-              Boolean(item && typeof item === "object"),
+              Boolean(isPlainObject(item)),
             )
             .map((item) => ({
-              label: typeof item.label === "string" ? item.label : "",
-              version: typeof item.version === "string" ? item.version : "",
-              path: typeof item.path === "string" ? item.path : "",
-              family: typeof item.family === "string" ? item.family : null,
+              label: isString(item.label) ? item.label : "",
+              version: isString(item.version) ? item.version : "",
+              path: isString(item.path) ? item.path : "",
+              family: isString(item.family) ? item.family : null,
               usable: item.usable === true,
-              note: typeof item.note === "string" ? item.note : "",
+              note: isString(item.note) ? item.note : "",
             }));
           return {
-            engine: typeof row.engine === "string" ? row.engine : "",
-            label: typeof row.label === "string" ? row.label : "",
+            engine: isString(row.engine) ? row.engine : "",
+            label: isString(row.label) ? row.label : "",
             installs,
-            note: typeof row.note === "string" ? row.note : "",
+            note: isString(row.note) ? row.note : "",
           };
         })
         .filter((item) => item.engine.length > 0);
@@ -3992,7 +3990,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setEbookState((prev) => ({
         ...prev,
         sourcePath: cleaned[0],
-        sourceSize: info?.size ?? null,
+        sourceSize: defaultTo(info?.size, null),
         targetExt: suggestedTarget,
       }));
     },
@@ -4249,7 +4247,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (source === "file" && value) {
         void measurePaths([value], false).then((infos) => {
           const info = infos[0];
-          if (info && !info.is_dir && info.size !== null) {
+          if (info && !info.is_dir && !isNull(info.size)) {
             setter((prev) => (prev.keyPath === value ? { ...prev, keySize: info.size } : prev));
           }
         });
@@ -4293,7 +4291,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setActivePage(direction);
       const infos = await measurePaths([filePath], false);
       const info = infos[0];
-      if (info && !info.is_dir && info.size !== null) {
+      if (info && !info.is_dir && !isNull(info.size)) {
         setter((prev) => (prev.filePath === filePath ? { ...prev, fileSize: info.size } : prev));
       }
     },
@@ -4361,7 +4359,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ...prev,
         mode: "file",
         filePath: cleaned[0],
-        fileSize: info?.size ?? null,
+        fileSize: defaultTo(info?.size, null),
         fileResult: null,
         error: "",
       }));
@@ -4426,7 +4424,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         ...prev,
         mode: "manifest",
         manifestPath: cleaned[0],
-        manifestSize: info?.size ?? null,
+        manifestSize: defaultTo(info?.size, null),
         manifestReport: null,
         error: "",
       }));
@@ -4480,14 +4478,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const deepInfos = await measurePaths(addedDirs, true);
         const sizeMap = new Map<string, number>();
         for (const info of deepInfos) {
-          if (typeof info.size === "number") {
+          if (isNumber(info.size)) {
             sizeMap.set(info.path, info.size);
           }
         }
         setHomeEntries((prev) =>
           prev.map((entry) =>
             addedDirs.includes(entry.path)
-              ? { ...entry, size: sizeMap.get(entry.path) ?? 0, sizing: false }
+              ? { ...entry, size: defaultTo(sizeMap.get(entry.path), 0), sizing: false }
               : entry,
           ),
         );

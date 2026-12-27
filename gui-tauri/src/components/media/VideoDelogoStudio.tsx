@@ -41,6 +41,8 @@ import {
   DEFAULT_VIDEO_PREVIEW_HEIGHT,
   videoPreviewHeightAtom,
 } from "@/store/preferences";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 export interface VideoDelogoStudioProps {
   sourcePath: string;
@@ -197,8 +199,8 @@ function isRegionActiveAtTime(
   const maxDur = totalDuration > 0 ? totalDuration : 86_400;
   const parsedStart = fromTrim ? parseTimecodeText(fromTrim) : null;
   const parsedEnd = toTrim ? parseTimecodeText(toTrim) : null;
-  const start = parsedStart !== null ? clampNumber(parsedStart, 0, maxDur) : 0;
-  const end = parsedEnd !== null ? clampNumber(parsedEnd, 0, maxDur) : maxDur;
+  const start = !isNull(parsedStart) ? clampNumber(parsedStart, 0, maxDur) : 0;
+  const end = !isNull(parsedEnd) ? clampNumber(parsedEnd, 0, maxDur) : maxDur;
   return currentTimeSec + 0.02 >= start && currentTimeSec - 0.02 <= end;
 }
 
@@ -346,7 +348,7 @@ export function VideoDelogoStudio({
   } | null>(null);
 
   const monitorHeight = clampNumber(
-    draftHeight ?? storedHeight ?? DEFAULT_VIDEO_PREVIEW_HEIGHT,
+    defaultTo(defaultTo(draftHeight, storedHeight), DEFAULT_VIDEO_PREVIEW_HEIGHT),
     MONITOR_MIN_HEIGHT,
     MONITOR_MAX_HEIGHT,
   );
@@ -414,7 +416,7 @@ export function VideoDelogoStudio({
           }
           return;
         }
-        openedHandle = session?.handle ?? "";
+        openedHandle = defaultTo(session?.handle, "");
         setStreamSession(session);
         if (!session) {
           setUseFfmpegFallback(true);
@@ -535,7 +537,7 @@ export function VideoDelogoStudio({
   }, [frameDims, monitorHeight, viewportBox.width]);
 
   const selectedRegion = useMemo(
-    () => regions.find((item) => item.id === selectedId) ?? regions[0] ?? null,
+    () => defaultTo(defaultTo(regions.find((item) => item.id === selectedId), regions[0]), null),
     [regions, selectedId],
   );
 
@@ -714,7 +716,7 @@ export function VideoDelogoStudio({
       }
       const nextList = prev.filter((item) => item.id !== targetId);
       const fallbackNext =
-        nextList[Math.min(removeIdx, nextList.length - 1)]?.id ?? "";
+        defaultTo(nextList[Math.min(removeIdx, nextList.length - 1)]?.id, "");
       setSelectedId((curSelected) =>
         curSelected === targetId ? fallbackNext : curSelected,
       );
@@ -942,7 +944,7 @@ export function VideoDelogoStudio({
     }
     resizeOriginRef.current = null;
     setResizingMonitor(false);
-    if (latestHeightRef.current !== null) {
+    if (!isNull(latestHeightRef.current)) {
       setStoredHeight(latestHeightRef.current);
     }
     setDraftHeight(null);
@@ -1050,10 +1052,10 @@ export function VideoDelogoStudio({
           const maxDur = totalDuration > 0 ? totalDuration : 86_400;
           const rawFrom = fromTrim ? parseTimecodeText(fromTrim) : null;
           const rawTo = toTrim ? parseTimecodeText(toTrim) : null;
-          const parsedFrom = rawFrom !== null ? clampNumber(rawFrom, 0, maxDur) : null;
-          const parsedTo = rawTo !== null ? clampNumber(rawTo, 0, maxDur) : null;
-          const fromStr = parsedFrom !== null ? formatShortSeconds(parsedFrom) : fromTrim;
-          const toStr = parsedTo !== null ? formatShortSeconds(parsedTo) : toTrim;
+          const parsedFrom = !isNull(rawFrom) ? clampNumber(rawFrom, 0, maxDur) : null;
+          const parsedTo = !isNull(rawTo) ? clampNumber(rawTo, 0, maxDur) : null;
+          const fromStr = !isNull(parsedFrom) ? formatShortSeconds(parsedFrom) : fromTrim;
+          const toStr = !isNull(parsedTo) ? formatShortSeconds(parsedTo) : toTrim;
           const spec = fromStr || toStr ? `${base},${fromStr},${toStr}` : base;
           cmd.push("--box", spec);
         }
@@ -1412,7 +1414,7 @@ export function VideoDelogoStudio({
                 <NumberField
                   value={blurRadiusPx}
                   onValueChange={(val) => {
-                    if (val !== null && Number.isFinite(val)) {
+                    if (!isNull(val) && Number.isFinite(val)) {
                       setBlurRadiusPx(clampNumber(Math.round(val), 1, 120));
                     }
                   }}
@@ -1487,7 +1489,7 @@ export function VideoDelogoStudio({
                   <NumberField
                     value={selectedRegion.x}
                     onValueChange={(val) => {
-                      if (val !== null) updateRegionPatch(selectedRegion.id, { x: val });
+                      if (!isNull(val)) updateRegionPatch(selectedRegion.id, { x: val });
                     }}
                     min={mode === "delogo" ? 1 : 0}
                     max={frameDims ? Math.max(0, frameDims.width - selectedRegion.width) : undefined}
@@ -1503,7 +1505,7 @@ export function VideoDelogoStudio({
                   <NumberField
                     value={selectedRegion.y}
                     onValueChange={(val) => {
-                      if (val !== null) updateRegionPatch(selectedRegion.id, { y: val });
+                      if (!isNull(val)) updateRegionPatch(selectedRegion.id, { y: val });
                     }}
                     min={mode === "delogo" ? 1 : 0}
                     max={frameDims ? Math.max(0, frameDims.height - selectedRegion.height) : undefined}
@@ -1519,7 +1521,7 @@ export function VideoDelogoStudio({
                   <NumberField
                     value={selectedRegion.width}
                     onValueChange={(val) => {
-                      if (val !== null) updateRegionPatch(selectedRegion.id, { width: val });
+                      if (!isNull(val)) updateRegionPatch(selectedRegion.id, { width: val });
                     }}
                     min={MIN_REGION_SIDE_PX}
                     max={frameDims ? frameDims.width : undefined}
@@ -1535,7 +1537,7 @@ export function VideoDelogoStudio({
                   <NumberField
                     value={selectedRegion.height}
                     onValueChange={(val) => {
-                      if (val !== null) updateRegionPatch(selectedRegion.id, { height: val });
+                      if (!isNull(val)) updateRegionPatch(selectedRegion.id, { height: val });
                     }}
                     min={MIN_REGION_SIDE_PX}
                     max={frameDims ? frameDims.height : undefined}

@@ -18,6 +18,7 @@ import {
   type SmartSuggestionPlan,
 } from "@/lib/smartSuggest";
 import { contentAlignAtom } from "@/store/preferences";
+import { defaultTo } from "es-toolkit/compat";
 
 export function HomePage() {
   const contentAlign = useAtomValue(contentAlignAtom);
@@ -84,7 +85,7 @@ export function HomePage() {
       ? enginePlanState.plan
       : fallbackPlan;
   const totalBytes = useMemo(
-    () => homeEntries.reduce((sum, entry) => sum + (entry.size ?? 0), 0),
+    () => homeEntries.reduce((sum, entry) => sum + (defaultTo(entry.size, 0)), 0),
     [homeEntries],
   );
   const anySizing = homeEntries.some((entry) => entry.sizing);
@@ -201,7 +202,7 @@ export function HomePage() {
             const Icon = PAGE_ICONS[item.pageId];
             return (
               <button
-                key={`${item.pageId}:${item.hashMode ?? ""}`}
+                key={`${item.pageId}:${defaultTo(item.hashMode, "")}`}
                 type="button"
                 onClick={() => handleTriggerSuggestion(item)}
                 className="group flex cursor-pointer items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 text-left shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-120 hover:border-[var(--primary)]/75 hover:bg-[color-mix(in_srgb,var(--primary)_4%,var(--surface))]"
@@ -242,7 +243,7 @@ export function HomePage() {
               const Icon = PAGE_ICONS[item.pageId];
               return (
                 <button
-                  key={`${item.pageId}:${item.hashMode ?? ""}`}
+                  key={`${item.pageId}:${defaultTo(item.hashMode, "")}`}
                   type="button"
                   title={item.description}
                   onClick={() => handleTriggerSuggestion(item)}
@@ -268,7 +269,7 @@ export function HomePage() {
               const Icon = PAGE_ICONS[item.pageId];
               return (
                 <button
-                  key={`${item.pageId}:${item.hashMode ?? ""}`}
+                  key={`${item.pageId}:${defaultTo(item.hashMode, "")}`}
                   type="button"
                   title={item.description}
                   onClick={() => handleTriggerSuggestion(item)}

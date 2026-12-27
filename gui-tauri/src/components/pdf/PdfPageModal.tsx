@@ -26,6 +26,8 @@ import {
   type PdfOrientation,
 } from "@/lib/pdfSpec";
 import type { PdfPageDetail } from "@/types/app";
+import { isNull } from "es-toolkit/predicate";
+import { defaultTo } from "es-toolkit/compat";
 
 interface PdfPageModalProps {
   doc: PDFDocumentProxy | null;
@@ -66,7 +68,7 @@ export function PdfPageModal({
     0,
     pages.findIndex((item) => item.page === pageNumber),
   );
-  const pageDetail = pages[currentIndex] ?? pages[0];
+  const pageDetail = defaultTo(pages[currentIndex], pages[0]);
   const hasPrev = currentIndex > 0;
   const hasNext = currentIndex < pages.length - 1;
   const prevPageNumber = hasPrev ? pages[currentIndex - 1].page : null;
@@ -76,9 +78,9 @@ export function PdfPageModal({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         onClose();
-      } else if (event.key === "ArrowLeft" && prevPageNumber !== null) {
+      } else if (event.key === "ArrowLeft" && !isNull(prevPageNumber)) {
         onNavigate(prevPageNumber);
-      } else if (event.key === "ArrowRight" && nextPageNumber !== null) {
+      } else if (event.key === "ArrowRight" && !isNull(nextPageNumber)) {
         onNavigate(nextPageNumber);
       }
     };
@@ -143,7 +145,7 @@ export function PdfPageModal({
             <span className="rounded-md bg-[var(--surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)] tabular-nums">
               {metrics.titledMmText}
             </span>
-            {!pageDetail.text && metrics.widthPx !== null && metrics.heightPx !== null && (
+            {!pageDetail.text && !isNull(metrics.widthPx) && !isNull(metrics.heightPx) && (
               <span className="rounded-md bg-[color-mix(in_srgb,var(--primary)_11%,transparent)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--primary)] tabular-nums">
                 {metrics.widthPx}×{metrics.heightPx} px
                 {metrics.dpi ? ` · ${metrics.dpi} DPI` : ""}
@@ -254,7 +256,7 @@ export function PdfPageModal({
 
         {/* 中央内存 Canvas 预览舞台 */}
         <div className="relative flex min-h-[280px] min-w-[340px] items-center justify-center bg-[var(--bg)]/85 px-12 py-5">
-          {prevPageNumber !== null && (
+          {!isNull(prevPageNumber) && (
             <button
               type="button"
               onClick={() => onNavigate(prevPageNumber)}
@@ -290,7 +292,7 @@ export function PdfPageModal({
             )}
           </div>
 
-          {nextPageNumber !== null && (
+          {!isNull(nextPageNumber) && (
             <button
               type="button"
               onClick={() => onNavigate(nextPageNumber)}
