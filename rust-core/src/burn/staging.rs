@@ -141,7 +141,7 @@ pub(super) fn stage_network_image(
 /// - 若全部输入都在本机磁盘，零拷贝原样返回；
 /// - 若存在网络路径，仅将网络输入拷入 `<temp>/zpack-burn-netdir-<pid>-<n>/slot-<idx>/<原名>`，
 ///   同时在开拷前校验单文件 `> 4 GiB` 与光盘 UDF 支持，避免白拷超大文件。
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(super) fn stage_append_inputs_if_needed(
     inputs: &[String],
     supports_large_files: bool,

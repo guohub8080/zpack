@@ -155,6 +155,15 @@ fn device_json(device: &BurnDevice) -> Json {
             fields.push((key, Json::str(value.clone())));
         }
     }
+    for (key, value) in [
+        ("total_bytes", device.total_bytes),
+        ("used_bytes", device.used_bytes),
+        ("free_bytes", device.free_bytes),
+    ] {
+        if let Some(bytes) = value {
+            fields.push((key, Json::Int(i64::try_from(bytes).unwrap_or(i64::MAX))));
+        }
+    }
     Json::object(fields)
 }
 
@@ -259,7 +268,7 @@ mod tests {
         }
     }
 
-    /// `burn devices` 的载荷：键序 index、path、vendor、product、media、status，空字段不出。
+    /// `burn devices` 的载荷：键序 index、path、vendor、product、media、status、total_bytes、used_bytes、free_bytes，空字段不出。
     /// 不在这里枚举真的刻录机——单测不能依赖机器上插没插光驱（真枚举在集成测试里只看信封的形状）
     #[test]
     fn devices_json_shape() {
@@ -270,12 +279,32 @@ mod tests {
             vendor: "Optiarc".to_string(),
             product: String::new(),
             media: "DVD-R".to_string(),
-            status: String::new(),
+            status: "appendable".to_string(),
+            total_bytes: Some(4_622_090_240),
+            used_bytes: Some(137_986_048),
+            free_bytes: Some(4_484_104_192),
             selector: "unused-in-json".to_string(),
         };
         assert_eq!(
             devices_json(&[device]).encode(),
-            "{\"devices\":[{\"index\":1,\"path\":\"/dev/sr1\",\"vendor\":\"Optiarc\",\"media\":\"DVD-R\"}]}"
+            "{\"devices\":[{\"index\":1,\"path\":\"/dev/sr1\",\"vendor\":\"Optiarc\",\"media\":\"DVD-R\",\"status\":\"appendable\",\"total_bytes\":4622090240,\"used_bytes\":137986048,\"free_bytes\":4484104192}]}"
+        );
+
+        let no_media_device = BurnDevice {
+            index: 0,
+            path: String::new(),
+            vendor: "lenovo".to_string(),
+            product: "UltraslimDVD".to_string(),
+            media: String::new(),
+            status: "no-media".to_string(),
+            total_bytes: None,
+            used_bytes: None,
+            free_bytes: None,
+            selector: String::new(),
+        };
+        assert_eq!(
+            devices_json(&[no_media_device]).encode(),
+            "{\"devices\":[{\"index\":0,\"vendor\":\"lenovo\",\"product\":\"UltraslimDVD\",\"status\":\"no-media\"}]}"
         );
     }
 

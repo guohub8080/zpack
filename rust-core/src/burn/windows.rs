@@ -343,7 +343,8 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
             .unwrap_or_default();
         let path = first_volume_path(&recorder);
 
-        let (media, status) = probe_media(&data_writer, &recorder);
+        let (media, status, total_bytes, used_bytes, free_bytes) =
+            probe_media(&data_writer, &recorder);
         devices.push(BurnDevice {
             index: devices.len(),
             path,
@@ -351,6 +352,9 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
             product,
             media,
             status: status.to_string(),
+            total_bytes,
+            used_bytes,
+            free_bytes,
             selector: unique_id.to_string(),
         });
     }
@@ -369,19 +373,24 @@ fn open_recorder(unique_id: &BSTR) -> Result<IDiscRecorder2, String> {
     Ok(recorder)
 }
 
-/// 探测当前放入光盘的介质类型与状态（`blank` / `appendable` / `full` / `no-media`）
-fn probe_media(data_writer: &IDiscFormat2Data, recorder: &IDiscRecorder2) -> (String, &'static str) {
+/// 探测当前放入光盘的介质类型、状态（`blank` / `appendable` / `full` / `no-media`）与物理容量（字节）
+fn probe_media(
+    data_writer: &IDiscFormat2Data,
+    recorder: &IDiscRecorder2,
+) -> (String, &'static str, Option<u64>, Option<u64>, Option<u64>) {
     // SAFETY: 绑定待探测的光驱
     if unsafe { data_writer.SetRecorder(recorder) }.is_err() {
-        return (String::new(), "no-media");
+        return (String::new(), "no-media", None, None, None);
     }
 
     // SAFETY: 查询物理介质类型；无盘或识别中会返回对应 HRESULT
     let media_type = match unsafe { data_writer.CurrentPhysicalMediaType() } {
         Ok(kind) if kind != IMAPI_MEDIA_TYPE_UNKNOWN => kind,
-        Ok(_) => return (String::new(), "no-media"),
-        Err(err) if is_no_media_hresult(err.code()) => return (String::new(), "no-media"),
-        Err(_) => return (String::new(), "no-media"),
+        Ok(_) => return (String::new(), "no-media", None, None, None),
+        Err(err) if is_no_media_hresult(err.code()) => {
+            return (String::new(), "no-media", None, None, None);
+        }
+        Err(_) => return (String::new(), "no-media", None, None, None),
     };
 
     let media_label = media_type_name(media_type).to_string();
@@ -401,7 +410,37 @@ fn probe_media(data_writer: &IDiscFormat2Data, recorder: &IDiscRecorder2) -> (St
         Err(_) => "full",
     };
 
-    (media_label, status)
+    if status == "no-media" {
+        return (media_label, status, None, None, None);
+    }
+
+    // SAFETY: 读取光盘总扇区数与剩余可写扇区数（物理介质层，覆盖空白盘与多区段 CDFS/UDF）
+    let total_sectors = unsafe { data_writer.TotalSectorsOnMedia() }
+        .ok()
+        .filter(|&sectors| sectors > 0)
+        .map(|sectors| (sectors as u64).saturating_mul(IMAPI_SECTOR_SIZE as u64));
+    // SAFETY: 读取光盘剩余可用扇区数
+    let free_sectors = unsafe { data_writer.FreeSectorsOnMedia() }
+        .ok()
+        .filter(|&sectors| sectors >= 0)
+        .map(|sectors| (sectors as u64).saturating_mul(IMAPI_SECTOR_SIZE as u64));
+
+    let (total_bytes, used_bytes, free_bytes) = if status == "blank" {
+        let capacity = total_sectors.or_else(|| free_sectors.filter(|&bytes| bytes > 0));
+        match capacity {
+            Some(total) => (Some(total), Some(0), Some(total)),
+            None => (None, None, None),
+        }
+    } else if let Some(total) = total_sectors {
+        let free = free_sectors.unwrap_or(0).min(total);
+        (Some(total), Some(total.saturating_sub(free)), Some(free))
+    } else if let Some(free) = free_sectors {
+        (None, None, Some(free))
+    } else {
+        (None, None, None)
+    };
+
+    (media_label, status, total_bytes, used_bytes, free_bytes)
 }
 
 /// 取光驱挂载的首选盘符（如 `E:\`、`F:\`）；若光驱未分配盘符则回退至首个卷路径（如 `\\?\Volume{...}\`），均无时返回空串

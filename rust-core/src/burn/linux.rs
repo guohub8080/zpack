@@ -9,7 +9,7 @@
 use std::process::Command;
 use std::sync::Arc;
 
-use super::{BurnDevice, BurnJob, Log};
+use super::{BurnDevice, BurnJob, DISC_SECTOR_BYTES, Log};
 use crate::process::{RunOutput, run_with_lines};
 
 /// 没装 xorriso 时的安装引导
@@ -43,6 +43,9 @@ pub(super) fn list_devices() -> Result<Vec<BurnDevice>, String> {
             product,
             media: String::new(),
             status: String::new(),
+            total_bytes: None,
+            used_bytes: None,
+            free_bytes: None,
         };
         let mut toc = Command::new("xorriso");
         toc.args(["-dev", &device.path, "-toc"]);
@@ -130,15 +133,79 @@ fn quoted(text: &str) -> Option<(String, &str)> {
     Some((inner[..end].to_string(), &inner[end + 1..]))
 }
 
-/// `xorriso -toc` 的输出里认两行：介质类型（Media current）与介质状态（Media status）
+/// `xorriso -toc` 的输出里认三行：介质类型（Media current）、介质状态（Media status）与物理块数（Media blocks）
 fn apply_media_lines(device: &mut BurnDevice, toc: &str) {
+    let mut readable_blocks: Option<u64> = None;
+    let mut writable_blocks: Option<u64> = None;
+    let mut overall_blocks: Option<u64> = None;
+
     for line in toc.lines() {
         if let Some(kind) = toc_field(line, "Media current") {
             device.media = kind.trim().to_string();
         } else if let Some(status) = toc_field(line, "Media status") {
             device.status = normalize_status(status.trim()).to_string();
+        } else if let Some(blocks_line) = toc_field(line, "Media blocks") {
+            let (readable, writable, overall) = parse_media_blocks(blocks_line);
+            readable_blocks = readable;
+            writable_blocks = writable;
+            overall_blocks = overall;
         }
     }
+
+    if device.status == "no-media" {
+        device.total_bytes = None;
+        device.used_bytes = None;
+        device.free_bytes = None;
+        return;
+    }
+
+    let used = readable_blocks.map(|blocks| blocks.saturating_mul(DISC_SECTOR_BYTES));
+    let free = writable_blocks.map(|blocks| blocks.saturating_mul(DISC_SECTOR_BYTES));
+    let overall = overall_blocks.map(|blocks| blocks.saturating_mul(DISC_SECTOR_BYTES));
+
+    if device.status == "blank" {
+        let capacity = overall.or(free).filter(|&bytes| bytes > 0);
+        device.total_bytes = capacity;
+        device.used_bytes = capacity.map(|_| 0);
+        device.free_bytes = capacity;
+    } else {
+        let total = overall.or_else(|| match (used, free) {
+            (Some(used_val), Some(free_val)) => Some(used_val.saturating_add(free_val)),
+            (Some(used_val), None) => Some(used_val),
+            (None, Some(free_val)) => Some(free_val),
+            (None, None) => None,
+        });
+        device.total_bytes = total;
+        device.used_bytes = used;
+        device.free_bytes = free.or_else(|| (device.status == "full" && total.is_some()).then_some(0));
+    }
+}
+
+/// 解析 `xorriso -toc` 的 `Media blocks` 行，如：
+/// `67376 readable , 2189504 writable , 2256880 overall` 或 `2295104 readable`
+fn parse_media_blocks(raw: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let mut readable = None;
+    let mut writable = None;
+    let mut overall = None;
+    for segment in raw.split(',') {
+        let mut parts = segment.split_whitespace();
+        let Some(count_text) = parts.next() else {
+            continue;
+        };
+        let Some(label) = parts.next() else {
+            continue;
+        };
+        let Ok(blocks) = count_text.parse::<u64>() else {
+            continue;
+        };
+        match label {
+            "readable" => readable = Some(blocks),
+            "writable" => writable = Some(blocks),
+            "overall" => overall = Some(blocks),
+            _ => {}
+        }
+    }
+    (readable, writable, overall)
 }
 
 /// `  Media status :  is blank` → 冒号后面的那一段；不是这个字段的行返回 None
@@ -248,14 +315,38 @@ mod tests {
             product: String::new(),
             media: String::new(),
             status: String::new(),
+            total_bytes: None,
+            used_bytes: None,
+            free_bytes: None,
             selector: String::new(),
         };
         apply_media_lines(
             &mut device,
-            "Media current : DVD-R\nMedia status : is blank\nMedia summary: 0 sessions, 0 tracks\n",
+            "Media current : DVD-R\nMedia status : is blank\nMedia blocks : 0 readable , 2298496 writable , 2298496 overall\nMedia summary: 0 sessions, 0 tracks\n",
         );
         assert_eq!(device.media, "DVD-R");
         assert_eq!(device.status, "blank");
+        assert_eq!(device.total_bytes, Some(2_298_496 * DISC_SECTOR_BYTES));
+        assert_eq!(device.used_bytes, Some(0));
+        assert_eq!(device.free_bytes, Some(2_298_496 * DISC_SECTOR_BYTES));
+
+        apply_media_lines(
+            &mut device,
+            "Media current : DVD-R\nMedia status : is written , is appendable\nMedia blocks : 67376 readable , 2189504 writable , 2256880 overall\n",
+        );
+        assert_eq!(device.status, "appendable");
+        assert_eq!(device.total_bytes, Some(2_256_880 * DISC_SECTOR_BYTES));
+        assert_eq!(device.used_bytes, Some(67_376 * DISC_SECTOR_BYTES));
+        assert_eq!(device.free_bytes, Some(2_189_504 * DISC_SECTOR_BYTES));
+
+        apply_media_lines(
+            &mut device,
+            "Media current : DVD-R\nMedia status : is written , is not appendable\nMedia blocks : 2295104 readable\n",
+        );
+        assert_eq!(device.status, "full");
+        assert_eq!(device.total_bytes, Some(2_295_104 * DISC_SECTOR_BYTES));
+        assert_eq!(device.used_bytes, Some(2_295_104 * DISC_SECTOR_BYTES));
+        assert_eq!(device.free_bytes, Some(0));
 
         assert_eq!(normalize_status("is written , is appendable"), "appendable");
         assert_eq!(normalize_status("is written , is not appendable"), "full");
@@ -330,6 +421,9 @@ mod tests {
             product: String::new(),
             media: String::new(),
             status: String::new(),
+            total_bytes: None,
+            used_bytes: None,
+            free_bytes: None,
             selector: String::new(),
         };
         let job = BurnJob {

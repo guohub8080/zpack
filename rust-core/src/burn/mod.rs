@@ -36,6 +36,10 @@ pub use master::{DiscFormat, DiscImage, master_image, sanitize_volume_id};
 /// 过程日志出口（归档家族同款：进度线程也往这里发）
 pub type Log = crate::archive::common::LogSink;
 
+/// 光盘标准逻辑扇区字节数（CD / DVD / BD 数据轨道统一为 2048 字节）
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", test))]
+pub(super) const DISC_SECTOR_BYTES: u64 = 2048;
+
 /// 一台刻录机（`burn devices` 的一行）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BurnDevice {
@@ -49,6 +53,12 @@ pub struct BurnDevice {
     pub media: String,
     /// blank / appendable / full / no-media
     pub status: String,
+    /// 光盘物理总容量（字节）；无介质或无法探测时为 None
+    pub total_bytes: Option<u64>,
+    /// 光盘物理已用字节数；无介质或无法探测时为 None
+    pub used_bytes: Option<u64>,
+    /// 光盘物理剩余可用字节数；无介质或无法探测时为 None
+    pub free_bytes: Option<u64>,
     /// 平台自己的寻址串（mac 是 IORegistry 路径，Linux 是设备节点），刻录时原样交给引擎
     pub selector: String,
 }
@@ -130,17 +140,26 @@ pub const UNSUPPORTED_INPUT: &str = "只能刻录普通文件与目录（也不�
 /// 镜像文件的扩展名：这种输入不重新制作镜像，原样刻进去
 const IMAGE_EXTENSIONS: &[&str] = &[".iso", ".img", ".bin"];
 
+/// 刻录前介质状态校验函数签名
+type PreflightFn = fn(&BurnDevice, &BurnFlags) -> Result<(), String>;
+
+/// 多区段续刻函数签名（返回 `Ok(None)` 时回落到常规制镜刻录）
+type BurnAppendFn = fn(&AppendJob<'_>, &Log) -> Result<Option<BurnOutcome>, String>;
+
 /// 一个平台的刻录引擎：每组函数同签名，流程按序调用
 struct Backend {
     list_devices: fn() -> Result<Vec<BurnDevice>, String>,
+    /// 可选：在制作镜像 / 暂存网络源前校验目标光驱介质状态，避免无盘、满盘或不支持续刻时白做一遍镜像
+    preflight: Option<PreflightFn>,
     burn_image: fn(&BurnJob<'_>, &Log) -> Result<(), String>,
     /// 可选：直接把数据输入多区段续刻到已有会话的可追加光盘（返回 `Ok(None)` 时回落到常规制镜刻录）
-    burn_append: Option<fn(&AppendJob<'_>, &Log) -> Result<Option<BurnOutcome>, String>>,
+    burn_append: Option<BurnAppendFn>,
 }
 
 #[cfg(target_os = "macos")]
 const BACKEND: Backend = Backend {
     list_devices: macos::list_devices,
+    preflight: Some(macos::preflight_media),
     burn_image: macos::burn_image,
     burn_append: None,
 };
@@ -148,6 +167,7 @@ const BACKEND: Backend = Backend {
 #[cfg(target_os = "linux")]
 const BACKEND: Backend = Backend {
     list_devices: linux::list_devices,
+    preflight: None,
     burn_image: linux::burn_image,
     burn_append: None,
 };
@@ -155,6 +175,7 @@ const BACKEND: Backend = Backend {
 #[cfg(target_os = "windows")]
 const BACKEND: Backend = Backend {
     list_devices: windows::list_devices,
+    preflight: None,
     burn_image: windows::burn_image,
     burn_append: Some(windows::burn_append),
 };
@@ -162,6 +183,7 @@ const BACKEND: Backend = Backend {
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const BACKEND: Backend = Backend {
     list_devices: unsupported::list_devices,
+    preflight: None,
     burn_image: unsupported::burn_image,
     burn_append: None,
 };
@@ -174,6 +196,7 @@ struct BurnJob<'a> {
 }
 
 /// 交给平台引擎的一次多区段续刻（把新增文件 / 目录直接追加到可追加光盘的现有会话）
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 struct AppendJob<'a> {
     inputs: &'a [String],
     volume_id: Option<&'a str>,
@@ -234,6 +257,9 @@ fn burn_with(
     // 先看有没有刻录机、点名的那台在不在——没有就停在这里，不白做一遍镜像
     let devices = (backend.list_devices)()?;
     let device = select_device(&devices, flags.device)?;
+    if let Some(preflight) = backend.preflight {
+        preflight(device, flags)?;
+    }
 
     match source {
         InputSource::Image(path) => {
@@ -509,6 +535,9 @@ mod tests {
             product: "Burner".to_string(),
             media: "DVD-R".to_string(),
             status: "blank".to_string(),
+            total_bytes: Some(4_706_074_624),
+            used_bytes: Some(0),
+            free_bytes: Some(4_706_074_624),
             selector: format!("/dev/sr{index}"),
         }
     }
@@ -544,6 +573,7 @@ mod tests {
         });
         let backend = Backend {
             list_devices: fake_list_devices,
+            preflight: None,
             burn_image: fake_burn_image,
             burn_append: None,
         };
@@ -831,6 +861,7 @@ mod tests {
         let log: Log = Arc::new(|_| {});
         let backend = Backend {
             list_devices: fake_appendable_list,
+            preflight: None,
             burn_image: fake_noop_image,
             burn_append: Some(fake_burn_append),
         };

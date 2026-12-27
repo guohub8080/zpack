@@ -11,6 +11,7 @@ writable_paths:
   - rust-core/src/contract/gopath.rs
   - rust-core/src/tools/archivecmd.rs
   - rust-core/src/burn/**
+  - rust-core/src/tools/burncmd.rs
   - handoffs/active/core-014-smb-unc-and-burn-staging.md
 readonly_specs:
   - AGENTS.md
@@ -52,7 +53,7 @@ readonly_specs:
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
 | windows | `windows/amd64`（MSVC `stable-x86_64-pc-windows-msvc`） | `HEAD` | `cargo test -p rust-core --lib -- gopath burn` 30/30 `rc=0`（含 `std::path::{Component, Prefix}` 驱动的 UNC / 正斜杠 UNC / `VerbatimDisk` 判定）；`cargo build -p zpack` `rc=0`；`exdevai check` 6/6 `rc=0`；生产代码 0 `.unwrap()` | PASS |
-| macos | `<待 macOS 实跑>` | `<待实跑>` | `rc=?` | PENDING |
+| macos | `darwin/arm64`（macOS Apple Silicon + USB 实体 DVD-R 刻录机实测） | `HEAD` | `exdevai verify rust`（`clippy --workspace --all-targets -- -D warnings` 0 告警 + `burn` / `burncmd` / `gopath` 全绿 `rc=0`）；实机 `zpack burn devices` 正确输出 `/dev/disk13` 与 `total_bytes`/`used_bytes`/`free_bytes`，追加态 DVD-R 刻录前拦截 `rc=1` 零激光误刻；`exdevai verify e2e` 902/902 `rc=0` | PASS |
 | linux | `<待 Linux 实跑>` | `<待实跑>` | `rc=?` | PENDING |
 
 - **写锁自检**：`exdevai scope handoffs/active/core-014-smb-unc-and-burn-staging.md --commits <sha>` → `rc=0`
