@@ -250,6 +250,12 @@ ensure_pnpm_on_path() {
   if command -v pnpm >/dev/null 2>&1; then
     return 0
   fi
+  if command -v npm >/dev/null 2>&1; then
+    npm install -g pnpm >/dev/null 2>&1 || true
+    if command -v pnpm >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
   if command -v corepack >/dev/null 2>&1; then
     corepack enable >/dev/null 2>&1 || true
     if command -v pnpm >/dev/null 2>&1; then
@@ -296,8 +302,11 @@ run_installer() {
 }
 EOF
 
-  pnpm --dir "$ROOT/gui-tauri" install --frozen-lockfile || pnpm --dir "$ROOT/gui-tauri" install
-  pnpm --dir "$ROOT/gui-tauri" tauri build --bundles nsis --config "$bundle_cfg"
+  (
+    cd "$ROOT/gui-tauri"
+    pnpm install --frozen-lockfile || pnpm install
+    pnpm tauri build --bundles nsis --config ../dev_temp/tauri-windows-bundle.json
+  )
 
   local nsis_exe=""
   nsis_exe="$(find "$ROOT/target" -path '*/release/bundle/nsis/*-setup.exe' -type f | head -n 1 || true)"

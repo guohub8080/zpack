@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
-# Windows x86_64（MSYS2/UCRT64）的 ffprobe 进程内直调对象库（私有依赖闭包 + objcopy 目标层符号前缀改名）。
+# Windows x86_64（MSYS2/UCRT64）的 ffprobe 进程内直调对象库（私有依赖闭包 + C 源码级宏前缀隔离 + main 目标层改名）。
 # 产出：build_cli/windows/prefix/lib/libzpack_ffprobe_cli.a
 #
-# Windows 专属避坑：
-#   - 绕过陷阱 #15（fftools/cmdutils.h 在 _WIN32 下 #undef main 使 -Dmain= 失效）：直接对已编译的
-#     fftools COFF .o 闭包副本执行 objcopy --redefine-syms，将 main → zpack_ffprobe_cli_main、其余全局定义
-#     符号统一加 zpack_ffprobe_ 前缀；同时完整保留 deps_static.sh 已打好的 prepare_app_arguments 补丁（陷阱 #17）。
+# Windows 专属双坑与治本解法：
+#   1. 陷阱 #15：fftools/cmdutils.h 在 _WIN32 下 `#undef main` 会取消 `-Dmain=` 宏改名；
+#   2. 陷阱 #41（2026-12-28 实测踩坑）：MinGW-w64 x86_64 GCC 访问 `extern const char program_name[]` /
+#      `extern const int program_birth_year` 时会生成 `.rdata$.refptr.program_name`（`.linkonce discard` COMDAT）
+#      间接指针节。若只对已编好的 COFF `.o` 做 `objcopy --redefine-syms`，`.refptr.program_name` 节符号仍保持原名，
+#      链接时被 GNU ld 按 COMDAT 去重合并到先入链的 `libzpack_ffmpeg_cli.a` 上，导致 `ffprobe -version` 打出
+#      `ffmpeg version ... Copyright (c) 2000-`。
+#   → 治本：与 mac/linux 同源，从 C 源码挂 `-include rename.h` 重新编译私有闭包（让 GCC 直接生成
+#     `.refptr.zpack_ffprobe_program_name`），再仅对 `ffprobe_zpack.o` 的 `main` 执行一次
+#     `objcopy --redefine-sym main=zpack_ffprobe_cli_main` 绕开 `#undef main`。
+#
 # 收尾三条硬门禁自检：
-#   ① 与 libzpack_ffmpeg_cli.a 零同名全局定义；
+#   ① 与 libzpack_ffmpeg_cli.a 零同名全局定义（含 `.refptr.*` COMDAT 符号）；
 #   ② 单独链接 ffprobe_only.exe（不含 libzpack_ffmpeg_cli.a），实证不欠 ffmpeg 归档任何符号；
-#   ③ 按 rust-core/build.rs 同一套线性静态库顺序（无 --start-group）链接并实跑 smoke.exe，
-#      在单进程内交替直调 zpack_ffmpeg_cli_main 与 zpack_ffprobe_cli_main 核对横幅。
+#   ③ 按 rust-core/build.rs 同一套线性静态库顺序链接并实跑 5 步交替冒烟程序（核对 2007/2000 出生年份与 -h 用法）。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -33,16 +39,23 @@ WORK="$(mktemp -d -t zpack-ffprobe-XXXXXX)"
 [ "${KEEP_WORK:-0}" = "1" ] || trap 'rm -rf "$WORK"' EXIT
 cd "$FFMPEG_SRC"
 
+CONFIG_FLAGS="$(grep -E "^(CFLAGS|CPPFLAGS)=" ffbuild/config.mak | tr -d '\r' | sed "s/^[A-Z]*=//;s|\$(SRC_PATH)|$(pwd)|g" | tr '\n' ' ')"
 SHARED_OBJS="$(find fftools -name '*.o' | grep -Ev '/(ffmpeg|ffprobe|ffplay)\.o$|ffplay_renderer|_zpack\.o$' | sort)"
 
-# 提取 COFF 对象中的真实 C 全局定义符号（过滤 .text/.rdata$/.pdata/.xdata 等节符号与弱内联符号）
+# 提取 COFF 对象中的非弱 C 标识符全局定义（用于计算闭包与生成 rename.h）
 extract_defined_c_syms() {
-  nm -g --defined-only "$1" \
-    | awk 'NF >= 3 && $(NF-1) ~ /^[TDBRC]$/ && $NF ~ /^[A-Za-z_][A-Za-z0-9_]*$/ { print $NF }'
+  nm -g --defined-only "$1" | tr -d '\r' \
+    | awk 'NF >= 3 && $(NF-1) !~ /^[WwVv]$/ && $NF ~ /^[A-Za-z_][A-Za-z0-9_]*$/ { print $NF }'
+}
+
+# 提取全部全局符号定义（含 MinGW x64 的 `.refptr.*` COMDAT 间接指针符号，用于自检①防重名合并）
+extract_defined_syms_with_refptr() {
+  nm -g --defined-only "$1" | tr -d '\r' \
+    | awk 'NF >= 3 && $(NF-1) !~ /^[WwVv]$/ && $NF ~ /^(\.refptr\.)?[A-Za-z_][A-Za-z0-9_]*$/ { print $NF }'
 }
 
 extract_undef_c_syms() {
-  nm -u "$1" \
+  nm -u "$1" | tr -d '\r' \
     | awk 'NF >= 2 && $NF ~ /^[A-Za-z_][A-Za-z0-9_]*$/ { print $NF }'
 }
 
@@ -82,35 +95,46 @@ while [ -n "$FRONTIER" ]; do
   FRONTIER="$NEXT_FRONTIER"
 done
 
-# ── 生成 objcopy 符号重命名映射表（绕过 _WIN32 下 #undef main 宏取消陷阱）──
-: > "$WORK/redefine.raw"
+# ── 生成 C 源码级前缀改名头（让 GCC 直接产出 .refptr.zpack_ffprobe_*，彻底消解 COMDAT 碰撞）──
+: > "$WORK/rename.raw"
 for object in $PRIVATE_OBJS; do
-  extract_defined_c_syms "$object" | awk '
-    $1 == "main" { print "main zpack_ffprobe_cli_main"; next }
-    { print $1 " zpack_ffprobe_" $1 }
-  ' >> "$WORK/redefine.raw"
+  extract_defined_c_syms "$object" \
+    | awk '$1 != "main" { print "#define " $1 " zpack_ffprobe_" $1 }' >> "$WORK/rename.raw"
 done
-sort -u -o "$WORK/redefine.txt" "$WORK/redefine.raw"
-grep -q "^main zpack_ffprobe_cli_main$" "$WORK/redefine.txt" \
-  || { echo "✗ ffprobe.o 未发现 main 入口符号" >&2; exit 1; }
+sort -u -o "$WORK/rename.h" "$WORK/rename.raw"
 
-# ── 目标文件层批量改名并归档 ──
+for must_sym in program_name program_birth_year show_help_default show_version parse_options; do
+  grep -q "^#define ${must_sym} zpack_ffprobe_${must_sym}$" "$WORK/rename.h" || {
+    echo "✗ rename.h 缺少关键隔离符号: ${must_sym}" >&2
+    exit 1
+  }
+done
+
+# ── 从 C 源码重编私有副本，并对 ffprobe_zpack.o 的 main 做 objcopy 目标层改名 ──
 PRIVATE_OUT=""
 obj_idx=0
 for object in $PRIVATE_OBJS; do
+  source_file="${object%.o}.c"
+  [ -f "$source_file" ] || { echo "✗ ${object} 缺少对应 C 源文件 ${source_file}" >&2; exit 1; }
   obj_idx=$((obj_idx + 1))
-  flat_name="$(printf '%02d_%s' "$obj_idx" "$(basename "${object%.o}")")_ffprobe_zpack.o"
-  output_object="$WORK/$flat_name"
-  objcopy --redefine-syms="$WORK/redefine.txt" "$object" "$output_object"
+  output_object="$WORK/$(printf '%02d_%s' "$obj_idx" "$(basename "${object%.o}")")_ffprobe_zpack.o"
+  if [ "$object" = "fftools/ffprobe.o" ]; then
+    output_object="$WORK/ffprobe_zpack.o"
+  fi
+  eval gcc $CONFIG_FLAGS -I. -Ifftools -include "$WORK/rename.h" -Wno-error=missing-prototypes \
+    -c "$source_file" -o "$output_object"
+  if [ "$object" = "fftools/ffprobe.o" ]; then
+    objcopy --redefine-sym main=zpack_ffprobe_cli_main "$output_object"
+  fi
   PRIVATE_OUT="$PRIVATE_OUT $output_object"
 done
 ar rcs "$WORK/$ARCHIVE" $PRIVATE_OUT
 
-# ── 自检①：与 libzpack_ffmpeg_cli.a 零同名非弱全局定义 ──
-extract_defined_c_syms "$FFMPEG_CLI_LIB" | sort -u > "$WORK/ffmpeg_defs.txt"
-extract_defined_c_syms "$WORK/$ARCHIVE" | sort -u > "$WORK/ffprobe_defs.txt"
+# ── 自检①：与 libzpack_ffmpeg_cli.a 零同名全局定义（含 .refptr.* COMDAT 节符号）──
+extract_defined_syms_with_refptr "$FFMPEG_CLI_LIB" | sort -u > "$WORK/ffmpeg_defs.txt"
+extract_defined_syms_with_refptr "$WORK/$ARCHIVE" | sort -u > "$WORK/ffprobe_defs.txt"
 if comm -12 "$WORK/ffmpeg_defs.txt" "$WORK/ffprobe_defs.txt" | grep -q .; then
-  echo "✗ ffmpeg 与 ffprobe 存在同名全局定义：" >&2
+  echo "✗ ffmpeg 与 ffprobe 存在同名全局或 .refptr 符号：" >&2
   comm -12 "$WORK/ffmpeg_defs.txt" "$WORK/ffprobe_defs.txt" >&2
   exit 1
 fi
@@ -156,7 +180,7 @@ gcc -O2 "$WORK/ffprobe_only.c" "$WORK/$ARCHIVE" \
   -static-libgcc \
   -o "$WORK/ffprobe_only.exe"
 
-# ── 自检③：单进程内同时链入并交替调用 ffmpeg + ffprobe 两个 main ──
+# ── 自检③：单进程内 5 步交替直调 ffprobe/ffmpeg 的 -version 与 -h，严验程序名、年份（2007 vs 2000）与用法互不串台 ──
 cat > "$WORK/smoke.c" <<'EOF'
 #include <stdarg.h>
 #include <stdio.h>
@@ -169,22 +193,36 @@ void av_log_default_callback(void *ptr, int level, const char *fmt, va_list vl);
 void av_log_set_level(int level);
 void av_log_set_flags(int flags);
 
-static void reset_log(void) {
+static int reset_and_run(int (*tool_main)(int, char **), char **argv) {
     av_log_set_callback(av_log_default_callback);
     av_log_set_level(32);
     av_log_set_flags(0);
+    int rc = tool_main(2, argv);
+    fflush(stdout);
+    fflush(stderr);
+    return rc;
 }
 
+#define STEP_MARK "\n==zpack-smoke-step==\n"
+
 int main(void) {
-    char *ffmpeg_argv[] = {"ffmpeg", "-version", NULL};
-    char *ffprobe_argv[] = {"ffprobe", "-version", NULL};
-    reset_log();
-    if (zpack_ffmpeg_cli_main(2, ffmpeg_argv) != 0) return 10;
-    fflush(stdout);
-    reset_log();
-    if (zpack_ffprobe_cli_main(2, ffprobe_argv) != 0) return 20;
-    fflush(stdout);
-    return 0;
+    char *ffprobe_version_argv[] = {"ffprobe", "-version", NULL};
+    char *ffmpeg_version_argv[] = {"ffmpeg", "-version", NULL};
+    char *ffprobe_help_argv[] = {"ffprobe", "-h", NULL};
+    char *ffmpeg_help_argv[] = {"ffmpeg", "-h", NULL};
+    int failed = 0;
+
+    printf(STEP_MARK); fflush(stdout);
+    failed |= reset_and_run(zpack_ffprobe_cli_main, ffprobe_version_argv);
+    printf(STEP_MARK); fflush(stdout);
+    failed |= reset_and_run(zpack_ffmpeg_cli_main, ffmpeg_version_argv);
+    printf(STEP_MARK); fflush(stdout);
+    failed |= reset_and_run(zpack_ffprobe_cli_main, ffprobe_version_argv);
+    printf(STEP_MARK); fflush(stdout);
+    failed |= reset_and_run(zpack_ffprobe_cli_main, ffprobe_help_argv);
+    printf(STEP_MARK); fflush(stdout);
+    failed |= reset_and_run(zpack_ffmpeg_cli_main, ffmpeg_help_argv);
+    return failed ? 1 : 0;
 }
 EOF
 
@@ -195,9 +233,28 @@ gcc -O2 "$WORK/smoke.c" "$FFMPEG_CLI_LIB" "$WORK/$ARCHIVE" \
   -static-libgcc \
   -o "$WORK/smoke.exe"
 
-"$WORK/smoke.exe" > "$WORK/smoke.out" 2>&1
-grep -q "ffmpeg version" "$WORK/smoke.out" || { echo "✗ 冒烟缺 ffmpeg 横幅" >&2; cat "$WORK/smoke.out" >&2; exit 1; }
-grep -q "ffprobe version" "$WORK/smoke.out" || { echo "✗ 冒烟缺 ffprobe 横幅" >&2; cat "$WORK/smoke.out" >&2; exit 1; }
+"$WORK/smoke.exe" > "$WORK/smoke.raw" 2>&1 || {
+  echo "✗ 冒烟程序退出非 0:" >&2
+  cat "$WORK/smoke.raw" >&2
+  exit 1
+}
+tr -d '\r' < "$WORK/smoke.raw" > "$WORK/smoke.out"
+
+for step in 1 2 3 4 5; do
+  awk -v step="$step" '/^==zpack-smoke-step==$/ { seen += 1; next } seen == step' "$WORK/smoke.out" > "$WORK/step$step.out"
+done
+smoke_fail() { echo "✗ ${1}:" >&2; head -n 12 "$WORK/step${2}.out" >&2; exit 1; }
+
+head -n 1 "$WORK/step1.out" | grep -q '^ffprobe version .*Copyright (c) 2007-' \
+  || smoke_fail "第 1 步 ffprobe -version 横幅或 2007 年份不对" 1
+head -n 1 "$WORK/step2.out" | grep -q '^ffmpeg version .*Copyright (c) 2000-' \
+  || smoke_fail "第 2 步 ffmpeg -version 横幅或 2000 年份不对" 2
+head -n 1 "$WORK/step3.out" | grep -q '^ffprobe version .*Copyright (c) 2007-' \
+  || smoke_fail "第 3 步 ffprobe -version 横幅被先跑的 ffmpeg 带偏" 3
+grep -q 'usage: ffprobe \[OPTIONS\]' "$WORK/step4.out" \
+  || smoke_fail "第 4 步 ffprobe -h 用法文本不对" 4
+grep -q 'usage: ffmpeg \[options\]' "$WORK/step5.out" \
+  || smoke_fail "第 5 步 ffmpeg -h 用法文本不对" 5
 
 cp "$WORK/$ARCHIVE" "$DEST_DIR/$ARCHIVE"
-echo "✓ Windows ffprobe 直调库就绪: $(du -h "$DEST_DIR/$ARCHIVE" | cut -f1)（三条自检全过）"
+echo "✓ Windows ffprobe 直调库就绪: $(du -h "$DEST_DIR/$ARCHIVE" | cut -f1)（私有副本 $(echo $PRIVATE_OBJS | wc -w | tr -d ' ') 个，三条自检全过）"
