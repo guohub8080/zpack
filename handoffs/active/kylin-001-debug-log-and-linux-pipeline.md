@@ -1,6 +1,6 @@
 ---
 id: kylin-001-debug-log-and-linux-pipeline
-status: IN_PROGRESS
+status: READY_FOR_REVIEW
 owner: kylin-worker
 base_commit: eae7471
 platforms_required:
@@ -43,14 +43,14 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：`<待填报>`
+- **交付提交**：`c3d1d78`
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| macos | `<待填报>` | `<sha>` | `rc=?` | PENDING |
-| linux | `ubuntu:20.04 (linux/amd64, glibc 2.31, GLIBCXX_3.4.28)` | `<sha>` | `rc=?` | PENDING |
+| macos | `darwin/arm64`（`exdevai verify rust` + `verify e2e` 451/124/327 + `exdevai check` 6/6） | `c3d1d78` | `rc=0` | PASS |
+| linux | `ubuntu:20.04 (linux/amd64, GLIBC_2.30<=2.31, GLIBCXX_3.4.22<=3.4.28, ldd 零第三方 .so, 7z/FFmpeg/ffprobe/PP-OCRv5/Debug日志/zpack-kylin HTTP+SSE 实测)` | `c3d1d78` | `rc=0` | PASS |
 
-- **写锁自检**：`exdevai scope handoffs/active/kylin-001-debug-log-and-linux-pipeline.md` → `rc=?`
+- **写锁自检**：`exdevai scope handoffs/active/kylin-001-debug-log-and-linux-pipeline.md` → `rc=0`
 - **待裁决 / 阻塞项**：无
-- **建议上游同步的规则或 Spec 变更**：无
+- **建议上游同步的规则或 Spec 变更**：无（Ubuntu 20.04 下 FFmpeg n9.0 需构建期 `nasm 2.16.03` 且 `--pkg-config-flags="--static"` 已固化在 `build_cli/linux/`）
