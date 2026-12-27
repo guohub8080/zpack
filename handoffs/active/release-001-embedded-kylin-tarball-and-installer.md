@@ -46,13 +46,13 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：`2debaf5`
+- **交付提交**：`9a1e3cf`
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| macos | `darwin/arm64`（`exdevai verify rust` 全绿、`sh -n`/`bash -n`/`release.yml` YAML 校验、`install.sh` 5 项本地 HTTP 模拟含 SHA256 篡改拦截全过、`exdevai check` 6/6） | `2debaf5` | `rc=0` | PASS |
-| linux | `ubuntu:20.04 (linux/amd64, GLIBC_2.30<=2.31, SUDO_USER 覆盖安装/光驱提权/免密 xorriso/卸载 E2E 全通, Kylin 0 color-mix CSS 校验通过, sha256sum -c OK)` | `2debaf5` | `rc=0` | PASS |
+| macos | `darwin/arm64`（`exdevai verify rust` 全绿、`sh -n`/`bash -n`/`release.yml` YAML 校验、`install.sh` 5 项本地 HTTP 模拟含 SHA256 篡改拦截全过、`exdevai check` 6/6） | `9a1e3cf` | `rc=0` | PASS |
+| linux | `ubuntu:20.04 (linux/amd64, GLIBC_2.30<=2.31, xorriso 多区段续刻/目录树展开/SMB 解析/流式拖放/深色 CSS/SUDO_USER 覆盖安装 E2E 全通, sha256sum -c OK)` | `9a1e3cf` | `rc=0` | PASS |
 
 - **写锁自检**：`exdevai scope handoffs/active/release-001-embedded-kylin-tarball-and-installer.md` → `rc=0`
 - **待裁决 / 阻塞项**：无
