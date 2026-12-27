@@ -1,0 +1,39 @@
+# 银河麒麟 V10 SP1（x86_64 / Ubuntu 20.04 Focal / glibc 2.31 / GLIBCXX_3.4.28）同源构建镜像
+FROM --platform=linux/amd64 ubuntu:20.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CARGO_HOME=/usr/local/cargo \
+    RUSTUP_HOME=/usr/local/rustup \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    git \
+    libbz2-dev \
+    liblzma-dev \
+    nasm \
+    perl \
+    pkg-config \
+    python3 \
+    yasm \
+    zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+# 安装最新稳定版 Rust（满足工作区 Cargo.toml rust-version = "1.96"）
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --profile minimal --default-toolchain stable \
+ && rustc --version && cargo --version
+
+# Ubuntu 20.04 自带 nasm 2.14.02 无法汇编 FFmpeg n9.0 的 x86inc.asm（ALLOC_STACK 宏语法需 >= 2.15）；
+# 仅替换构建期汇编器为 nasm 2.16.03，产物仍是纯 x86_64 机器码，对目标 glibc 2.31 ABI 零影响
+RUN curl -sSL --retry 3 https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-2.16.03.tar.xz -o /tmp/nasm.tar.xz \
+ && mkdir -p /tmp/nasm-src \
+ && tar -xf /tmp/nasm.tar.xz -C /tmp/nasm-src --strip-components=1 \
+ && cd /tmp/nasm-src && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install \
+ && rm -rf /tmp/nasm.tar.xz /tmp/nasm-src \
+ && nasm -v
+
+WORKDIR /workspace
