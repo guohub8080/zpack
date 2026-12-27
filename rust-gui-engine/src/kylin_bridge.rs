@@ -57,8 +57,17 @@ const MEDIA_MAX_UNRANGED_BYTES: u64 = 16 * 1024 * 1024;
 /// 预览流句柄表容量上限
 const STREAM_HANDLE_CAPACITY: usize = 64;
 
-/// 浏览器窗口关闭后无新连接时的自动退出宽限时长
-const AUTO_EXIT_GRACE_SECS: u64 = 8;
+/// 浏览器窗口关闭后无新连接时的自动退出宽限时长（配合 3 秒心跳，关窗约 8～11 秒内优雅自退）
+const AUTO_EXIT_GRACE_SECS: u64 = 5;
+
+/// SSE 保活心跳周期（秒）：及时感知浏览器应用窗关闭断连
+const SSE_KEEPALIVE_SECS: u64 = 3;
+
+/// 内嵌前端二进制资源包魔数头（与 `rust-gui-engine/build.rs` 保持一致）
+const EMBEDDED_DIST_MAGIC: &[u8; 8] = b"ZPDIST01";
+
+#[cfg(has_embedded_dist)]
+static EMBEDDED_DIST_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_dist.bin"));
 
 /// 问引擎版本时使用的旗标
 const VERSION_FLAG: &str = "--version";
@@ -179,6 +188,8 @@ struct SseMessage {
 struct BridgeState {
     token: String,
     dist_dir: PathBuf,
+    prefer_disk_dist: bool,
+    embedded_assets: HashMap<&'static str, &'static [u8]>,
     exe_dir: PathBuf,
     tasks: Tasks,
     next_id: AtomicU64,
@@ -200,12 +211,16 @@ impl BridgeState {
     fn new(
         token: String,
         dist_dir: PathBuf,
+        prefer_disk_dist: bool,
+        embedded_assets: HashMap<&'static str, &'static [u8]>,
         exe_dir: PathBuf,
         initial_intent: Option<LaunchIntent>,
     ) -> Self {
         Self {
             token,
             dist_dir,
+            prefer_disk_dist,
+            embedded_assets,
             exe_dir,
             tasks: Tasks::new(),
             next_id: AtomicU64::new(1),
@@ -425,6 +440,72 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn parse_embedded_dist_blob(blob: &[u8]) -> HashMap<&str, &[u8]> {
+    let mut table = HashMap::new();
+    if blob.len() < 12 || &blob[..8] != EMBEDDED_DIST_MAGIC {
+        return table;
+    }
+    let count = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]) as usize;
+    let mut offset = 12usize;
+    for _ in 0..count {
+        if offset + 4 > blob.len() {
+            break;
+        }
+        let path_len = u32::from_le_bytes([
+            blob[offset],
+            blob[offset + 1],
+            blob[offset + 2],
+            blob[offset + 3],
+        ]) as usize;
+        offset += 4;
+        if offset + path_len + 16 > blob.len() {
+            break;
+        }
+        let path_slice = &blob[offset..offset + path_len];
+        offset += path_len;
+        let data_offset = u64::from_le_bytes([
+            blob[offset],
+            blob[offset + 1],
+            blob[offset + 2],
+            blob[offset + 3],
+            blob[offset + 4],
+            blob[offset + 5],
+            blob[offset + 6],
+            blob[offset + 7],
+        ]) as usize;
+        offset += 8;
+        let data_len = u64::from_le_bytes([
+            blob[offset],
+            blob[offset + 1],
+            blob[offset + 2],
+            blob[offset + 3],
+            blob[offset + 4],
+            blob[offset + 5],
+            blob[offset + 6],
+            blob[offset + 7],
+        ]) as usize;
+        offset += 8;
+        if let Ok(web_path) = std::str::from_utf8(path_slice)
+            && let Some(end) = data_offset.checked_add(data_len)
+            && end <= blob.len()
+        {
+            table.insert(web_path, &blob[data_offset..end]);
+        }
+    }
+    table
+}
+
+fn load_embedded_dist_assets() -> HashMap<&'static str, &'static [u8]> {
+    #[cfg(has_embedded_dist)]
+    {
+        parse_embedded_dist_blob(EMBEDDED_DIST_BLOB)
+    }
+    #[cfg(not(has_embedded_dist))]
+    {
+        HashMap::new()
+    }
+}
+
 fn resolve_dist_dir(override_dir: Option<&Path>, exe_dir: &Path) -> PathBuf {
     if let Some(dir) = override_dir
         && dir.join("index.html").is_file()
@@ -496,6 +577,11 @@ fn main() {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let dist_dir = resolve_dist_dir(config.dist_override.as_deref(), &exe_dir);
+    let prefer_disk_dist = config
+        .dist_override
+        .as_deref()
+        .is_some_and(|dir| dir.join("index.html").is_file());
+    let embedded_assets = load_embedded_dist_assets();
     let token = generate_session_token();
 
     let listener = match TcpListener::bind(("127.0.0.1", config.port)) {
@@ -511,6 +597,8 @@ fn main() {
     let state = Arc::new(BridgeState::new(
         token,
         dist_dir,
+        prefer_disk_dist,
+        embedded_assets,
         exe_dir,
         config.initial_intent,
     ));
@@ -801,18 +889,53 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<BridgeState>) {
     serve_static_asset(&mut stream, state, &req.path);
 }
 
+fn load_dist_asset(state: &BridgeState, web_path: &str) -> Option<Vec<u8>> {
+    // 1. 若命令行显式传了 `--dist <有效目录>`，优先读取磁盘目录（方便开发期热替）
+    if !state.prefer_disk_dist
+        && let Some(embedded) = state.embedded_assets.get(web_path)
+    {
+        return Some((*embedded).to_vec());
+    }
+    // 2. 磁盘目录读取（带路径穿越防护）
+    if let Ok(root_canon) = state.dist_dir.canonicalize() {
+        let mut candidate = root_canon.clone();
+        for segment in web_path.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                continue;
+            }
+            candidate.push(segment);
+        }
+        if let Ok(canon) = candidate.canonicalize()
+            && canon.starts_with(&root_canon)
+            && canon.is_file()
+            && let Ok(bytes) = fs::read(&canon)
+        {
+            return Some(bytes);
+        }
+    }
+    // 3. 若显式目录缺某文件，仍兜底查内嵌资源
+    state
+        .embedded_assets
+        .get(web_path)
+        .map(|embedded| (*embedded).to_vec())
+}
+
 fn serve_index_html(stream: &mut TcpStream, state: &BridgeState) {
-    let index_path = state.dist_dir.join("index.html");
-    let Ok(html) = fs::read_to_string(&index_path) else {
+    let Some(raw_bytes) = load_dist_asset(state, "index.html") else {
         write_http_response(
             stream,
             "404 Not Found",
             "text/plain; charset=utf-8",
             &[],
-            format!("未找到前端构建产物：{}", index_path.display()).as_bytes(),
+            format!(
+                "未找到前端构建产物（内嵌资源未启用且磁盘目录 {} 不存在 index.html）",
+                state.dist_dir.display()
+            )
+            .as_bytes(),
         );
         return;
     };
+    let html = String::from_utf8_lossy(&raw_bytes);
     let inject = format!(
         "<script>window.__ZPACK_KYLIN_TOKEN__={};</script>",
         serde_json::to_string(&state.token).unwrap_or_else(|_| "\"\"".to_owned())
@@ -835,30 +958,11 @@ fn serve_static_asset(stream: &mut TcpStream, state: &BridgeState, req_path: &st
         write_http_response(stream, "404 Not Found", "text/plain", &[], b"Not Found");
         return;
     }
-    let Ok(root_canon) = state.dist_dir.canonicalize() else {
-        write_http_response(stream, "404 Not Found", "text/plain", &[], b"Dist Missing");
-        return;
-    };
-    let mut candidate = root_canon.clone();
-    for segment in trimmed.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            continue;
-        }
-        candidate.push(segment);
-    }
-    let Ok(canon) = candidate.canonicalize() else {
+    let Some(bytes) = load_dist_asset(state, trimmed) else {
         write_http_response(stream, "404 Not Found", "text/plain", &[], b"Not Found");
         return;
     };
-    if !canon.starts_with(&root_canon) || !canon.is_file() {
-        write_http_response(stream, "403 Forbidden", "text/plain", &[], b"Forbidden");
-        return;
-    }
-    let Ok(bytes) = fs::read(&canon) else {
-        write_http_response(stream, "500 Internal Server Error", "text/plain", &[], b"Read Failed");
-        return;
-    };
-    let mime = static_mime_type(&canon);
+    let mime = static_mime_type(Path::new(trimmed));
     write_http_response(stream, "200 OK", mime, &[], &bytes);
 }
 
@@ -904,7 +1008,7 @@ fn handle_sse_stream(mut stream: TcpStream, state: Arc<BridgeState>) {
     state.sse_client_count.fetch_add(1, Ordering::SeqCst);
 
     loop {
-        match receiver.recv_timeout(Duration::from_secs(15)) {
+        match receiver.recv_timeout(Duration::from_secs(SSE_KEEPALIVE_SECS)) {
             Ok(msg) => {
                 let frame = format!("event: {}\ndata: {}\n\n", msg.event_name, msg.data_json);
                 if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
@@ -2564,5 +2668,37 @@ mod tests {
         let intent = cfg.initial_intent.expect("应解析出启动意图");
         assert_eq!(intent.page_id.as_deref(), Some("pdf-edit"));
         assert_eq!(intent.paths, vec!["/home/kylin/a.pdf".to_owned()]);
+    }
+
+    #[test]
+    fn embedded_dist_blob_roundtrips_paths_and_bytes() {
+        let path_a = b"index.html";
+        let body_a = b"<html><head></head><body>ok</body></html>";
+        let path_b = b"assets/app.js";
+        let body_b = b"console.log('zpack');";
+
+        let header_len = 12 + (4 + path_a.len() + 16) + (4 + path_b.len() + 16);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(EMBEDDED_DIST_MAGIC);
+        blob.extend_from_slice(&2u32.to_le_bytes());
+
+        blob.extend_from_slice(&(path_a.len() as u32).to_le_bytes());
+        blob.extend_from_slice(path_a);
+        blob.extend_from_slice(&(header_len as u64).to_le_bytes());
+        blob.extend_from_slice(&(body_a.len() as u64).to_le_bytes());
+
+        let offset_b = header_len + body_a.len();
+        blob.extend_from_slice(&(path_b.len() as u32).to_le_bytes());
+        blob.extend_from_slice(path_b);
+        blob.extend_from_slice(&(offset_b as u64).to_le_bytes());
+        blob.extend_from_slice(&(body_b.len() as u64).to_le_bytes());
+
+        blob.extend_from_slice(body_a);
+        blob.extend_from_slice(body_b);
+
+        let parsed = parse_embedded_dist_blob(&blob);
+        assert_eq!(parsed.get("index.html").copied(), Some(&body_a[..]));
+        assert_eq!(parsed.get("assets/app.js").copied(), Some(&body_b[..]));
+        assert_eq!(parsed.len(), 2);
     }
 }
