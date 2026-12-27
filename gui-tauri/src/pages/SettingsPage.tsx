@@ -383,7 +383,7 @@ export function SettingsPage() {
           </Button>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="mt-4 flex flex-wrap items-center gap-2">
           <SegmentedControl<"all" | CreditStackKey>
             ariaLabel="开源依赖技术栈筛选"
             value={creditFilter}
@@ -395,9 +395,6 @@ export function SettingsPage() {
               { value: "native", label: `内置引擎与模型 (${creditCounts.native})` },
             ]}
           />
-          <span className="text-[11.5px] text-[var(--muted-foreground)]">
-            点击条目可在浏览器中访问对应开源主页
-          </span>
         </div>
 
         <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -409,14 +406,12 @@ export function SettingsPage() {
                   ? "TypeScript"
                   : "原生 / 模型";
             return (
-              <button
+              <div
                 key={`${credit.stack}:${credit.name}`}
-                type="button"
-                onClick={() => void handleOpenCreditUrl(credit.url)}
-                className="group flex cursor-pointer flex-col items-start rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3.5 py-2.5 text-left transition-colors hover:border-[var(--primary)]/60 hover:bg-[color-mix(in_srgb,var(--primary)_4%,var(--bg))]"
+                className="flex flex-col items-start rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3.5 py-2.5 text-left"
               >
                 <div className="flex w-full items-center justify-between gap-2">
-                  <span className="truncate text-[12.5px] font-semibold text-[var(--foreground)] group-hover:text-[var(--primary)]">
+                  <span className="truncate text-[12.5px] font-semibold text-[var(--foreground)]">
                     {credit.name}
                   </span>
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -428,7 +423,6 @@ export function SettingsPage() {
                     <span className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">
                       {credit.license}
                     </span>
-                    <ExternalLink className="h-3 w-3 text-[var(--muted-foreground)]/60 transition-colors group-hover:text-[var(--primary)]" />
                   </div>
                 </div>
                 {credit.packages && (
@@ -439,7 +433,7 @@ export function SettingsPage() {
                 <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--muted-foreground)]">
                   {credit.role}
                 </p>
-              </button>
+              </div>
             );
           })}
         </div>

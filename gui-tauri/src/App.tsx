@@ -13,6 +13,7 @@ import {
 } from "@/context/AppContext";
 import {
   dispatchScopedNativeDrop,
+  isKylinBridgeRuntime,
   subscribeLaunchIntent,
   subscribeNativeDrop,
   takePendingLaunchIntent,
@@ -530,7 +531,7 @@ function AppShell() {
   ]);
 
   const dropPrompt = dropTargetPrompt(activePage);
-  const showRightWindowControls = engineInfo?.os !== "macos";
+  const showRightWindowControls = engineInfo?.os !== "macos" && !isKylinBridgeRuntime();
 
   const renderPage = () => {
     switch (activePage) {

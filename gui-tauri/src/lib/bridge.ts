@@ -1,4 +1,4 @@
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -116,8 +116,108 @@ export function dispatchScopedNativeDrop(event: NativeDropEvent): boolean {
   return true;
 }
 
-export function isTauriRuntime(): boolean {
+interface KylinWindowGlobal extends Window {
+  __ZPACK_KYLIN_TOKEN__?: string;
+}
+
+function getKylinBridgeToken(): string | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  const token = (window as KylinWindowGlobal).__ZPACK_KYLIN_TOKEN__;
+  return typeof token === "string" && token.length > 0 ? token : null;
+}
+
+function isTauriWebview(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** 是否运行在银河麒麟本地回环桌面桥接模式（`zpack-kylin` + 系统浏览器 `--app=` 独立窗） */
+export function isKylinBridgeRuntime(): boolean {
+  return !isTauriWebview() && getKylinBridgeToken() !== null;
+}
+
+/** 是否连接了本地原生后端（Tauri 2 桌面壳或 Kylin 本地桥接服务） */
+export function isTauriRuntime(): boolean {
+  return isTauriWebview() || isKylinBridgeRuntime();
+}
+
+const BINARY_RESPONSE_COMMANDS = new Set(["read_image_preview_bytes", "read_pdf_range"]);
+
+async function invoke<T>(
+  command: string,
+  args?: Record<string, unknown> | Uint8Array,
+  options?: { headers?: Record<string, string> },
+): Promise<T> {
+  if (isTauriWebview()) {
+    return tauriInvoke<T>(
+      command,
+      args,
+      options?.headers ? { headers: options.headers } : undefined,
+    );
+  }
+  const token = getKylinBridgeToken();
+  if (!token) {
+    throw new Error("当前未连接到本地 zpack 后端");
+  }
+  const headers: Record<string, string> = {
+    "X-Zpack-Token": token,
+    ...(options?.headers ?? {}),
+  };
+  let body: BodyInit;
+  if (args instanceof Uint8Array) {
+    headers["Content-Type"] = "application/octet-stream";
+    const copy = new Uint8Array(args.byteLength);
+    copy.set(args);
+    body = copy.buffer;
+  } else {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(args ?? {});
+  }
+  const response = await fetch(`/api/invoke/${encodeURIComponent(command)}`, {
+    method: "POST",
+    headers,
+    body,
+  });
+  if (!response.ok) {
+    let message = `后端调用 ${command} 失败（HTTP ${response.status}）`;
+    try {
+      const parsed = (await response.json()) as { error?: string };
+      if (typeof parsed.error === "string" && parsed.error.trim().length > 0) {
+        message = parsed.error;
+      }
+    } catch {
+      // 保留默认错误文案
+    }
+    throw new Error(message);
+  }
+  if (BINARY_RESPONSE_COMMANDS.has(command)) {
+    return (await response.arrayBuffer()) as unknown as T;
+  }
+  return (await response.json()) as T;
+}
+
+let sharedKylinEventSource: EventSource | null = null;
+let sharedKylinSubscriberCount = 0;
+
+function acquireKylinEventSource(): EventSource | null {
+  const token = getKylinBridgeToken();
+  if (!token || typeof EventSource === "undefined") {
+    return null;
+  }
+  if (!sharedKylinEventSource) {
+    sharedKylinEventSource = new EventSource(`/api/events?token=${encodeURIComponent(token)}`);
+  }
+  sharedKylinSubscriberCount += 1;
+  return sharedKylinEventSource;
+}
+
+function releaseKylinEventSource(): void {
+  sharedKylinSubscriberCount = Math.max(0, sharedKylinSubscriberCount - 1);
+  if (sharedKylinSubscriberCount === 0 && sharedKylinEventSource) {
+    sharedKylinEventSource.close();
+    sharedKylinEventSource = null;
+  }
 }
 
 export async function fetchEngineInfo(): Promise<EngineInfo> {
@@ -638,9 +738,14 @@ export async function openMediaStreamUrl(path: string): Promise<MediaStreamSessi
     return null;
   }
   const info = await invoke<{ handle: string; size: number }>("open_media_stream", { path });
+  const kylinToken = getKylinBridgeToken();
+  const url =
+    !isTauriWebview() && kylinToken
+      ? `/api/media/${encodeURIComponent(info.handle)}?token=${encodeURIComponent(kylinToken)}`
+      : convertFileSrc(info.handle, "zmedia");
   return {
     handle: info.handle,
-    url: convertFileSrc(info.handle, "zmedia"),
+    url,
     size: info.size,
   };
 }
@@ -1160,12 +1265,27 @@ export async function takePendingLaunchIntent(): Promise<LaunchIntentPayload | n
 export async function subscribeLaunchIntent(
   handler: (intent: LaunchIntentPayload) => void,
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
+  if (isTauriWebview()) {
+    return listen<LaunchIntentPayload>("zpack://launch-intent", (event) => {
+      handler(event.payload);
+    });
+  }
+  const source = acquireKylinEventSource();
+  if (!source) {
     return () => {};
   }
-  return listen<LaunchIntentPayload>("zpack://launch-intent", (event) => {
-    handler(event.payload);
-  });
+  const listener = (event: MessageEvent) => {
+    try {
+      handler(JSON.parse(String(event.data)) as LaunchIntentPayload);
+    } catch {
+      // 忽略畸形事件
+    }
+  };
+  source.addEventListener("zpack-launch", listener as EventListener);
+  return () => {
+    source.removeEventListener("zpack-launch", listener as EventListener);
+    releaseKylinEventSource();
+  };
 }
 
 interface RawSuggestAction {
@@ -1259,15 +1379,31 @@ export async function pickSaveFile(options: {
   defaultPath?: string;
   filters?: FileDialogFilter[];
 }): Promise<string | null> {
-  if (!isTauriRuntime()) {
+  if (isTauriWebview()) {
+    const picked = await saveDialog({
+      title: options.title,
+      defaultPath: options.defaultPath,
+      filters: options.filters,
+    });
+    return typeof picked === "string" && picked.trim().length > 0 ? picked : null;
+  }
+  const token = getKylinBridgeToken();
+  if (!token) {
     return null;
   }
-  const picked = await saveDialog({
-    title: options.title,
-    defaultPath: options.defaultPath,
-    filters: options.filters,
+  const response = await fetch("/api/dialog/save", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Zpack-Token": token,
+    },
+    body: JSON.stringify(options),
   });
-  return typeof picked === "string" && picked.trim().length > 0 ? picked : null;
+  if (!response.ok) {
+    return null;
+  }
+  const parsed = (await response.json()) as { path?: string | null };
+  return typeof parsed.path === "string" && parsed.path.trim().length > 0 ? parsed.path : null;
 }
 
 export async function pickFiles(options: {
@@ -1276,44 +1412,60 @@ export async function pickFiles(options: {
   directory?: boolean;
   filters?: FileDialogFilter[];
 }): Promise<string[]> {
-  if (!isTauriRuntime()) {
+  if (isTauriWebview()) {
+    const picked = await openDialog({
+      title: options.title,
+      multiple: options.multiple ?? false,
+      directory: options.directory ?? false,
+      filters: options.filters,
+    });
+    if (!picked) {
+      return [];
+    }
+    return Array.isArray(picked) ? picked : [picked];
+  }
+  const token = getKylinBridgeToken();
+  if (!token) {
     return [];
   }
-  const picked = await openDialog({
-    title: options.title,
-    multiple: options.multiple ?? false,
-    directory: options.directory ?? false,
-    filters: options.filters,
+  const response = await fetch("/api/dialog/open", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Zpack-Token": token,
+    },
+    body: JSON.stringify(options),
   });
-  if (!picked) {
+  if (!response.ok) {
     return [];
   }
-  return Array.isArray(picked) ? picked : [picked];
+  const parsed = (await response.json()) as { paths?: string[] };
+  return Array.isArray(parsed.paths) ? parsed.paths : [];
 }
 
 export async function minimizeWindow(): Promise<void> {
-  if (!isTauriRuntime()) {
+  if (!isTauriWebview()) {
     return;
   }
   await getCurrentWindow().minimize();
 }
 
 export async function toggleMaximizeWindow(): Promise<void> {
-  if (!isTauriRuntime()) {
+  if (!isTauriWebview()) {
     return;
   }
   await getCurrentWindow().toggleMaximize();
 }
 
 export async function closeWindow(): Promise<void> {
-  if (!isTauriRuntime()) {
+  if (!isTauriWebview()) {
     return;
   }
   await getCurrentWindow().close();
 }
 
 export async function isWindowMaximized(): Promise<boolean> {
-  if (!isTauriRuntime()) {
+  if (!isTauriWebview()) {
     return false;
   }
   try {
@@ -1326,7 +1478,7 @@ export async function isWindowMaximized(): Promise<boolean> {
 export async function subscribeWindowMaximized(
   handler: (maximized: boolean) => void,
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
+  if (!isTauriWebview()) {
     return () => {};
   }
   const appWindow = getCurrentWindow();
@@ -1339,7 +1491,7 @@ export async function subscribeWindowMaximized(
 }
 
 export async function applyWebviewZoom(factor: number): Promise<void> {
-  if (isTauriRuntime()) {
+  if (isTauriWebview()) {
     try {
       await getCurrentWebview().setZoom(factor);
       return;
@@ -1353,12 +1505,27 @@ export async function applyWebviewZoom(factor: number): Promise<void> {
 export async function subscribeTaskEvents(
   handler: (payload: TaskEventPayload) => void,
 ): Promise<UnlistenFn> {
-  if (!isTauriRuntime()) {
+  if (isTauriWebview()) {
+    return listen<TaskEventPayload>("zpack://task-event", (event) => {
+      handler(event.payload);
+    });
+  }
+  const source = acquireKylinEventSource();
+  if (!source) {
     return () => {};
   }
-  return listen<TaskEventPayload>("zpack://task-event", (event) => {
-    handler(event.payload);
-  });
+  const listener = (event: MessageEvent) => {
+    try {
+      handler(JSON.parse(String(event.data)) as TaskEventPayload);
+    } catch {
+      // 忽略畸形事件
+    }
+  };
+  source.addEventListener("zpack-task", listener as EventListener);
+  return () => {
+    source.removeEventListener("zpack-task", listener as EventListener);
+    releaseKylinEventSource();
+  };
 }
 
 function isValidSmbOrCifsUrl(candidate: string): boolean {
@@ -1428,7 +1595,7 @@ export async function subscribeNativeDrop(
     }
   };
 
-  if (!isTauriRuntime()) {
+  if (!isTauriWebview()) {
     return detachHtmlDrop;
   }
 

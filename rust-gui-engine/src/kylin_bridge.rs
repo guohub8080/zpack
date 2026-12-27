@@ -1,0 +1,2568 @@
+//! zpack Kylin 版纯 Rust 本地回环桌面桥接服务（零 Tauri / 零 WebKitGTK / 零第三方网络库）。
+//!
+//! 专为银河麒麟 V10 SP1（Ubuntu 20.04 / glibc 2.31 / 无 webkit2gtk-4.1 / 预装奇安信可信浏览器与 PyQt5）设计：
+//! - 直接复用 `zpack-gui-engine` 的全部引擎桥、路径推导、校验、元数据、波形、字体与 GIF 管线；
+//! - 仅监听 `127.0.0.1:<随机端口>` + 启动期一次性随机令牌，托管现成 `gui-tauri/dist` 全部 50+ 工具页；
+//! - 经 SSE（`/api/events`）实时推送任务进度与日志，经 HTTP 206 Range（`/api/media/<id>`）流式播放音视频；
+//! - 文件/目录/保存对话框调用同级 `kylin_dialog.py`（Python 3.8 + 系统预装 PyQt5，搜狗/fcitx 中文与 GVFS SMB 零障碍）；
+//! - 浏览器窗口全部关闭且无运行中任务后，8 秒优雅自退不留僵尸进程。
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use zpack_gui_engine::disc::{self, DiscExistingSummary};
+use zpack_gui_engine::engine::{Event, Reply, Tasks};
+use zpack_gui_engine::filemeta::{self, FileMetaApplyPlan, FileMetaUndoSnapshot};
+use zpack_gui_engine::fonts;
+use zpack_gui_engine::gifpipe::{GifEncodeFinishReport, GifEncodeSession};
+use zpack_gui_engine::paths::{
+    self, PathInfo, desktop_dir, file_name, is_volume_root, normalize_input_path, numbered_path,
+    parent_dir, remove_partial_task_outputs, trim_trailing_separator,
+};
+use zpack_gui_engine::validate;
+use zpack_gui_engine::waveform;
+
+/// 单次 HTTP 请求体上限（64 MiB，满足 GIF 帧块与二维码高清 PNG 导出）
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// 浏览器原生图片预览字节上限（24 MiB）
+const IMAGE_PREVIEW_MAX_BYTES: u64 = 24 * 1024 * 1024;
+
+/// 单次 PDF Range 读取上限（4 MiB）
+const PDF_MAX_RANGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 开放式 Range 单次分块大小（2 MiB）
+const MEDIA_OPEN_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+/// 显式区间 Range 单次上限（8 MiB）
+const MEDIA_MAX_EXPLICIT_RANGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 未带 Range 头时的直返上限（16 MiB）
+const MEDIA_MAX_UNRANGED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 预览流句柄表容量上限
+const STREAM_HANDLE_CAPACITY: usize = 64;
+
+/// 浏览器窗口关闭后无新连接时的自动退出宽限时长
+const AUTO_EXIT_GRACE_SECS: u64 = 8;
+
+/// 问引擎版本时使用的旗标
+const VERSION_FLAG: &str = "--version";
+
+/// 分卷首卷后缀
+const FIRST_VOLUME_SUFFIX: &str = ".001";
+
+/// 新建图片缺省文件名
+const DEFAULT_BLANK_IMAGE_NAME: &str = "空白图.png";
+
+/// 密钥对缺省文件名前缀
+const DEFAULT_KEYPAIR_PREFIX: &str = "keypair";
+
+/// RSA 私钥后缀
+const PRIVATE_KEY_SUFFIX: &str = "_private.pem";
+
+/// RSA 公钥后缀
+const PUBLIC_KEY_SUFFIX: &str = "_public.pem";
+
+/// 加密产物后缀
+const CIPHER_ENCRYPTED_SUFFIX: &str = ".enc";
+
+/// 解密产物兜底后缀
+const CIPHER_DECRYPTED_SUFFIX: &str = ".dec";
+
+/// Base64 编码产物后缀
+const BASE64_ENCODED_SUFFIX: &str = ".b64.txt";
+
+/// Base64 解码兜底后缀
+const BASE64_DECODED_SUFFIX: &str = ".bin";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EngineInfo {
+    path: Option<String>,
+    version: Option<String>,
+    error: Option<String>,
+    os: String,
+    arch: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskEventPayload {
+    task_id: String,
+    kind: &'static str,
+    time: Option<String>,
+    message: Option<String>,
+    percent: Option<f64>,
+    detail: Option<String>,
+    reply: Option<Reply>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartTaskRequest {
+    args: Vec<String>,
+    working_dir: Option<String>,
+    stdin_text: Option<String>,
+    partial_archive: Option<String>,
+    cleanup_files: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartTaskPipelineRequest {
+    steps: Vec<Vec<String>>,
+    working_dir: Option<String>,
+    partial_output: Option<String>,
+    cleanup_files: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchIntent {
+    #[serde(default)]
+    page_id: Option<String>,
+    #[serde(default)]
+    hash_mode: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct KeypairPlan {
+    prefix: String,
+    public_path: String,
+    private_path: String,
+    conflict_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipboardImageResult {
+    path: String,
+    size: u64,
+    is_temp: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PdfStreamInfo {
+    handle: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct MediaStreamInfo {
+    handle: String,
+    size: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SseMessage {
+    event_name: &'static str,
+    data_json: String,
+}
+
+struct BridgeState {
+    token: String,
+    dist_dir: PathBuf,
+    exe_dir: PathBuf,
+    tasks: Tasks,
+    next_id: AtomicU64,
+    active_task_count: AtomicUsize,
+    sse_client_count: AtomicUsize,
+    ever_had_sse_client: AtomicBool,
+    last_sse_disconnect: Mutex<Option<Instant>>,
+    sse_subscribers: Mutex<Vec<Sender<SseMessage>>>,
+    pdf_streams: Mutex<HashMap<String, (u64, PathBuf)>>,
+    media_streams: Mutex<HashMap<String, (u64, PathBuf)>>,
+    pipeline_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    gif_sessions: Mutex<HashMap<String, Arc<Mutex<Option<GifEncodeSession>>>>>,
+    clipboard_temp_files: Mutex<Vec<PathBuf>>,
+    pending_launch_intent: Mutex<Option<LaunchIntent>>,
+    shutdown: AtomicBool,
+}
+
+impl BridgeState {
+    fn new(
+        token: String,
+        dist_dir: PathBuf,
+        exe_dir: PathBuf,
+        initial_intent: Option<LaunchIntent>,
+    ) -> Self {
+        Self {
+            token,
+            dist_dir,
+            exe_dir,
+            tasks: Tasks::new(),
+            next_id: AtomicU64::new(1),
+            active_task_count: AtomicUsize::new(0),
+            sse_client_count: AtomicUsize::new(0),
+            ever_had_sse_client: AtomicBool::new(false),
+            last_sse_disconnect: Mutex::new(None),
+            sse_subscribers: Mutex::new(Vec::new()),
+            pdf_streams: Mutex::new(HashMap::new()),
+            media_streams: Mutex::new(HashMap::new()),
+            pipeline_cancels: Mutex::new(HashMap::new()),
+            gif_sessions: Mutex::new(HashMap::new()),
+            clipboard_temp_files: Mutex::new(Vec::new()),
+            pending_launch_intent: Mutex::new(initial_intent),
+            shutdown: AtomicBool::new(false),
+        }
+    }
+
+    fn alloc_id(&self, prefix: &str) -> String {
+        let serial = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("{prefix}{serial}")
+    }
+
+    fn broadcast_sse(&self, event_name: &'static str, data_json: String) {
+        let message = SseMessage {
+            event_name,
+            data_json,
+        };
+        let mut subscribers = self
+            .sse_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subscribers.retain(|sender| sender.send(message.clone()).is_ok());
+    }
+
+    fn emit_task_event(&self, payload: &TaskEventPayload) {
+        if let Ok(json_text) = serde_json::to_string(payload) {
+            self.broadcast_sse("zpack-task", json_text);
+        }
+    }
+
+    fn cleanup_all(&self) {
+        let gif_slots: Vec<Arc<Mutex<Option<GifEncodeSession>>>> = {
+            let mut table = self
+                .gif_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.drain().map(|(_, slot)| slot).collect()
+        };
+        for slot in gif_slots {
+            if let Some(session) = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                session.abort();
+            }
+        }
+        let clip_files: Vec<PathBuf> = {
+            let mut table = self
+                .clipboard_temp_files
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *table)
+        };
+        for clip_path in clip_files {
+            let _ = fs::remove_file(clip_path);
+        }
+        let cancels: Vec<Arc<AtomicBool>> = {
+            let table = self
+                .pipeline_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.values().cloned().collect()
+        };
+        for flag in cancels {
+            flag.store(true, Ordering::SeqCst);
+        }
+        self.tasks.cancel_all();
+    }
+}
+
+struct CliConfig {
+    port: u16,
+    dist_override: Option<PathBuf>,
+    open_browser: bool,
+    auto_exit: bool,
+    initial_intent: Option<LaunchIntent>,
+}
+
+fn parse_cli_config(raw_args: &[String]) -> CliConfig {
+    let mut port: u16 = 0;
+    let mut dist_override: Option<PathBuf> = None;
+    let mut open_browser = false;
+    let mut auto_exit = true;
+    let mut page_id: Option<String> = None;
+    let mut hash_mode: Option<String> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
+    let mut idx = 0;
+
+    while idx < raw_args.len() {
+        let token = raw_args[idx].as_str();
+        if !after_double_dash {
+            match token {
+                "--" => {
+                    after_double_dash = true;
+                    idx += 1;
+                    continue;
+                }
+                "--open" => {
+                    open_browser = true;
+                    idx += 1;
+                    continue;
+                }
+                "--no-auto-exit" => {
+                    auto_exit = false;
+                    idx += 1;
+                    continue;
+                }
+                "--port" => {
+                    if let Some(next_val) = raw_args.get(idx + 1)
+                        && let Ok(parsed) = next_val.parse::<u16>()
+                    {
+                        port = parsed;
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                "--dist" => {
+                    if let Some(next_val) = raw_args.get(idx + 1) {
+                        dist_override = Some(PathBuf::from(next_val));
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                "--page" => {
+                    if let Some(next_val) = raw_args.get(idx + 1)
+                        && !next_val.trim().is_empty()
+                    {
+                        page_id = Some(next_val.trim().to_owned());
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                "--hash-mode" => {
+                    if let Some(next_val) = raw_args.get(idx + 1)
+                        && !next_val.trim().is_empty()
+                    {
+                        hash_mode = Some(next_val.trim().to_owned());
+                        idx += 2;
+                        continue;
+                    }
+                    idx += 1;
+                    continue;
+                }
+                _ if token.starts_with('-') => {
+                    idx += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let normalized = normalize_input_path(token)
+            .unwrap_or_else(|_| trim_trailing_separator(token).to_owned());
+        if !normalized.is_empty() {
+            paths.push(normalized);
+        }
+        idx += 1;
+    }
+
+    let initial_intent = if page_id.is_some() || !paths.is_empty() {
+        Some(LaunchIntent {
+            page_id,
+            hash_mode,
+            paths,
+        })
+    } else {
+        None
+    };
+
+    CliConfig {
+        port,
+        dist_override,
+        open_browser,
+        auto_exit,
+        initial_intent,
+    }
+}
+
+fn generate_session_token() -> String {
+    let mut raw = [0u8; 24];
+    if let Ok(mut urandom) = File::open("/dev/urandom")
+        && urandom.read_exact(&mut raw).is_ok()
+    {
+        return hex_encode(&raw);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let pid = u128::from(std::process::id());
+    format!("{:032x}{:016x}", nanos ^ (pid << 64), pid.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn resolve_dist_dir(override_dir: Option<&Path>, exe_dir: &Path) -> PathBuf {
+    if let Some(dir) = override_dir
+        && dir.join("index.html").is_file()
+    {
+        return dir.to_path_buf();
+    }
+    let beside = exe_dir.join("dist");
+    if beside.join("index.html").is_file() {
+        return beside;
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for candidate in [cwd.join("dist"), cwd.join("gui-tauri").join("dist")] {
+            if candidate.join("index.html").is_file() {
+                return candidate;
+            }
+        }
+    }
+    beside
+}
+
+fn launch_kylin_browser(url: &str) {
+    // 优先麒麟预装奇安信可信浏览器独立应用窗口模式（无地址栏、原生 UKUI 标题栏、100% 搜狗/fcitx 中文输入）
+    let app_arg = format!("--app={url}");
+    let chromium_candidates = [
+        "qaxbrowser-safe",
+        "qaxbrowser",
+        "chromium-browser",
+        "chromium",
+        "google-chrome",
+        "microsoft-edge",
+    ];
+    for candidate in chromium_candidates {
+        if Command::new(candidate)
+            .arg(&app_arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/open").arg(url).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+    }
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if raw_args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!(
+            "zpack-kylin — 银河麒麟 V10 SP1 本地回环桌面桥接服务\n\n用法:\n  zpack-kylin [--port N] [--dist 目录] [--open] [--no-auto-exit] [--page 页面ID] [-- 路径...]"
+        );
+        return;
+    }
+
+    let config = parse_cli_config(&raw_args);
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dist_dir = resolve_dist_dir(config.dist_override.as_deref(), &exe_dir);
+    let token = generate_session_token();
+
+    let listener = match TcpListener::bind(("127.0.0.1", config.port)) {
+        Ok(bound) => bound,
+        Err(err) => {
+            eprintln!("✗ zpack-kylin 无法监听 127.0.0.1:{}: {err}", config.port);
+            std::process::exit(1);
+        }
+    };
+    let actual_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(config.port);
+    let url = format!("http://127.0.0.1:{actual_port}/?token={token}");
+
+    let state = Arc::new(BridgeState::new(
+        token,
+        dist_dir,
+        exe_dir,
+        config.initial_intent,
+    ));
+
+    println!("ZPACK_KYLIN_URL={url}");
+    let _ = std::io::stdout().flush();
+
+    if config.open_browser {
+        launch_kylin_browser(&url);
+    }
+
+    if config.auto_exit {
+        let monitor_state = Arc::clone(&state);
+        thread::spawn(move || {
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                if monitor_state.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !monitor_state.ever_had_sse_client.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if monitor_state.sse_client_count.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                if monitor_state.active_task_count.load(Ordering::SeqCst) > 0 {
+                    continue;
+                }
+                let expired = monitor_state
+                    .last_sse_disconnect
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_some_and(|when| when.elapsed() >= Duration::from_secs(AUTO_EXIT_GRACE_SECS));
+                if expired {
+                    monitor_state.shutdown.store(true, Ordering::SeqCst);
+                    monitor_state.cleanup_all();
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
+
+    for stream_result in listener.incoming() {
+        if state.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(stream) = stream_result else {
+            continue;
+        };
+        let conn_state = Arc::clone(&state);
+        thread::spawn(move || {
+            handle_connection(stream, &conn_state);
+        });
+    }
+    state.cleanup_all();
+}
+
+// ── 轻量纯标准库 HTTP/1.1 解析与路由 ──
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &TcpStream) -> Result<HttpRequest, String> {
+    let mut reader = BufReader::new(stream);
+    let mut request_line = String::new();
+    let line_bytes = reader
+        .read_line(&mut request_line)
+        .map_err(|err| format!("读取请求行失败：{err}"))?;
+    if line_bytes == 0 {
+        return Err("连接已关闭".to_owned());
+    }
+    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
+    let raw_target = parts.next().unwrap_or("/");
+    let (raw_path, raw_query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (raw_target, None),
+    };
+    let path = percent_decode(raw_path);
+    let query = raw_query.map(parse_query_string).unwrap_or_default();
+
+    let mut headers = HashMap::new();
+    loop {
+        let mut header_line = String::new();
+        let read_len = reader
+            .read_line(&mut header_line)
+            .map_err(|err| format!("读取请求头失败：{err}"))?;
+        if read_len == 0 {
+            break;
+        }
+        let trimmed = header_line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|val| val.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_length > MAX_REQUEST_BODY_BYTES {
+        return Err("请求体超过 64 MiB 上限".to_owned());
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader
+            .read_exact(&mut body)
+            .map_err(|err| format!("读取请求体失败：{err}"))?;
+    }
+
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn parse_query_string(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        match pair.split_once('=') {
+            Some((key, value)) => {
+                map.insert(percent_decode(key), percent_decode(value));
+            }
+            None => {
+                map.insert(percent_decode(pair), String::new());
+            }
+        }
+    }
+    map
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+            {
+                out.push((high << 4) | low);
+                idx += 3;
+                continue;
+            }
+        } else if bytes[idx] == b'+' {
+            out.push(b' ');
+            idx += 1;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_authorized(req: &HttpRequest, expected_token: &str) -> bool {
+    if let Some(header_token) = req.headers.get("x-zpack-token")
+        && header_token == expected_token
+    {
+        return true;
+    }
+    req.query
+        .get("token")
+        .is_some_and(|query_token| query_token == expected_token)
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &[(&str, String)],
+    body: &[u8],
+) {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+    let _ = stream.flush();
+}
+
+fn write_json_ok(stream: &mut TcpStream, value: &impl Serialize) {
+    match serde_json::to_vec(value) {
+        Ok(bytes) => write_http_response(stream, "200 OK", "application/json; charset=utf-8", &[], &bytes),
+        Err(err) => write_json_error(stream, "500 Internal Server Error", &format!("JSON 序列化失败：{err}")),
+    }
+}
+
+fn write_json_error(stream: &mut TcpStream, status: &str, message: &str) {
+    let body = serde_json::to_vec(&json!({ "error": message })).unwrap_or_default();
+    write_http_response(stream, status, "application/json; charset=utf-8", &[], &body);
+}
+
+fn handle_connection(mut stream: TcpStream, state: &Arc<BridgeState>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let req = match read_http_request(&stream) {
+        Ok(parsed) => parsed,
+        Err(_) => return,
+    };
+    let _ = stream.set_read_timeout(None);
+
+    if req.method == "OPTIONS" {
+        write_http_response(&mut stream, "204 No Content", "text/plain", &[], &[]);
+        return;
+    }
+
+    if req.path == "/api/events" {
+        if !is_authorized(&req, &state.token) {
+            write_json_error(&mut stream, "403 Forbidden", "会话令牌无效");
+            return;
+        }
+        handle_sse_stream(stream, Arc::clone(state));
+        return;
+    }
+
+    if let Some(handle) = req.path.strip_prefix("/api/media/") {
+        if !is_authorized(&req, &state.token) {
+            write_json_error(&mut stream, "403 Forbidden", "会话令牌无效");
+            return;
+        }
+        handle_media_range(&mut stream, &req, state, handle);
+        return;
+    }
+
+    if req.path == "/api/dialog/open" || req.path == "/api/dialog/save" {
+        if !is_authorized(&req, &state.token) {
+            write_json_error(&mut stream, "403 Forbidden", "会话令牌无效");
+            return;
+        }
+        handle_native_dialog(&mut stream, &req, state);
+        return;
+    }
+
+    if let Some(command_name) = req.path.strip_prefix("/api/invoke/") {
+        if !is_authorized(&req, &state.token) {
+            write_json_error(&mut stream, "403 Forbidden", "会话令牌无效");
+            return;
+        }
+        handle_invoke(&mut stream, &req, state, command_name);
+        return;
+    }
+
+    // 静态前端资源（`/` 必须校验启动令牌并注入 `window.__ZPACK_KYLIN_TOKEN__`）
+    if req.path == "/" || req.path == "/index.html" {
+        if !is_authorized(&req, &state.token) {
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain; charset=utf-8",
+                &[],
+                "请通过 zpack 桌面图标或 start-zpack.sh 启动应用".as_bytes(),
+            );
+            return;
+        }
+        serve_index_html(&mut stream, state);
+        return;
+    }
+
+    serve_static_asset(&mut stream, state, &req.path);
+}
+
+fn serve_index_html(stream: &mut TcpStream, state: &BridgeState) {
+    let index_path = state.dist_dir.join("index.html");
+    let Ok(html) = fs::read_to_string(&index_path) else {
+        write_http_response(
+            stream,
+            "404 Not Found",
+            "text/plain; charset=utf-8",
+            &[],
+            format!("未找到前端构建产物：{}", index_path.display()).as_bytes(),
+        );
+        return;
+    };
+    let inject = format!(
+        "<script>window.__ZPACK_KYLIN_TOKEN__={};</script>",
+        serde_json::to_string(&state.token).unwrap_or_else(|_| "\"\"".to_owned())
+    );
+    let patched = if let Some(pos) = html.find("<head>") {
+        let mut out = String::with_capacity(html.len() + inject.len());
+        out.push_str(&html[..pos + "<head>".len()]);
+        out.push_str(&inject);
+        out.push_str(&html[pos + "<head>".len()..]);
+        out
+    } else {
+        format!("{inject}{html}")
+    };
+    write_http_response(stream, "200 OK", "text/html; charset=utf-8", &[], patched.as_bytes());
+}
+
+fn serve_static_asset(stream: &mut TcpStream, state: &BridgeState, req_path: &str) {
+    let trimmed = req_path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        write_http_response(stream, "404 Not Found", "text/plain", &[], b"Not Found");
+        return;
+    }
+    let Ok(root_canon) = state.dist_dir.canonicalize() else {
+        write_http_response(stream, "404 Not Found", "text/plain", &[], b"Dist Missing");
+        return;
+    };
+    let mut candidate = root_canon.clone();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            continue;
+        }
+        candidate.push(segment);
+    }
+    let Ok(canon) = candidate.canonicalize() else {
+        write_http_response(stream, "404 Not Found", "text/plain", &[], b"Not Found");
+        return;
+    };
+    if !canon.starts_with(&root_canon) || !canon.is_file() {
+        write_http_response(stream, "403 Forbidden", "text/plain", &[], b"Forbidden");
+        return;
+    }
+    let Ok(bytes) = fs::read(&canon) else {
+        write_http_response(stream, "500 Internal Server Error", "text/plain", &[], b"Read Failed");
+        return;
+    };
+    let mime = static_mime_type(&canon);
+    write_http_response(stream, "200 OK", mime, &[], &bytes);
+}
+
+fn static_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn handle_sse_stream(mut stream: TcpStream, state: Arc<BridgeState>) {
+    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: connected\n\n";
+    if stream.write_all(header.as_bytes()).is_err() || stream.flush().is_err() {
+        return;
+    }
+
+    let (sender, receiver) = mpsc::channel::<SseMessage>();
+    {
+        let mut subscribers = state
+            .sse_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        subscribers.push(sender);
+    }
+    state.ever_had_sse_client.store(true, Ordering::SeqCst);
+    state.sse_client_count.fetch_add(1, Ordering::SeqCst);
+
+    loop {
+        match receiver.recv_timeout(Duration::from_secs(15)) {
+            Ok(msg) => {
+                let frame = format!("event: {}\ndata: {}\n\n", msg.event_name, msg.data_json);
+                if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if stream.write_all(b": ping\n\n").is_err() || stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let remaining = state.sse_client_count.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+    if remaining == 0 {
+        *state
+            .last_sse_disconnect
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+    }
+}
+
+// ── 音视频 HTTP 206 Range 流式预览 ──
+
+fn handle_media_range(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &BridgeState,
+    handle: &str,
+) {
+    let target_path = {
+        let table = state
+            .media_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.get(handle).map(|(_, path)| path.clone())
+    };
+    let Some(target_path) = target_path else {
+        write_http_response(stream, "404 Not Found", "text/plain", &[], b"Media handle not found");
+        return;
+    };
+    let Ok(meta) = fs::metadata(&target_path) else {
+        write_http_response(stream, "404 Not Found", "text/plain", &[], b"Media file missing");
+        return;
+    };
+    let file_size = meta.len();
+    let content_type = media_mime_type(&target_path);
+
+    if let Some(range_header) = req.headers.get("range") {
+        let Some((start, end_inclusive)) = parse_http_byte_range(range_header, file_size) else {
+            write_http_response(
+                stream,
+                "416 Range Not Satisfiable",
+                "text/plain",
+                &[("Content-Range", format!("bytes */{file_size}"))],
+                &[],
+            );
+            return;
+        };
+        let requested_len = (end_inclusive.saturating_sub(start) + 1) as usize;
+        match read_file_range(&target_path, start, requested_len) {
+            Ok(bytes) => {
+                let actual_end = start + (bytes.len() as u64).saturating_sub(1);
+                write_http_response(
+                    stream,
+                    "206 Partial Content",
+                    content_type,
+                    &[
+                        ("Accept-Ranges", "bytes".to_owned()),
+                        ("Content-Range", format!("bytes {start}-{actual_end}/{file_size}")),
+                    ],
+                    &bytes,
+                );
+            }
+            Err(_) => write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[]),
+        }
+        return;
+    }
+
+    if file_size <= MEDIA_MAX_UNRANGED_BYTES {
+        match read_file_range(&target_path, 0, file_size as usize) {
+            Ok(bytes) => write_http_response(
+                stream,
+                "200 OK",
+                content_type,
+                &[("Accept-Ranges", "bytes".to_owned())],
+                &bytes,
+            ),
+            Err(_) => write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[]),
+        }
+    } else {
+        let chunk_len = MEDIA_OPEN_CHUNK_BYTES.min(file_size as usize);
+        match read_file_range(&target_path, 0, chunk_len) {
+            Ok(bytes) => {
+                let actual_end = (bytes.len() as u64).saturating_sub(1);
+                write_http_response(
+                    stream,
+                    "206 Partial Content",
+                    content_type,
+                    &[
+                        ("Accept-Ranges", "bytes".to_owned()),
+                        ("Content-Range", format!("bytes 0-{actual_end}/{file_size}")),
+                    ],
+                    &bytes,
+                );
+            }
+            Err(_) => write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[]),
+        }
+    }
+}
+
+fn parse_http_byte_range(header: &str, file_size: u64) -> Option<(u64, u64)> {
+    if file_size == 0 {
+        return None;
+    }
+    let spec = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (start_str, end_str) = spec.split_once('-')?;
+    if start_str.is_empty() {
+        let suffix: u64 = end_str.trim().parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let clamped = suffix.min(file_size).min(MEDIA_MAX_EXPLICIT_RANGE_BYTES as u64);
+        return Some((file_size.saturating_sub(clamped), file_size - 1));
+    }
+    let start: u64 = start_str.trim().parse().ok()?;
+    if start >= file_size {
+        return None;
+    }
+    let end_inclusive = if end_str.trim().is_empty() {
+        let max_end = start.saturating_add(MEDIA_OPEN_CHUNK_BYTES as u64 - 1);
+        max_end.min(file_size - 1)
+    } else {
+        let parsed_end: u64 = end_str.trim().parse().ok()?;
+        if parsed_end < start {
+            return None;
+        }
+        let max_end = start.saturating_add(MEDIA_MAX_EXPLICIT_RANGE_BYTES as u64 - 1);
+        parsed_end.min(max_end).min(file_size - 1)
+    };
+    Some((start, end_inclusive))
+}
+
+fn read_file_range(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path).map_err(|err| format!("打开文件失败：{err}"))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| format!("定位文件失败：{err}"))?;
+    let mut buf = vec![0u8; length];
+    let mut total_read = 0;
+    while total_read < length {
+        let n = file
+            .read(&mut buf[total_read..])
+            .map_err(|err| format!("读取文件失败：{err}"))?;
+        if n == 0 {
+            break;
+        }
+        total_read += n;
+    }
+    buf.truncate(total_read);
+    Ok(buf)
+}
+
+fn media_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("flac") => "audio/flac",
+        Some("ogg" | "opus") => "audio/ogg",
+        Some("m4a" | "aac") => "audio/mp4",
+        _ => "application/octet-stream",
+    }
+}
+
+// ── 原生 PyQt5 / Zenity 文件对话框 ──
+
+fn handle_native_dialog(stream: &mut TcpStream, req: &HttpRequest, state: &BridgeState) {
+    let mode = if req.path.ends_with("/save") {
+        "save"
+    } else {
+        "open"
+    };
+    let helper = resolve_dialog_helper(&state.exe_dir);
+    let Some(script_path) = helper else {
+        write_json_error(
+            stream,
+            "500 Internal Server Error",
+            "未找到 kylin_dialog.py 原生文件对话框脚本",
+        );
+        return;
+    };
+
+    let mut child = match Command::new("python3")
+        .arg(&script_path)
+        .arg(mode)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(proc_child) => proc_child,
+        Err(err) => {
+            write_json_error(
+                stream,
+                "500 Internal Server Error",
+                &format!("启动原生文件框失败：{err}"),
+            );
+            return;
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&req.body);
+    }
+    let output = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(err) => {
+            write_json_error(
+                stream,
+                "500 Internal Server Error",
+                &format!("等待文件框返回失败：{err}"),
+            );
+            return;
+        }
+    };
+    if !output.status.success() {
+        let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        write_json_error(
+            stream,
+            "500 Internal Server Error",
+            if stderr_text.is_empty() {
+                "文件框进程异常退出"
+            } else {
+                &stderr_text
+            },
+        );
+        return;
+    }
+    write_http_response(
+        stream,
+        "200 OK",
+        "application/json; charset=utf-8",
+        &[],
+        &output.stdout,
+    );
+}
+
+fn resolve_dialog_helper(exe_dir: &Path) -> Option<PathBuf> {
+    let beside = exe_dir.join("kylin_dialog.py");
+    if beside.is_file() {
+        return Some(beside);
+    }
+    if let Ok(cwd) = env::current_dir() {
+        let from_repo = cwd.join("gui-kylin").join("kylin_dialog.py");
+        if from_repo.is_file() {
+            return Some(from_repo);
+        }
+    }
+    None
+}
+
+// ── 全部 47 项桌面桥接命令分派（与 gui-tauri/src-tauri/src/lib.rs 协议完全一致）──
+
+fn handle_invoke(
+    stream: &mut TcpStream,
+    req: &HttpRequest,
+    state: &Arc<BridgeState>,
+    command_name: &str,
+) {
+    // 二进制直传通道：GIF RGBA 帧块推送
+    if command_name == "push_gif_encode_chunk" {
+        let Some(session_id) = req.headers.get("x-gif-session") else {
+            write_json_error(stream, "400 Bad Request", "缺少 X-Gif-Session 请求头");
+            return;
+        };
+        let slot = {
+            let table = state
+                .gif_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            table.get(session_id).cloned()
+        };
+        let Some(slot) = slot else {
+            write_json_error(stream, "404 Not Found", "GIF 编码会话不存在或已结束");
+            return;
+        };
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = guard.as_mut() else {
+            write_json_error(stream, "404 Not Found", "GIF 编码会话已结束");
+            return;
+        };
+        match session.push_rgba_bytes(&req.body) {
+            Ok(frames) => write_json_ok(stream, &frames),
+            Err(err) => write_json_error(stream, "500 Internal Server Error", &err),
+        }
+        return;
+    }
+
+    let args: Value = if req.body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&req.body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                write_json_error(stream, "400 Bad Request", &format!("请求 JSON 无效：{err}"));
+                return;
+            }
+        }
+    };
+
+    // 返回原始二进制字节的两个读取通道
+    if command_name == "read_image_preview_bytes" {
+        let path_str = args.get("path").and_then(Value::as_str).unwrap_or("");
+        match read_image_preview_bytes_impl(path_str) {
+            Ok(bytes) => write_http_response(stream, "200 OK", "application/octet-stream", &[], &bytes),
+            Err(err) => write_json_error(stream, "500 Internal Server Error", &err),
+        }
+        return;
+    }
+    if command_name == "read_pdf_range" {
+        let handle = args.get("handle").and_then(Value::as_str).unwrap_or("");
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let length = args.get("length").and_then(Value::as_u64).unwrap_or(0) as usize;
+        match read_pdf_range_impl(state, handle, offset, length) {
+            Ok(bytes) => write_http_response(stream, "200 OK", "application/octet-stream", &[], &bytes),
+            Err(err) => write_json_error(stream, "500 Internal Server Error", &err),
+        }
+        return;
+    }
+
+    match dispatch_json_command(state, command_name, &args) {
+        Ok(value) => write_json_ok(stream, &value),
+        Err(err) => write_json_error(stream, "500 Internal Server Error", &err),
+    }
+}
+
+fn str_arg<'a>(args: &'a Value, key: &str) -> &'a str {
+    args.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn opt_str_arg(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+fn str_vec_arg(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn bytes_arg(args: &Value, key: &str) -> Vec<u8> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_u64().map(|num| num as u8))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn dispatch_json_command(
+    state: &Arc<BridgeState>,
+    command_name: &str,
+    args: &Value,
+) -> Result<Value, String> {
+    match command_name {
+        "engine_info" => {
+            let located = state.tasks.engine_path();
+            let path_text = located.as_ref().map(|item| item.to_string_lossy().into_owned());
+            let (version, error) = match located {
+                Some(_) => {
+                    let probe_id = state.alloc_id("version-");
+                    match state.tasks.run(&probe_id, &[VERSION_FLAG.to_owned()], None) {
+                        Ok(reply) if reply.exit_code == 0 => {
+                            let text = reply
+                                .stdout
+                                .as_deref()
+                                .or(reply.data.as_deref())
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            (Some(text), None)
+                        }
+                        Ok(reply) => (
+                            None,
+                            Some(reply.error_info.unwrap_or_else(|| "无法查询引擎版本".to_owned())),
+                        ),
+                        Err(err) => (None, Some(err)),
+                    }
+                }
+                None => (None, Some("未找到 zpack 引擎二进制".to_owned())),
+            };
+            serde_json::to_value(EngineInfo {
+                path: path_text,
+                version,
+                error,
+                os: env::consts::OS.to_owned(),
+                arch: env::consts::ARCH.to_owned(),
+            })
+            .map_err(|err| err.to_string())
+        }
+        "measure_paths" => {
+            let paths: Vec<String> = str_vec_arg(args, "paths")
+                .into_iter()
+                .map(|raw| raw.trim().to_owned())
+                .filter(|item| !item.is_empty())
+                .collect();
+            let deep = args.get("deep").and_then(Value::as_bool).unwrap_or(false);
+            let measured: Vec<PathInfo> = paths::measure(&paths, deep);
+            serde_json::to_value(measured).map_err(|err| err.to_string())
+        }
+        "inspect_file_meta" => {
+            let paths = str_vec_arg(args, "paths");
+            serde_json::to_value(filemeta::inspect_file_meta(&paths))
+                .map_err(|err| err.to_string())
+        }
+        "apply_file_meta" => {
+            let plan: FileMetaApplyPlan = serde_json::from_value(
+                args.get("plan").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|err| format!("解析文件属性计划失败：{err}"))?;
+            let report = filemeta::apply_file_meta(&plan)?;
+            serde_json::to_value(report).map_err(|err| err.to_string())
+        }
+        "restore_file_meta" => {
+            let snapshots: Vec<FileMetaUndoSnapshot> = serde_json::from_value(
+                args.get("snapshots").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|err| format!("解析撤销快照失败：{err}"))?;
+            serde_json::to_value(filemeta::restore_file_meta_snapshots(&snapshots))
+                .map_err(|err| err.to_string())
+        }
+        "inspect_storage_location" => {
+            let paths = str_vec_arg(args, "paths");
+            serde_json::to_value(paths::inspect_storage_location(&paths))
+                .map_err(|err| err.to_string())
+        }
+        "inspect_disc_media" => {
+            let device_path = str_arg(args, "devicePath");
+            let status = str_arg(args, "status");
+            let summary: DiscExistingSummary =
+                disc::inspect_disc_existing_content(device_path, status);
+            serde_json::to_value(summary).map_err(|err| err.to_string())
+        }
+        "compute_compress_output" => {
+            let inputs = str_vec_arg(args, "inputs");
+            let suffix = str_arg(args, "suffix");
+            let name_override = str_arg(args, "nameOverride");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let result = compute_compress_output_impl(
+                &inputs,
+                suffix,
+                name_override,
+                out_dir_override,
+            );
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
+        "compute_named_output" => {
+            let anchor = str_arg(args, "anchorPath");
+            let target_name = str_arg(args, "targetName");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let result = compute_named_output_impl(anchor, target_name, out_dir_override);
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
+        "compute_suffixed_output" => {
+            let source = str_arg(args, "sourcePath");
+            let suffix = str_arg(args, "suffix");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let result = compute_suffixed_output_impl(source, suffix, out_dir_override);
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
+        "compute_batch_suffixed_outputs" => {
+            let sources = str_vec_arg(args, "sources");
+            let suffixes = str_vec_arg(args, "suffixes");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let result = compute_batch_suffixed_impl(&sources, &suffixes, out_dir_override);
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
+        "compute_dir_output" => {
+            let source = str_arg(args, "sourcePath");
+            let folder_suffix = str_arg(args, "folderSuffix");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let result = compute_dir_output_impl(source, folder_suffix, out_dir_override);
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
+        "compute_multi_profile_outputs" => {
+            let source = str_arg(args, "sourcePath");
+            let suffixes = str_vec_arg(args, "suffixes");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let result = compute_multi_profile_impl(source, &suffixes, out_dir_override);
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
+        "compute_new_image_output" => {
+            let name = str_arg(args, "name");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let desktop = desktop_dir();
+            let base_dir = choose_output_dir(out_dir_override, &desktop);
+            let leaf = sanitize_leaf_name(name, DEFAULT_BLANK_IMAGE_NAME);
+            let output = numbered_path(&base_dir.join(leaf), |path| path.exists());
+            Ok(Value::String(output.to_string_lossy().into_owned()))
+        }
+        "compute_keypair_plan" => {
+            let name = str_arg(args, "name");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let plan = compute_keypair_plan_impl(name, out_dir_override);
+            serde_json::to_value(plan).map_err(|err| err.to_string())
+        }
+        "compute_cipher_output" => {
+            let source = str_arg(args, "source");
+            let direction = str_arg(args, "direction");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let result = compute_cipher_output_impl(source, direction, out_dir_override);
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
+        "compute_base64_output" => {
+            let source = str_arg(args, "source");
+            let direction = str_arg(args, "direction");
+            let out_dir_override = str_arg(args, "outDirOverride");
+            let result = compute_base64_output_impl(source, direction, out_dir_override);
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
+        "count_archive_volumes" => {
+            let path = str_arg(args, "path");
+            Ok(Value::from(count_volumes_impl(path)))
+        }
+        "validate_volume_size" => {
+            let raw = str_arg(args, "raw");
+            Ok(Value::String(validate::validate_byte_size(
+                raw,
+                validate::VOLUME_MIN_BYTES,
+            )))
+        }
+        "validate_pages_spec" => {
+            let raw = str_arg(args, "raw");
+            let required = args.get("required").and_then(Value::as_bool).unwrap_or(false);
+            Ok(Value::String(validate::validate_pages_spec(raw, required)))
+        }
+        "validate_page_dimension" => {
+            let raw = str_arg(args, "raw");
+            let side = str_arg(args, "side");
+            Ok(Value::String(validate::validate_page_dimension(raw, side)))
+        }
+        "validate_media_field" => {
+            let kind = str_arg(args, "kind");
+            let value = str_arg(args, "value");
+            let extra = opt_str_arg(args, "extra");
+            let msg = match kind {
+                "media-target" => {
+                    validate::visible_issue(&validate::validate_media_target(value), value)
+                        .to_owned()
+                }
+                "bitrate" => validate::validate_bitrate(value),
+                "sample-rate" => validate::validate_sample_rate(value),
+                "image-target" => {
+                    validate::visible_issue(&validate::validate_byte_size(value, 0), value)
+                        .to_owned()
+                }
+                "image-size" => {
+                    validate::visible_issue(&validate::validate_image_size(value), value).to_owned()
+                }
+                "image-color" => validate::validate_image_color(value),
+                "image-ppi" => validate::validate_ppi(value),
+                "blank-image-name" => {
+                    let color = extra.as_deref().unwrap_or("");
+                    validate::visible_issue(&validate::validate_blank_image(value, color), value)
+                        .to_owned()
+                }
+                "hex-hash" => {
+                    let algorithm = extra.as_deref().unwrap_or("sha256");
+                    validate::validate_hex_hash(value, algorithm)
+                }
+                _ => String::new(),
+            };
+            Ok(Value::String(msg))
+        }
+        "resolve_parent_dir" => {
+            let raw = str_arg(args, "path");
+            let normalized =
+                normalize_input_path(raw).unwrap_or_else(|_| trim_trailing_separator(raw).to_owned());
+            Ok(Value::String(parent_dir(&normalized)))
+        }
+        "resolve_desktop_dir" => Ok(Value::String(desktop_dir().to_string_lossy().into_owned())),
+        "run_brief_command" => {
+            let cmd_args = str_vec_arg(args, "args");
+            let stdin_bytes = opt_str_arg(args, "stdinText").map(String::into_bytes);
+            let working_dir = opt_str_arg(args, "workingDir");
+            let cwd = resolve_existing_working_dir(working_dir.as_deref());
+            let task_id = state.alloc_id("brief-");
+            let task = state.tasks.start_with_input(
+                &task_id,
+                &cmd_args,
+                cwd.as_deref(),
+                Arc::new(|_| {}),
+                stdin_bytes,
+            )?;
+            let reply = task.wait();
+            serde_json::to_value(reply).map_err(|err| err.to_string())
+        }
+        "start_task" => {
+            let request: StartTaskRequest = serde_json::from_value(
+                args.get("request").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|err| format!("解析任务请求失败：{err}"))?;
+            let task_id = start_task_impl(state, request)?;
+            Ok(Value::String(task_id))
+        }
+        "start_task_pipeline" => {
+            let request: StartTaskPipelineRequest = serde_json::from_value(
+                args.get("request").cloned().unwrap_or(Value::Null),
+            )
+            .map_err(|err| format!("解析流水线任务请求失败：{err}"))?;
+            let task_id = start_task_pipeline_impl(state, request)?;
+            Ok(Value::String(task_id))
+        }
+        "cancel_task" => {
+            let task_id = str_arg(args, "taskId");
+            if let Some(flag) = state
+                .pipeline_cancels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(task_id)
+                .cloned()
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
+            Ok(Value::Bool(state.tasks.cancel(task_id)))
+        }
+        "open_pdf_stream" => {
+            let path_str = str_arg(args, "path");
+            let target = PathBuf::from(path_str);
+            let meta = fs::metadata(&target).map_err(|err| format!("读取 PDF 文件失败：{err}"))?;
+            let handle = state.alloc_id("pdf-");
+            let serial = state.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut table = state
+                .pdf_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if table.len() >= STREAM_HANDLE_CAPACITY
+                && let Some(oldest) = table
+                    .iter()
+                    .min_by_key(|(_, (seq, _))| *seq)
+                    .map(|(k, _)| k.clone())
+            {
+                table.remove(&oldest);
+            }
+            table.insert(handle.clone(), (serial, target));
+            serde_json::to_value(PdfStreamInfo {
+                handle,
+                size: meta.len(),
+            })
+            .map_err(|err| err.to_string())
+        }
+        "close_pdf_stream" => {
+            let handle = str_arg(args, "handle");
+            state
+                .pdf_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(handle);
+            Ok(Value::Null)
+        }
+        "open_media_stream" => {
+            let path_str = str_arg(args, "path");
+            let target = PathBuf::from(path_str);
+            let meta = fs::metadata(&target).map_err(|err| format!("读取媒体文件失败：{err}"))?;
+            let handle = state.alloc_id("media-");
+            let serial = state.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut table = state
+                .media_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if table.len() >= STREAM_HANDLE_CAPACITY
+                && let Some(oldest) = table
+                    .iter()
+                    .min_by_key(|(_, (seq, _))| *seq)
+                    .map(|(k, _)| k.clone())
+            {
+                table.remove(&oldest);
+            }
+            table.insert(handle.clone(), (serial, target));
+            serde_json::to_value(MediaStreamInfo {
+                handle,
+                size: meta.len(),
+            })
+            .map_err(|err| err.to_string())
+        }
+        "close_media_stream" => {
+            let handle = str_arg(args, "handle");
+            state
+                .media_streams
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(handle);
+            Ok(Value::Null)
+        }
+        "extract_audio_waveform" => {
+            let path_str = str_arg(args, "path");
+            let bars = args.get("bars").and_then(Value::as_u64).unwrap_or(160) as usize;
+            let envelope = waveform::extract_waveform(Path::new(path_str), bars)?;
+            serde_json::to_value(envelope).map_err(|err| err.to_string())
+        }
+        "list_system_fonts" => {
+            serde_json::to_value(fonts::list_system_fonts()).map_err(|err| err.to_string())
+        }
+        "begin_gif_encode" => {
+            let output_path = PathBuf::from(str_arg(args, "outputPath"));
+            let width = args.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let height = args.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let fps = args.get("fps").and_then(Value::as_f64).unwrap_or(12.0);
+            let max_colors = args.get("maxColors").and_then(Value::as_u64).unwrap_or(256) as u32;
+            let transparent_bg = args
+                .get("transparentBg")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let session = GifEncodeSession::start(
+                &state.tasks,
+                width,
+                height,
+                fps,
+                max_colors,
+                transparent_bg,
+                output_path,
+            )?;
+            let session_id = state.alloc_id("gifenc-");
+            state
+                .gif_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(session_id.clone(), Arc::new(Mutex::new(Some(session))));
+            Ok(Value::String(session_id))
+        }
+        "finish_gif_encode" => {
+            let session_id = str_arg(args, "sessionId");
+            let slot = state
+                .gif_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(session_id)
+                .ok_or_else(|| "GIF 编码会话不存在".to_owned())?;
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let session = guard
+                .take()
+                .ok_or_else(|| "GIF 编码会话已结束".to_owned())?;
+            let report: GifEncodeFinishReport = session.finish()?;
+            serde_json::to_value(report).map_err(|err| err.to_string())
+        }
+        "abort_gif_encode" => {
+            let session_id = str_arg(args, "sessionId");
+            if let Some(slot) = state
+                .gif_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(session_id)
+                && let Some(session) = slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+            {
+                session.abort();
+            }
+            Ok(Value::Null)
+        }
+        "save_rendered_binary_file" => {
+            let output_dir = PathBuf::from(str_arg(args, "outputDir"));
+            let file_name_raw = str_arg(args, "fileNameRaw");
+            let bytes = bytes_arg(args, "bytes");
+            fs::create_dir_all(&output_dir).map_err(|err| format!("创建输出目录失败：{err}"))?;
+            let leaf = sanitize_leaf_name(file_name_raw, "output.bin");
+            let target = numbered_path(&output_dir.join(leaf), |path| path.exists());
+            atomic_write_bytes(&target, &bytes)?;
+            Ok(Value::String(target.to_string_lossy().into_owned()))
+        }
+        "create_transient_bake_target" => {
+            let source_path = str_arg(args, "sourcePath");
+            let anchor_path = str_arg(args, "anchorPath");
+            let base_dir = Path::new(anchor_path)
+                .parent()
+                .filter(|parent| parent.is_dir())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(env::temp_dir);
+            let serial = state.next_id.fetch_add(1, Ordering::Relaxed);
+            let staging_dir = base_dir.join(format!(".zpack-bake-{}-{serial}", std::process::id()));
+            fs::create_dir_all(&staging_dir).map_err(|err| format!("创建暂存目录失败：{err}"))?;
+            let ext = Path::new(source_path)
+                .extension()
+                .and_then(|item| item.to_str())
+                .filter(|item| !item.is_empty())
+                .unwrap_or("mp4");
+            let target = staging_dir.join(format!("baked.{ext}"));
+            Ok(Value::String(target.to_string_lossy().into_owned()))
+        }
+        "create_transient_png_beside" => {
+            let anchor_path = str_arg(args, "anchorPath");
+            let png_bytes = bytes_arg(args, "pngBytes");
+            let base_dir = Path::new(anchor_path)
+                .parent()
+                .filter(|parent| parent.is_dir())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(env::temp_dir);
+            let serial = state.next_id.fetch_add(1, Ordering::Relaxed);
+            let target = base_dir.join(format!(".zpack-wm-{serial}.png"));
+            atomic_write_bytes(&target, &png_bytes)?;
+            Ok(Value::String(target.to_string_lossy().into_owned()))
+        }
+        "save_clipboard_image_temp" => {
+            let image_bytes = bytes_arg(args, "imageBytes");
+            let ext = str_arg(args, "ext");
+            let safe_ext = if ext.is_empty() { "png" } else { ext };
+            let serial = state.next_id.fetch_add(1, Ordering::Relaxed);
+            let target = env::temp_dir()
+                .join(format!("zpack-clip-{}-{serial}.{safe_ext}", std::process::id()));
+            atomic_write_bytes(&target, &image_bytes)?;
+            let size = image_bytes.len() as u64;
+            state
+                .clipboard_temp_files
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(target.clone());
+            serde_json::to_value(ClipboardImageResult {
+                path: target.to_string_lossy().into_owned(),
+                size,
+                is_temp: true,
+            })
+            .map_err(|err| err.to_string())
+        }
+        "cleanup_clipboard_image_temp" => {
+            let target = PathBuf::from(str_arg(args, "path"));
+            let mut table = state
+                .clipboard_temp_files
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = table.iter().position(|item| item == &target) {
+                table.remove(pos);
+                let _ = fs::remove_file(target);
+            }
+            Ok(Value::Null)
+        }
+        "read_os_clipboard_image_temp" => Ok(Value::Null),
+        "pick_screen_color" => Ok(Value::Null),
+        "write_text_file" => {
+            let target = PathBuf::from(str_arg(args, "path"));
+            let content = str_arg(args, "content");
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|err| format!("创建目录失败：{err}"))?;
+            }
+            atomic_write_bytes(&target, content.as_bytes())?;
+            Ok(Value::String(target.to_string_lossy().into_owned()))
+        }
+        "write_binary_file" => {
+            let target = PathBuf::from(str_arg(args, "path"));
+            let bytes = bytes_arg(args, "bytes");
+            if let Some(parent) = target.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|err| format!("创建目录失败：{err}"))?;
+            }
+            atomic_write_bytes(&target, &bytes)?;
+            Ok(Value::String(target.to_string_lossy().into_owned()))
+        }
+        "export_qr_sheet_pdf" => {
+            let output_pdf = str_arg(args, "outputPdf");
+            let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(2);
+            let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(3);
+            let cut_lines = args.get("cutLines").and_then(Value::as_bool).unwrap_or(false);
+            let fit_page = args.get("fitPage").and_then(Value::as_bool).unwrap_or(false);
+            let pages_val = args
+                .get("pngPages")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "缺少 pngPages 数据".to_owned())?;
+            let serial = state.next_id.fetch_add(1, Ordering::Relaxed);
+            let scratch = env::temp_dir().join(format!("zpack-qrsheet-{}-{serial}", std::process::id()));
+            fs::create_dir_all(&scratch).map_err(|err| format!("创建拼版暂存目录失败：{err}"))?;
+            let mut png_paths = Vec::with_capacity(pages_val.len());
+            for (idx, page_val) in pages_val.iter().enumerate() {
+                let page_bytes: Vec<u8> = page_val
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_u64().map(|n| n as u8))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let page_file = scratch.join(format!("qr_{idx:04}.png"));
+                fs::write(&page_file, &page_bytes)
+                    .map_err(|err| format!("写入拼版暂存图失败：{err}"))?;
+                png_paths.push(page_file.to_string_lossy().into_owned());
+            }
+            let mut cli_args = vec!["qr".to_owned(), "sheet".to_owned()];
+            cli_args.extend(png_paths);
+            cli_args.push(output_pdf.to_owned());
+            cli_args.push("--cols".to_owned());
+            cli_args.push(cols.to_string());
+            cli_args.push("--rows".to_owned());
+            cli_args.push(rows.to_string());
+            if cut_lines {
+                cli_args.push("--cut-lines".to_owned());
+            }
+            if fit_page {
+                cli_args.push("--fit-page".to_owned());
+            }
+            let task_id = state.alloc_id("brief-");
+            let reply = state.tasks.run(&task_id, &cli_args, None)?;
+            let _ = fs::remove_dir_all(&scratch);
+            if reply.exit_code != 0 {
+                return Err(reply.error_info.unwrap_or_else(|| "导出二维码 PDF 失败".to_owned()));
+            }
+            Ok(Value::String(output_pdf.to_owned()))
+        }
+        "reveal_path" => {
+            let target = resolve_reveal_target(str_arg(args, "path"))?;
+            reveal_in_file_manager(&target)?;
+            Ok(Value::Null)
+        }
+        "open_folder" => {
+            let raw = str_arg(args, "path");
+            let normalized =
+                normalize_input_path(raw).unwrap_or_else(|_| trim_trailing_separator(raw).to_owned());
+            let candidate = PathBuf::from(&normalized);
+            let dir = if candidate.is_dir() {
+                candidate
+            } else if let Some(parent) = candidate.parent()
+                && parent.is_dir()
+            {
+                parent.to_path_buf()
+            } else {
+                return Err(format!("目录不存在：{}", candidate.display()));
+            };
+            open_path_in_os(&dir)?;
+            Ok(Value::Null)
+        }
+        "open_external_url" => {
+            let url = str_arg(args, "url").trim();
+            let lower = url.to_ascii_lowercase();
+            if !(lower.starts_with("https://")
+                || lower.starts_with("http://")
+                || lower.starts_with("mailto:")
+                || lower.starts_with("tel:"))
+            {
+                return Err("仅允许打开 http / https / mailto / tel 链接".to_owned());
+            }
+            #[cfg(target_os = "macos")]
+            let _ = Command::new("/usr/bin/open").arg(url).spawn();
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let _ = Command::new("xdg-open").arg(url).spawn();
+            Ok(Value::Null)
+        }
+        "take_pending_launch_intent" => {
+            let intent = state
+                .pending_launch_intent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            serde_json::to_value(intent).map_err(|err| err.to_string())
+        }
+        _ => Err(format!("Kylin 桥接暂未实现命令：{command_name}")),
+    }
+}
+
+fn start_task_impl(state: &Arc<BridgeState>, request: StartTaskRequest) -> Result<String, String> {
+    let task_id = state.alloc_id("task-");
+    let cwd = resolve_existing_working_dir(request.working_dir.as_deref());
+    let state_clone = Arc::clone(state);
+    let task_id_clone = task_id.clone();
+    let partial_archive = request.partial_archive;
+    let cleanup_files = request.cleanup_files.unwrap_or_default();
+    let engine_pid_slot = Arc::new(Mutex::new(None::<u32>));
+    let engine_pid_for_sink = Arc::clone(&engine_pid_slot);
+
+    state.active_task_count.fetch_add(1, Ordering::SeqCst);
+
+    let sink: zpack_gui_engine::engine::Sink = Arc::new(move |event| {
+        let payload = match event {
+            Event::Log { time, message } => TaskEventPayload {
+                task_id: task_id_clone.clone(),
+                kind: "log",
+                time,
+                message: Some(message),
+                percent: None,
+                detail: None,
+                reply: None,
+            },
+            Event::Progress(progress) => TaskEventPayload {
+                task_id: task_id_clone.clone(),
+                kind: "progress",
+                time: None,
+                message: None,
+                percent: progress.percent,
+                detail: Some(progress.detail),
+                reply: None,
+            },
+            Event::Done(reply) => {
+                if (reply.exit_code != 0 || reply.cancelled)
+                    && let Some(partial) = partial_archive.as_deref()
+                {
+                    let pid = *engine_pid_for_sink
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    remove_partial_task_outputs(Path::new(partial), pid);
+                }
+                for temp_file in &cleanup_files {
+                    remove_transient_file(Path::new(temp_file));
+                }
+                state_clone.active_task_count.fetch_sub(1, Ordering::SeqCst);
+                TaskEventPayload {
+                    task_id: task_id_clone.clone(),
+                    kind: "done",
+                    time: None,
+                    message: None,
+                    percent: None,
+                    detail: None,
+                    reply: Some((*reply).clone()),
+                }
+            }
+        };
+        state_clone.emit_task_event(&payload);
+    });
+
+    let stdin_bytes = request.stdin_text.map(String::into_bytes);
+    match state.tasks.start_with_input(
+        &task_id,
+        &request.args,
+        cwd.as_deref(),
+        sink,
+        stdin_bytes,
+    ) {
+        Ok(running_task) => {
+            *engine_pid_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(running_task.pid());
+            thread::spawn(move || {
+                let _ = running_task.wait();
+            });
+            Ok(task_id)
+        }
+        Err(err) => {
+            state.active_task_count.fetch_sub(1, Ordering::SeqCst);
+            Err(err)
+        }
+    }
+}
+
+fn start_task_pipeline_impl(
+    state: &Arc<BridgeState>,
+    request: StartTaskPipelineRequest,
+) -> Result<String, String> {
+    if request.steps.is_empty() {
+        return Err("流水线任务缺少执行步骤".to_owned());
+    }
+    let task_id = state.alloc_id("task-");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    state
+        .pipeline_cancels
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(task_id.clone(), Arc::clone(&cancel_flag));
+
+    let state_clone = Arc::clone(state);
+    let task_id_clone = task_id.clone();
+    let cwd = resolve_existing_working_dir(request.working_dir.as_deref());
+    let partial_output = request.partial_output;
+    let cleanup_files = request.cleanup_files.unwrap_or_default();
+    let steps = request.steps;
+
+    state.active_task_count.fetch_add(1, Ordering::SeqCst);
+
+    thread::spawn(move || {
+        let total_steps = steps.len();
+        let mut last_reply: Option<Reply> = None;
+        let mut failed_or_cancelled = false;
+        let mut last_pid: Option<u32> = None;
+
+        for (step_idx, step_args) in steps.into_iter().enumerate() {
+            if cancel_flag.load(Ordering::SeqCst) {
+                failed_or_cancelled = true;
+                last_reply = Some(Reply {
+                    exit_code: 1,
+                    data: None,
+                    error_info: Some("任务已取消".to_owned()),
+                    stdout: None,
+                    stdout_base64: None,
+                    cancelled: true,
+                });
+                break;
+            }
+            let step_state = Arc::clone(&state_clone);
+            let step_task_id = task_id_clone.clone();
+            let sink: zpack_gui_engine::engine::Sink = Arc::new(move |event| match event {
+                Event::Log { time, message } => {
+                    step_state.emit_task_event(&TaskEventPayload {
+                        task_id: step_task_id.clone(),
+                        kind: "log",
+                        time,
+                        message: Some(message),
+                        percent: None,
+                        detail: None,
+                        reply: None,
+                    });
+                }
+                Event::Progress(progress) => {
+                    let step_pct = progress.percent.unwrap_or(0.0).clamp(0.0, 100.0);
+                    let overall =
+                        ((step_idx as f64) + (step_pct / 100.0)) / (total_steps as f64) * 100.0;
+                    step_state.emit_task_event(&TaskEventPayload {
+                        task_id: step_task_id.clone(),
+                        kind: "progress",
+                        time: None,
+                        message: None,
+                        percent: Some(overall),
+                        detail: Some(format!("步骤 {}/{total_steps} · {}", step_idx + 1, progress.detail)),
+                        reply: None,
+                    });
+                }
+                Event::Done(_) => {}
+            });
+
+            match state_clone
+                .tasks
+                .start(&task_id_clone, &step_args, cwd.as_deref(), sink)
+            {
+                Ok(running_task) => {
+                    last_pid = Some(running_task.pid());
+                    let reply = running_task.wait();
+                    let bad = reply.exit_code != 0 || reply.cancelled;
+                    last_reply = Some(reply);
+                    if bad {
+                        failed_or_cancelled = true;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    failed_or_cancelled = true;
+                    last_reply = Some(Reply {
+                        exit_code: 1,
+                        data: None,
+                        error_info: Some(err),
+                        stdout: None,
+                        stdout_base64: None,
+                        cancelled: false,
+                    });
+                    break;
+                }
+            }
+        }
+
+        if failed_or_cancelled
+            && let Some(partial) = partial_output.as_deref()
+        {
+            remove_partial_task_outputs(Path::new(partial), last_pid);
+        }
+        for temp_file in &cleanup_files {
+            remove_transient_file(Path::new(temp_file));
+        }
+        state_clone
+            .pipeline_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&task_id_clone);
+        state_clone.active_task_count.fetch_sub(1, Ordering::SeqCst);
+
+        let final_reply = last_reply.unwrap_or(Reply {
+            exit_code: 0,
+            data: None,
+            error_info: None,
+            stdout: None,
+            stdout_base64: None,
+            cancelled: false,
+        });
+        state_clone.emit_task_event(&TaskEventPayload {
+            task_id: task_id_clone,
+            kind: "done",
+            time: None,
+            message: None,
+            percent: None,
+            detail: None,
+            reply: Some(final_reply),
+        });
+    });
+
+    Ok(task_id)
+}
+
+// ── 路径推导与文件读写辅助 ──
+
+fn choose_output_dir(out_dir_override: &str, fallback: &Path) -> PathBuf {
+    let trimmed = out_dir_override.trim();
+    if !trimmed.is_empty() {
+        let normalized = normalize_input_path(trimmed)
+            .unwrap_or_else(|_| trim_trailing_separator(trimmed).to_owned());
+        if !normalized.is_empty() {
+            return PathBuf::from(normalized);
+        }
+    }
+    fallback.to_path_buf()
+}
+
+fn default_dir_beside(anchor_path: &str, out_dir_override: &str) -> PathBuf {
+    let normalized = normalize_input_path(anchor_path)
+        .unwrap_or_else(|_| trim_trailing_separator(anchor_path).to_owned());
+    let fallback = if is_volume_root(&normalized) {
+        desktop_dir()
+    } else {
+        PathBuf::from(parent_dir(&normalized))
+    };
+    choose_output_dir(out_dir_override, &fallback)
+}
+
+fn sanitize_leaf_name(raw: &str, fallback: &str) -> String {
+    let cleaned = raw.trim().replace(['/', '\\'], "_");
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn file_stem(path: &str) -> String {
+    let cleaned = trim_trailing_separator(path);
+    let name = file_name(cleaned);
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => name[..dot].to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+fn compute_compress_output_impl(
+    inputs: &[String],
+    suffix: &str,
+    name_override: &str,
+    out_dir_override: &str,
+) -> Option<String> {
+    let first = inputs.first()?;
+    let base_dir = default_dir_beside(first, out_dir_override);
+    let stem = if !name_override.trim().is_empty() {
+        sanitize_leaf_name(name_override, "archive")
+    } else if inputs.len() == 1 {
+        let norm = normalize_input_path(first).unwrap_or_else(|_| first.clone());
+        if Path::new(&norm).is_dir() {
+            file_name(trim_trailing_separator(&norm)).to_owned()
+        } else {
+            file_stem(&norm)
+        }
+    } else {
+        let parent_name = base_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("archive");
+        parent_name.to_owned()
+    };
+    let candidate = base_dir.join(format!("{stem}{suffix}"));
+    let chosen = numbered_path(&candidate, |path| path.exists());
+    Some(chosen.to_string_lossy().into_owned())
+}
+
+fn compute_named_output_impl(
+    anchor_path: &str,
+    target_name: &str,
+    out_dir_override: &str,
+) -> Option<String> {
+    if anchor_path.trim().is_empty() || target_name.trim().is_empty() {
+        return None;
+    }
+    let base_dir = default_dir_beside(anchor_path, out_dir_override);
+    let leaf = sanitize_leaf_name(target_name, "output");
+    let chosen = numbered_path(&base_dir.join(leaf), |path| path.exists());
+    Some(chosen.to_string_lossy().into_owned())
+}
+
+fn compute_suffixed_output_impl(
+    source_path: &str,
+    suffix: &str,
+    out_dir_override: &str,
+) -> Option<String> {
+    if source_path.trim().is_empty() {
+        return None;
+    }
+    let base_dir = default_dir_beside(source_path, out_dir_override);
+    let stem = file_stem(source_path);
+    let chosen = numbered_path(&base_dir.join(format!("{stem}{suffix}")), |path| path.exists());
+    Some(chosen.to_string_lossy().into_owned())
+}
+
+fn compute_batch_suffixed_impl(
+    sources: &[String],
+    suffixes: &[String],
+    out_dir_override: &str,
+) -> Vec<String> {
+    let mut reserved = HashSet::<PathBuf>::new();
+    let mut results = Vec::with_capacity(sources.len());
+    for (idx, source) in sources.iter().enumerate() {
+        let suffix = suffixes.get(idx).map(String::as_str).unwrap_or("");
+        let base_dir = default_dir_beside(source, out_dir_override);
+        let stem = file_stem(source);
+        let candidate = base_dir.join(format!("{stem}{suffix}"));
+        let chosen = numbered_path(&candidate, |path| path.exists() || reserved.contains(path));
+        reserved.insert(chosen.clone());
+        results.push(chosen.to_string_lossy().into_owned());
+    }
+    results
+}
+
+fn compute_dir_output_impl(
+    source_path: &str,
+    folder_suffix: &str,
+    out_dir_override: &str,
+) -> Option<String> {
+    if source_path.trim().is_empty() {
+        return None;
+    }
+    let base_dir = default_dir_beside(source_path, out_dir_override);
+    let stem = file_stem(source_path);
+    let chosen = numbered_path(&base_dir.join(format!("{stem}{folder_suffix}")), |path| {
+        path.exists()
+    });
+    Some(chosen.to_string_lossy().into_owned())
+}
+
+fn compute_multi_profile_impl(
+    source_path: &str,
+    suffixes: &[String],
+    out_dir_override: &str,
+) -> Vec<String> {
+    let mut reserved = HashSet::<PathBuf>::new();
+    let base_dir = default_dir_beside(source_path, out_dir_override);
+    let stem = file_stem(source_path);
+    let mut results = Vec::with_capacity(suffixes.len());
+    for suffix in suffixes {
+        let candidate = base_dir.join(format!("{stem}{suffix}"));
+        let chosen = numbered_path(&candidate, |path| path.exists() || reserved.contains(path));
+        reserved.insert(chosen.clone());
+        results.push(chosen.to_string_lossy().into_owned());
+    }
+    results
+}
+
+fn compute_keypair_plan_impl(name: &str, out_dir_override: &str) -> KeypairPlan {
+    let desktop = desktop_dir();
+    let base_dir = choose_output_dir(out_dir_override, &desktop);
+    let stem = sanitize_leaf_name(name, DEFAULT_KEYPAIR_PREFIX);
+    let prefix_path = base_dir.join(&stem);
+    let private_path = base_dir.join(format!("{stem}{PRIVATE_KEY_SUFFIX}"));
+    let public_path = base_dir.join(format!("{stem}{PUBLIC_KEY_SUFFIX}"));
+    let conflict_path = if private_path.exists() {
+        Some(private_path.to_string_lossy().into_owned())
+    } else if public_path.exists() {
+        Some(public_path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    KeypairPlan {
+        prefix: prefix_path.to_string_lossy().into_owned(),
+        public_path: public_path.to_string_lossy().into_owned(),
+        private_path: private_path.to_string_lossy().into_owned(),
+        conflict_path,
+    }
+}
+
+fn compute_cipher_output_impl(
+    source: &str,
+    direction: &str,
+    out_dir_override: &str,
+) -> Option<String> {
+    if source.trim().is_empty() {
+        return None;
+    }
+    let base_dir = default_dir_beside(source, out_dir_override);
+    let leaf = file_name(trim_trailing_separator(source));
+    let target_name = if direction == "encrypt" {
+        format!("{leaf}{CIPHER_ENCRYPTED_SUFFIX}")
+    } else if let Some(stripped) = leaf.strip_suffix(CIPHER_ENCRYPTED_SUFFIX)
+        && !stripped.is_empty()
+    {
+        stripped.to_owned()
+    } else {
+        format!("{leaf}{CIPHER_DECRYPTED_SUFFIX}")
+    };
+    let chosen = numbered_path(&base_dir.join(target_name), |path| path.exists());
+    Some(chosen.to_string_lossy().into_owned())
+}
+
+fn compute_base64_output_impl(
+    source: &str,
+    direction: &str,
+    out_dir_override: &str,
+) -> Option<String> {
+    if source.trim().is_empty() {
+        return None;
+    }
+    let base_dir = default_dir_beside(source, out_dir_override);
+    let leaf = file_name(trim_trailing_separator(source));
+    let target_name = if direction == "encode" {
+        format!("{leaf}{BASE64_ENCODED_SUFFIX}")
+    } else if let Some(stripped) = leaf.strip_suffix(BASE64_ENCODED_SUFFIX)
+        && !stripped.is_empty()
+    {
+        stripped.to_owned()
+    } else if let Some(stripped) = leaf.strip_suffix(".b64")
+        && !stripped.is_empty()
+    {
+        stripped.to_owned()
+    } else {
+        format!("{leaf}{BASE64_DECODED_SUFFIX}")
+    };
+    let chosen = numbered_path(&base_dir.join(target_name), |path| path.exists());
+    Some(chosen.to_string_lossy().into_owned())
+}
+
+fn count_volumes_impl(path_str: &str) -> usize {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return 1;
+    }
+    let Some(base) = trimmed.strip_suffix(FIRST_VOLUME_SUFFIX) else {
+        return 1;
+    };
+    let mut count = 0usize;
+    for index in 1..=999usize {
+        let candidate = PathBuf::from(format!("{base}.{index:03}"));
+        if candidate.is_file() {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count.max(1)
+}
+
+fn read_image_preview_bytes_impl(path_str: &str) -> Result<Vec<u8>, String> {
+    let target = PathBuf::from(path_str);
+    let meta = fs::metadata(&target).map_err(|err| format!("读取图片元信息失败：{err}"))?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > IMAGE_PREVIEW_MAX_BYTES {
+        return Ok(Vec::new());
+    }
+    let bytes = fs::read(&target).map_err(|err| format!("读取图片字节失败：{err}"))?;
+    let is_renderable = (bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || (bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a"))
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || (bytes.len() >= 2 && &bytes[..2] == b"BM");
+    Ok(if is_renderable { bytes } else { Vec::new() })
+}
+
+fn read_pdf_range_impl(
+    state: &BridgeState,
+    handle: &str,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    let clamped = length.min(PDF_MAX_RANGE_BYTES);
+    let target_path = {
+        let table = state
+            .pdf_streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table
+            .get(handle)
+            .map(|(_, path)| path.clone())
+            .ok_or_else(|| "PDF 预览句柄无效".to_owned())?
+    };
+    read_file_range(&target_path, offset, clamped)
+}
+
+fn resolve_existing_working_dir(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized =
+        normalize_input_path(trimmed).unwrap_or_else(|_| trim_trailing_separator(trimmed).to_owned());
+    let candidate = PathBuf::from(&normalized);
+    for ancestor in candidate.ancestors() {
+        if !ancestor.as_os_str().is_empty() && ancestor.is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+fn resolve_reveal_target(raw_path: &str) -> Result<PathBuf, String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("路径为空".to_owned());
+    }
+    let normalized = normalize_input_path(trimmed)
+        .unwrap_or_else(|_| trim_trailing_separator(trimmed).to_owned());
+    let candidate = PathBuf::from(&normalized);
+    if candidate.exists() {
+        return Ok(candidate);
+    }
+    let mut first_vol = OsString::from(candidate.as_os_str());
+    first_vol.push(FIRST_VOLUME_SUFFIX);
+    let vol_path = PathBuf::from(first_vol);
+    if vol_path.exists() {
+        return Ok(vol_path);
+    }
+    Err(format!("路径不存在：{}", candidate.display()))
+}
+
+fn reveal_in_file_manager(target: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .args(["-R", &target.to_string_lossy()])
+            .spawn()
+            .map_err(|err| format!("打开 Finder 失败：{err}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // 银河麒麟 UKUI 预装 Peony 文件管理器支持 `--show-items` 直接高亮定位目标文件
+        if Command::new("peony")
+            .arg("--show-items")
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let dir = if target.is_dir() {
+            target
+        } else {
+            target.parent().unwrap_or(target)
+        };
+        open_path_in_os(dir)
+    }
+    #[cfg(windows)]
+    {
+        let _ = target;
+        Ok(())
+    }
+}
+
+fn open_path_in_os(dir: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg(dir)
+            .spawn()
+            .map_err(|err| format!("打开目录失败：{err}"))?;
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("打开目录失败：{err}"))?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(".zpack-write-{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|err| format!("创建临时文件失败：{err}"))?;
+    file.write_all(bytes)
+        .map_err(|err| format!("写入文件失败：{err}"))?;
+    let _ = file.flush();
+    drop(file);
+    fs::rename(&tmp, target).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!("落盘目标文件失败：{err}")
+    })
+}
+
+fn remove_transient_file(path: &Path) {
+    let _ = fs::remove_file(path);
+    if let Some(parent) = path.parent()
+        && parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".zpack-bake-"))
+    {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_and_range_parsers_work_correctly() {
+        let parsed = parse_query_string("token=abc123&path=%2Fhome%2Fkylin%2F%E6%B5%8B%E8%AF%95.pdf");
+        assert_eq!(parsed.get("token").map(String::as_str), Some("abc123"));
+        assert_eq!(
+            parsed.get("path").map(String::as_str),
+            Some("/home/kylin/测试.pdf")
+        );
+
+        assert_eq!(parse_http_byte_range("bytes=0-99", 500), Some((0, 99)));
+        assert_eq!(parse_http_byte_range("bytes=-50", 500), Some((450, 499)));
+        assert_eq!(parse_http_byte_range("bytes=500-600", 500), None);
+    }
+
+    #[test]
+    fn cli_config_parses_kylin_flags_and_paths() {
+        let args: Vec<String> = vec![
+            "--port",
+            "18080",
+            "--open",
+            "--no-auto-exit",
+            "--page",
+            "pdf-edit",
+            "--",
+            "/home/kylin/a.pdf",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let cfg = parse_cli_config(&args);
+        assert_eq!(cfg.port, 18080);
+        assert!(cfg.open_browser);
+        assert!(!cfg.auto_exit);
+        let intent = cfg.initial_intent.expect("应解析出启动意图");
+        assert_eq!(intent.page_id.as_deref(), Some("pdf-edit"));
+        assert_eq!(intent.paths, vec!["/home/kylin/a.pdf".to_owned()]);
+    }
+}

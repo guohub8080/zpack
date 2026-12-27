@@ -10,6 +10,10 @@ authors = ["guohub8080"]
 repository = "https://github.com/guohub8080/zpack"
 publish = false
 
+[[bin]]
+name = "zpack-kylin"
+path = "src/kylin_bridge.rs"
+
 [features]
 default = []
 # 仅测试用：暴露 engine::locate::pin 与 Tasks::with_engine / wait_until_idle / running_ids
