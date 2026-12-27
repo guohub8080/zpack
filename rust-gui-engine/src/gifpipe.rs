@@ -171,7 +171,7 @@ impl GifEncodeSession {
         if chunk.is_empty() {
             return Ok(self.frames_written);
         }
-        if self.frame_byte_len == 0 || chunk.len() % self.frame_byte_len != 0 {
+        if self.frame_byte_len == 0 || !chunk.len().is_multiple_of(self.frame_byte_len) {
             return Err(format!(
                 "RGBA 帧字节长度不匹配：收到 {} 字节，单帧应为 {} 字节",
                 chunk.len(),

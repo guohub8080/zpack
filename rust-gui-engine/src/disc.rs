@@ -53,7 +53,7 @@ pub struct DiscExistingEntry {
     pub size: Option<u64>,
 }
 
-/// 指定刻录机当前光盘中的已有内容快照
+/// 指定刻录机当前光盘中的已有内容快照（顶层目录清单、卷标与文件系统；物理容量由 `burn devices` 统一提供）
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscExistingSummary {
@@ -63,10 +63,6 @@ pub struct DiscExistingSummary {
     pub volume_label: String,
     /// 文件系统名称（如 `UDF`、`CDFS`、`ISO9660`，未知为空串）
     pub filesystem: String,
-    /// 光盘已用字节数（可探测时返回）
-    pub used_bytes: Option<u64>,
-    /// 光盘剩余可用字节数（系统可报告时返回）
-    pub free_bytes: Option<u64>,
     /// 顶层已有文件与文件夹（文件夹优先、按名称排序）
     pub entries: Vec<DiscExistingEntry>,
     /// 根目录已有总项数（大于 `entries.len()` 时说明已截断展示）
@@ -277,13 +273,6 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
             lp_file_system_name_buffer: *mut u16,
             n_file_system_name_size: u32,
         ) -> i32;
-
-        fn GetDiskFreeSpaceExW(
-            lp_directory_name: *const u16,
-            lp_free_bytes_available_to_caller: *mut u64,
-            lp_total_number_of_bytes: *mut u64,
-            lp_total_number_of_free_bytes: *mut u64,
-        ) -> i32;
     }
 
     let _error_guard = ThreadErrorModeGuard::suppress_critical_dialogs();
@@ -329,28 +318,11 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
         String::new()
     };
 
-    let mut free_available = 0u64;
-    let mut total_bytes = 0u64;
-    let mut total_free = 0u64;
-    // SAFETY: 传入以 NUL 结尾的目录路径与有效输出指针
-    let space_ok = unsafe {
-        GetDiskFreeSpaceExW(
-            root_wide.as_ptr(),
-            &mut free_available,
-            &mut total_bytes,
-            &mut total_free,
-        ) != 0
-    };
-    let used_bytes = space_ok.then(|| total_bytes.saturating_sub(total_free));
-    let free_bytes = (space_ok && free_available > 0).then_some(free_available);
-
     let (entries, total_count) = collect_mounted_root_entries(std::slice::from_ref(&root_path))?;
     Some(DiscExistingSummary {
-        has_content: total_count > 0 || used_bytes.is_some_and(|used| used > 0),
+        has_content: total_count > 0,
         volume_label,
         filesystem,
-        used_bytes,
-        free_bytes,
         entries,
         total_count,
     })
@@ -386,8 +358,6 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
     let mut mount_roots: Vec<PathBuf> = Vec::new();
     let mut volume_label = String::new();
     let mut filesystem = String::new();
-    let mut used_bytes: Option<u64> = None;
-    let mut free_bytes: Option<u64> = None;
 
     for item in &stats {
         let from_name = c_chars_to_str(&item.f_mntfromname);
@@ -410,20 +380,6 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
         if filesystem.is_empty() {
             filesystem = c_chars_to_str(&item.f_fstypename).to_uppercase();
         }
-        let block_size = u64::from(item.f_bsize.max(0) as u32);
-        if block_size > 0 && item.f_blocks > 0 {
-            let total = item.f_blocks.saturating_mul(block_size);
-            let avail = item.f_bavail.saturating_mul(block_size);
-            let free_all = item.f_bfree.saturating_mul(block_size);
-            used_bytes = Some(
-                used_bytes
-                    .unwrap_or(0)
-                    .saturating_add(total.saturating_sub(free_all)),
-            );
-            if avail > 0 {
-                free_bytes = Some(avail);
-            }
-        }
         mount_roots.push(mount_path);
     }
 
@@ -432,11 +388,9 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
     }
     let (entries, total_count) = collect_mounted_root_entries(&mount_roots)?;
     Some(DiscExistingSummary {
-        has_content: total_count > 0 || used_bytes.is_some_and(|used| used > 0),
+        has_content: total_count > 0,
         volume_label,
         filesystem,
-        used_bytes,
-        free_bytes,
         entries,
         total_count,
     })
@@ -467,9 +421,6 @@ fn is_bsd_disk_slice_of(candidate_leaf: &str, base_leaf: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummary> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
     let proc_mounts = std::fs::read_to_string("/proc/mounts").ok()?;
     let target_canonical = std::fs::canonicalize(device_path).ok();
     let target_path = Path::new(device_path);
@@ -504,33 +455,11 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
         .unwrap_or("")
         .to_owned();
 
-    let mut used_bytes: Option<u64> = None;
-    let mut free_bytes: Option<u64> = None;
-    if let Ok(c_mount) = CString::new(first_root.as_os_str().as_bytes()) {
-        // SAFETY: `statfs` 为 POD 结构
-        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-        // SAFETY: `c_mount` 以 NUL 结尾
-        if unsafe { libc::statfs(c_mount.as_ptr(), &mut stat) } == 0 {
-            let block_size = (stat.f_bsize.max(0)) as u64;
-            if block_size > 0 && stat.f_blocks > 0 {
-                let total = stat.f_blocks.saturating_mul(block_size);
-                let free_all = stat.f_bfree.saturating_mul(block_size);
-                let avail = stat.f_bavail.saturating_mul(block_size);
-                used_bytes = Some(total.saturating_sub(free_all));
-                if avail > 0 {
-                    free_bytes = Some(avail);
-                }
-            }
-        }
-    }
-
     let (entries, total_count) = collect_mounted_root_entries(&mount_roots)?;
     Some(DiscExistingSummary {
-        has_content: total_count > 0 || used_bytes.is_some_and(|used| used > 0),
+        has_content: total_count > 0,
         volume_label,
         filesystem,
-        used_bytes,
-        free_bytes,
         entries,
         total_count,
     })
@@ -721,8 +650,6 @@ fn inspect_iso9660_reader(reader: &mut (impl Read + Seek)) -> Option<DiscExistin
         has_content: total_count > 0 || used_bytes.is_some_and(|used| used > 0),
         volume_label,
         filesystem: "ISO9660".to_owned(),
-        used_bytes,
-        free_bytes: None,
         entries,
         total_count,
     })
@@ -967,7 +894,6 @@ mod tests {
         assert!(summary.has_content);
         assert_eq!(summary.volume_label, "年度归档");
         assert_eq!(summary.filesystem, "ISO9660");
-        assert_eq!(summary.used_bytes, Some(24 * ISO_SECTOR_BYTES as u64));
         assert_eq!(summary.total_count, 2);
         assert_eq!(
             summary.entries,

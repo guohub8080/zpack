@@ -5,7 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(debug_assertions)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +37,9 @@ use zpack_gui_engine::validate;
 
 /// 推送任务实时日志、进度与终态的事件通道名
 const TASK_EVENT_NAME: &str = "zpack://task-event";
+
+/// 右键菜单 / 命令行 `--page` / 系统“打开方式”唤起主窗口的事件通道名
+const LAUNCH_INTENT_EVENT_NAME: &str = "zpack://launch-intent";
 
 /// 问引擎版本时使用的旗标
 const VERSION_FLAG: &str = "--version";
@@ -224,6 +229,94 @@ fn resolve_reveal_target(raw_path: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// 右键菜单 / CLI `--page <id> -- <路径...>` / 系统打开文件传入的启动意图
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchIntent {
+    page_id: Option<String>,
+    hash_mode: Option<String>,
+    paths: Vec<String>,
+}
+
+/// 解析进程启动参数（不含 argv[0]）：支持 `--page <id>`、`--page=<id>`、`--hash-mode <mode>`、
+/// `--`（其后全部按路径收）以及裸路径（默认进万能入口 `home`）；自动忽略 macOS Finder 的 `-psn_*`
+fn parse_launch_intent_from_args(raw_args: &[String]) -> Option<LaunchIntent> {
+    let mut page_id: Option<String> = None;
+    let mut hash_mode: Option<String> = None;
+    let mut paths: Vec<String> = Vec::new();
+    let mut after_double_dash = false;
+    let mut arg_idx = 0;
+
+    while arg_idx < raw_args.len() {
+        let token = raw_args[arg_idx].as_str();
+        if !after_double_dash {
+            if token == "--" {
+                after_double_dash = true;
+                arg_idx += 1;
+                continue;
+            }
+            if token == "--page" {
+                if let Some(next_value) = raw_args.get(arg_idx + 1)
+                    && !next_value.starts_with('-')
+                    && !next_value.trim().is_empty()
+                {
+                    page_id = Some(next_value.trim().to_owned());
+                    arg_idx += 2;
+                    continue;
+                }
+                arg_idx += 1;
+                continue;
+            }
+            if let Some(inline_page) = token.strip_prefix("--page=") {
+                if !inline_page.trim().is_empty() {
+                    page_id = Some(inline_page.trim().to_owned());
+                }
+                arg_idx += 1;
+                continue;
+            }
+            if token == "--hash-mode" {
+                if let Some(next_value) = raw_args.get(arg_idx + 1)
+                    && !next_value.starts_with('-')
+                    && !next_value.trim().is_empty()
+                {
+                    hash_mode = Some(next_value.trim().to_owned());
+                    arg_idx += 2;
+                    continue;
+                }
+                arg_idx += 1;
+                continue;
+            }
+            if let Some(inline_mode) = token.strip_prefix("--hash-mode=") {
+                if !inline_mode.trim().is_empty() {
+                    hash_mode = Some(inline_mode.trim().to_owned());
+                }
+                arg_idx += 1;
+                continue;
+            }
+            if token.starts_with('-') {
+                // 忽略 macOS Finder `-psn_*` 或未识别的宿主启动参数
+                arg_idx += 1;
+                continue;
+            }
+        }
+        let normalized = normalize_input_path(token)
+            .unwrap_or_else(|_| trim_trailing_separator(token).to_owned());
+        if !normalized.is_empty() {
+            paths.push(normalized);
+        }
+        arg_idx += 1;
+    }
+
+    if page_id.is_none() && paths.is_empty() {
+        return None;
+    }
+    Some(LaunchIntent {
+        page_id,
+        hash_mode,
+        paths,
+    })
+}
+
 /// 全局引擎进程管理器、单调递增序号、多步流水线取消标记与只读预览句柄表
 struct EngineState {
     tasks: Tasks,
@@ -233,10 +326,16 @@ struct EngineState {
     pipeline_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     gif_sessions: Mutex<HashMap<String, Arc<Mutex<Option<GifEncodeSession>>>>>,
     clipboard_temp_files: Mutex<Vec<PathBuf>>,
+    pending_launch_intent: Mutex<Option<LaunchIntent>>,
 }
 
 impl EngineState {
     fn new() -> Self {
+        let cli_args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let initial_intent = parse_launch_intent_from_args(&cli_args);
         Self {
             tasks: Tasks::new(),
             next_id: AtomicU64::new(1),
@@ -245,6 +344,7 @@ impl EngineState {
             pipeline_cancels: Mutex::new(HashMap::new()),
             gif_sessions: Mutex::new(HashMap::new()),
             clipboard_temp_files: Mutex::new(Vec::new()),
+            pending_launch_intent: Mutex::new(initial_intent),
         }
     }
 
@@ -1727,7 +1827,7 @@ hex;"#;
             if hex.len() == 7 && hex.starts_with('#') {
                 return Ok(Some(hex));
             }
-            return Ok(None);
+            Ok(None)
         }
 
         #[cfg(windows)]
@@ -1886,6 +1986,10 @@ async fn write_binary_file(
 
 /// 将一张或多张二维码 PNG 字节经应用缓存瞬态目录交由 `zpack qr sheet` 排版为 A4 打印 PDF（或单卡贴合 PDF），结束即刻清理暂存目录
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Tauri command IPC 签名与前端 invoke 参数一一对应"
+)]
 async fn export_qr_sheet_pdf(
     app: tauri::AppHandle,
     state: State<'_, EngineState>,
@@ -1969,6 +2073,33 @@ async fn export_qr_sheet_pdf(
     })
     .await
     .map_err(|join_err| format!("导出二维码 PDF 线程失败：{join_err}"))?
+}
+
+/// 取出并清空冷启动时由右键菜单 / CLI `--page` / 系统打开方式带入的启动意图（避免前端挂载前丢失事件）
+#[tauri::command]
+fn take_pending_launch_intent(state: State<'_, EngineState>) -> Option<LaunchIntent> {
+    state
+        .pending_launch_intent
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+/// 推入或实时推送启动意图到主窗口并前置窗口（供 macOS `RunEvent::Opened` 等热唤起场景复用）
+#[cfg(target_os = "macos")]
+fn dispatch_live_launch_intent(app_handle: &tauri::AppHandle, intent: LaunchIntent) {
+    if let Some(state) = app_handle.try_state::<EngineState>() {
+        *state
+            .pending_launch_intent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(intent.clone());
+    }
+    let _ = app_handle.emit(LAUNCH_INTENT_EVENT_NAME, &intent);
+    if let Some(window) = app_handle.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
 /// 使用系统默认应用安全打开白名单协议链接（仅允许 http / https / mailto / tel）
@@ -2103,7 +2234,7 @@ Write-Output 'NONE'"#
                     return Ok(Some((candidate, false)));
                 }
             }
-            return Ok(None);
+            Ok(None)
         }
 
         #[cfg(target_os = "macos")]
@@ -2171,7 +2302,7 @@ end try"#
                     return Ok(Some((candidate, false)));
                 }
             }
-            return Ok(None);
+            Ok(None)
         }
 
         #[cfg(all(unix, not(target_os = "macos")))]
@@ -2632,6 +2763,78 @@ fn count_volumes(path: &str) -> usize {
     volumes.max(1)
 }
 
+#[cfg(all(debug_assertions, target_os = "macos"))]
+/// 开发期 macOS 裸可执行文件缺少 `.app/Info.plist`，显式用 1024px PNG 写入 `NSApplication` 图标并刷新 `dockTile`，
+/// 确保程序坞与 `⌘Tab` 稳定展示应用图标（`tauri build` 打包态由 `.app/Contents/Resources/icon.icns` 接管）。
+fn apply_macos_dev_dock_icon() {
+    use std::ffi::{c_char, c_void};
+
+    /// 1024×1024 品牌 PNG 图标字节（仅 debug 态编译）
+    const DEV_DOCK_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    type MsgId = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+    type MsgIdBytesLen =
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> *mut c_void;
+    type MsgIdArg = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+    type MsgVoid = unsafe extern "C" fn(*mut c_void, *mut c_void);
+    type MsgVoidArg = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+
+    // SAFETY: 在主线程调用标准 AppKit/Foundation 非变参 ObjC 选择器，严格按签名转型 `objc_msgSend`
+    unsafe {
+        let send_id: MsgId = std::mem::transmute(objc_msgSend as *const ());
+        let send_id_bytes_len: MsgIdBytesLen = std::mem::transmute(objc_msgSend as *const ());
+        let send_id_arg: MsgIdArg = std::mem::transmute(objc_msgSend as *const ());
+        let send_void: MsgVoid = std::mem::transmute(objc_msgSend as *const ());
+        let send_void_arg: MsgVoidArg = std::mem::transmute(objc_msgSend as *const ());
+
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        let ns_data_cls = objc_getClass(c"NSData".as_ptr());
+        let ns_image_cls = objc_getClass(c"NSImage".as_ptr());
+        if ns_app_cls.is_null() || ns_data_cls.is_null() || ns_image_cls.is_null() {
+            return;
+        }
+
+        let shared_app = send_id(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if shared_app.is_null() {
+            return;
+        }
+
+        let data = send_id_bytes_len(
+            ns_data_cls,
+            sel_registerName(c"dataWithBytes:length:".as_ptr()),
+            DEV_DOCK_ICON_PNG.as_ptr().cast::<c_void>(),
+            DEV_DOCK_ICON_PNG.len(),
+        );
+        if data.is_null() {
+            return;
+        }
+
+        let alloc_img = send_id(ns_image_cls, sel_registerName(c"alloc".as_ptr()));
+        let image = send_id_arg(alloc_img, sel_registerName(c"initWithData:".as_ptr()), data);
+        if image.is_null() {
+            return;
+        }
+
+        send_void_arg(
+            shared_app,
+            sel_registerName(c"setApplicationIconImage:".as_ptr()),
+            image,
+        );
+        let dock_tile = send_id(shared_app, sel_registerName(c"dockTile".as_ptr()));
+        if !dock_tile.is_null() {
+            send_void(dock_tile, sel_registerName(c"display".as_ptr()));
+        }
+        send_void(image, sel_registerName(c"release".as_ptr()));
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2813,9 +3016,16 @@ pub fn run() {
         })
         .setup(|_app| {
             #[cfg(target_os = "macos")]
-            if let Some(window) = _app.get_webview_window("main") {
-                let _ = window.set_decorations(true);
-                let _ = window.set_title_bar_style(tauri::TitleBarStyle::Overlay);
+            {
+                _app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                #[cfg(debug_assertions)]
+                apply_macos_dev_dock_icon();
+                if let Some(window) = _app.get_webview_window("main") {
+                    let _ = window.set_decorations(true);
+                    let _ = window.set_title_bar_style(tauri::TitleBarStyle::Overlay);
+                    // 触发 tao 立即重算并应用 `trafficLightPosition`（`decorations: false -> true` 切换不会自动触发重算）
+                    let _ = window.set_title("zpack");
+                }
             }
             Ok(())
         })
@@ -2839,6 +3049,7 @@ pub fn run() {
             write_binary_file,
             export_qr_sheet_pdf,
             open_external_url,
+            take_pending_launch_intent,
             create_transient_bake_target,
             create_transient_png_beside,
             save_clipboard_image_temp,
@@ -2876,8 +3087,43 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("构建 zpack Tauri 2 应用失败")
-        .run(|app_handle, event| {
-            if matches!(
+        .run({
+            #[cfg(all(debug_assertions, target_os = "macos"))]
+            let dock_icon_refreshed = std::sync::atomic::AtomicBool::new(false);
+            move |app_handle, event| {
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Opened { urls } = &event {
+                    let opened_paths: Vec<String> = urls
+                        .iter()
+                        .filter_map(|url| url.to_file_path().ok())
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .filter(|path| !path.is_empty())
+                        .collect();
+                    if !opened_paths.is_empty() {
+                        dispatch_live_launch_intent(
+                            app_handle,
+                            LaunchIntent {
+                                page_id: None,
+                                hash_mode: None,
+                                paths: opened_paths,
+                            },
+                        );
+                    }
+                }
+                #[cfg(all(debug_assertions, target_os = "macos"))]
+                match event {
+                    tauri::RunEvent::Ready => {
+                        let _ = app_handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+                        apply_macos_dev_dock_icon();
+                    }
+                    tauri::RunEvent::MainEventsCleared
+                        if !dock_icon_refreshed.swap(true, std::sync::atomic::Ordering::AcqRel) =>
+                    {
+                        apply_macos_dev_dock_icon();
+                    }
+                    _ => {}
+                }
+                if matches!(
                 event,
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) && let Some(state) = app_handle.try_state::<EngineState>()
@@ -2917,6 +3163,7 @@ pub fn run() {
                 }
                 drop(table);
                 state.tasks.cancel_all();
+            }
             }
         });
 }
@@ -3179,5 +3426,43 @@ mod tests {
         assert!(redacted.contains("--password ***") && redacted.contains("--password=***"));
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn launch_intent_arg_parsing_handles_page_hash_mode_and_double_dash() {
+        assert_eq!(parse_launch_intent_from_args(&[]), None);
+        assert_eq!(
+            parse_launch_intent_from_args(&["-psn_0_12345".to_owned()]),
+            None
+        );
+
+        let pdf_launch = parse_launch_intent_from_args(&[
+            "--page".to_owned(),
+            "pdf-edit".to_owned(),
+            "--".to_owned(),
+            "-odd.pdf".to_owned(),
+        ])
+        .expect("应解析出页面与路径");
+        assert_eq!(pdf_launch.page_id.as_deref(), Some("pdf-edit"));
+        assert_eq!(pdf_launch.hash_mode, None);
+        assert_eq!(pdf_launch.paths, vec!["-odd.pdf".to_owned()]);
+
+        let manifest_launch = parse_launch_intent_from_args(&[
+            "--page=hash".to_owned(),
+            "--hash-mode=manifest".to_owned(),
+            "SHA256SUMS".to_owned(),
+        ])
+        .expect("应解析出内联参数");
+        assert_eq!(manifest_launch.page_id.as_deref(), Some("hash"));
+        assert_eq!(manifest_launch.hash_mode.as_deref(), Some("manifest"));
+        assert_eq!(manifest_launch.paths, vec!["SHA256SUMS".to_owned()]);
+
+        let bare_files = parse_launch_intent_from_args(&[
+            "-psn_0_98765".to_owned(),
+            "demo.zip".to_owned(),
+        ])
+        .expect("裸路径应进万能入口");
+        assert_eq!(bare_files.page_id, None);
+        assert_eq!(bare_files.paths, vec!["demo.zip".to_owned()]);
     }
 }

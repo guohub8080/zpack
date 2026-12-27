@@ -41,11 +41,13 @@ const EMPTY_DISC_SUMMARY: DiscExistingSummary = {
   hasContent: false,
   volumeLabel: "",
   filesystem: "",
-  usedBytes: null,
-  freeBytes: null,
   entries: [],
   totalCount: 0,
 };
+
+function optionalByteCount(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
+}
 
 function isDiscImageEntry(path: string, isDir: boolean): boolean {
   if (isDir) {
@@ -107,21 +109,34 @@ function deviceShortTarget(device: BurnDevice): string {
   return combined || `#${device.index + 1}`;
 }
 
+function deviceOverwritable(device: BurnDevice | undefined): boolean {
+  if (!device) {
+    return false;
+  }
+  return (
+    device.media === "DVD+RW" ||
+    device.media === "DVD+RW DL" ||
+    device.media === "DVD-RAM"
+  );
+}
+
 function deviceErasable(device: BurnDevice | undefined): boolean {
   if (!device) {
     return false;
   }
   return (
     (device.media.includes("RW") || device.media.includes("RE")) &&
-    device.media !== "DVD+RW"
+    !deviceOverwritable(device)
   );
 }
 
 function deviceCaution(
   device: BurnDevice | undefined,
   erasable: boolean,
+  overwritable: boolean,
   blankBeforeBurn: boolean,
   holdsDiscImage: boolean,
+  isMacHost: boolean,
 ): string | null {
   if (!device) {
     return null;
@@ -129,14 +144,25 @@ function deviceCaution(
   if (device.status === "no-media") {
     return "所选刻录机内未检测到光盘（可能未放入光盘，或托盘打开后尚未合上）——放好光盘并合上托盘后点击右侧「刷新」";
   }
-  if (device.status === "full" && !(erasable && blankBeforeBurn)) {
+  if (device.status === "full" && !overwritable && !(erasable && blankBeforeBurn)) {
     return erasable
       ? "这张可擦写光盘已写满——如需重新写入，请勾选下方「先擦空再烧」或更换光盘"
       : "这张光盘已封盘写满且不可擦除——请更换空白或可追加光盘后点击「刷新」";
   }
   if (
+    isMacHost &&
+    device.status === "appendable" &&
+    !overwritable &&
+    !(erasable && blankBeforeBurn)
+  ) {
+    return erasable
+      ? "这张可擦写光盘已有历史刻录区段，macOS 系统刻录框架（DiscRecording）不支持多区段续刻——请勾选下方「先擦空再烧」重新写入，或更换空白光盘"
+      : "这张光盘已有历史刻录区段，macOS 系统刻录框架（DiscRecording）不支持多区段续刻（Windows 端通过 IMAPI2 原生支持）——请更换空白光盘后点击「刷新」";
+  }
+  if (
     holdsDiscImage &&
     device.status === "appendable" &&
+    !overwritable &&
     !(erasable && blankBeforeBurn)
   ) {
     return erasable
@@ -157,7 +183,12 @@ function formatExistingEntrySize(entry: DiscExistingEntry): string {
 }
 
 export function BurnPage() {
-  const { burnState, setBurnState, addBurnPaths, launchTask } = useApp();
+  const { engineInfo, burnState, setBurnState, addBurnPaths, launchTask } = useApp();
+  const isMacHost =
+    engineInfo?.os === "macos" ||
+    (!engineInfo?.os &&
+      typeof navigator !== "undefined" &&
+      /Mac/i.test(navigator.userAgent));
   const [submitting, setSubmitting] = useState(false);
   const [hasNetworkSource, setHasNetworkSource] = useState(false);
   const [probeGeneration, setProbeGeneration] = useState(0);
@@ -194,6 +225,9 @@ export function BurnPage() {
           product: typeof record.product === "string" ? record.product : "",
           media: typeof record.media === "string" ? record.media : "",
           status: typeof record.status === "string" ? record.status : "",
+          totalBytes: optionalByteCount(record.total_bytes),
+          usedBytes: optionalByteCount(record.used_bytes),
+          freeBytes: optionalByteCount(record.free_bytes),
         };
       });
       setBurnState((prev) => {
@@ -277,16 +311,25 @@ export function BurnPage() {
     };
   }, [selectedDeviceIdx, selectedDevicePath, selectedDeviceStatus, probeGeneration]);
 
+  const overwritable = deviceOverwritable(selectedDevice);
   const erasable = deviceErasable(selectedDevice);
   const willEraseExisting = Boolean(erasable && burnState.blankBeforeBurn);
   const holdsDiscImage =
     burnState.entries.length === 1 &&
     isDiscImageEntry(burnState.entries[0].path, burnState.entries[0].isDir);
+  const macMultisessionBlocked = Boolean(
+    isMacHost &&
+      selectedDevice?.status === "appendable" &&
+      !overwritable &&
+      !willEraseExisting,
+  );
   const caution = deviceCaution(
     selectedDevice,
     erasable,
+    overwritable,
     burnState.blankBeforeBurn,
     holdsDiscImage,
+    isMacHost,
   );
 
   const discHasExistingContent = Boolean(
@@ -297,7 +340,10 @@ export function BurnPage() {
   );
 
   const appendingExistingDisc =
-    selectedDevice?.status === "appendable" && !willEraseExisting && !holdsDiscImage;
+    !isMacHost &&
+    selectedDevice?.status === "appendable" &&
+    !willEraseExisting &&
+    !holdsDiscImage;
   const volumeIdDisabled = holdsDiscImage || appendingExistingDisc;
 
   const totalBytes = useMemo(
@@ -305,13 +351,39 @@ export function BurnPage() {
     [burnState.entries],
   );
 
+  // 三端统一由 `burn devices` 提供物理光盘总容量 / 已用 / 剩余可用字节数
+  const discTotalBytes = selectedDevice?.totalBytes ?? null;
+  const discUsedBytes = selectedDevice?.usedBytes ?? null;
+  const discFreeBytes = selectedDevice?.freeBytes ?? null;
+  const effectiveAvailableBytes = useMemo(() => {
+    if (!selectedDevice || selectedDevice.status === "no-media") {
+      return null;
+    }
+    if (willEraseExisting || overwritable) {
+      return discTotalBytes ?? discFreeBytes;
+    }
+    if (selectedDevice.status === "blank") {
+      return discFreeBytes ?? discTotalBytes;
+    }
+    if (selectedDevice.status === "appendable") {
+      return discFreeBytes;
+    }
+    return 0;
+  }, [discFreeBytes, discTotalBytes, overwritable, selectedDevice, willEraseExisting]);
+
+  const exceedsDiscCapacity = Boolean(
+    effectiveAvailableBytes !== null &&
+      effectiveAvailableBytes > 0 &&
+      totalBytes > effectiveAvailableBytes,
+  );
+
   const existingEntriesBytes = useMemo(() => {
-    if (discSummary.usedBytes !== null && discSummary.usedBytes > 0) {
-      return discSummary.usedBytes;
+    if (discUsedBytes !== null && discUsedBytes > 0) {
+      return discUsedBytes;
     }
     const summed = discSummary.entries.reduce((acc, item) => acc + (item.size ?? 0), 0);
     return summed > 0 ? summed : null;
-  }, [discSummary.entries, discSummary.usedBytes]);
+  }, [discSummary.entries, discUsedBytes]);
 
   // 检测本次新增顶层项是否与光盘已有条目同名（Windows 多区段续刻会自动合并文件夹、文件加 -2 避让，提前温和提示）
   const overlappingExistingNames = useMemo(() => {
@@ -393,15 +465,24 @@ export function BurnPage() {
     if (selectedDevice?.status === "no-media") {
       return "未检测到光盘（请放盘或合上托盘）";
     }
-    if (selectedDevice?.status === "full" && !willEraseExisting) {
+    if (selectedDevice?.status === "full" && !overwritable && !willEraseExisting) {
       return erasable ? "光盘已满，请先勾选先擦空再烧" : "光盘已封盘，请更换光盘";
+    }
+    if (macMultisessionBlocked) {
+      return erasable
+        ? "macOS 不支持续刻，请先勾选先擦空再烧"
+        : "macOS 不支持多区段续刻，请换空白光盘";
     }
     if (
       holdsDiscImage &&
       selectedDevice?.status === "appendable" &&
+      !overwritable &&
       !willEraseExisting
     ) {
       return "刻录镜像需空白光盘（或先擦空）";
+    }
+    if (exceedsDiscCapacity) {
+      return "待刻内容超出光盘可用空间";
     }
     return "";
   })();
@@ -497,12 +578,17 @@ export function BurnPage() {
                   · 已占 {humanSize(existingEntriesBytes)}
                 </span>
               )}
+              {discTotalBytes !== null && discTotalBytes > 0 && (
+                <span className="font-mono tabular-nums">
+                  · 总容量 {humanSize(discTotalBytes)}
+                </span>
+              )}
               {selectedDevice.status === "appendable" &&
                 !willEraseExisting &&
-                discSummary.freeBytes !== null &&
-                discSummary.freeBytes > 0 && (
+                discFreeBytes !== null &&
+                discFreeBytes > 0 && (
                   <span className="font-mono tabular-nums">
-                    · 剩余可用 {humanSize(discSummary.freeBytes)}
+                    · 剩余可用 {humanSize(discFreeBytes)}
                   </span>
                 )}
             </div>
@@ -786,6 +872,83 @@ export function BurnPage() {
               </Button>
             </div>
 
+            {selectedDevice &&
+              selectedDevice.status !== "no-media" &&
+              discTotalBytes !== null &&
+              discTotalBytes > 0 && (() => {
+                const activeUsedBytes = willEraseExisting ? 0 : (discUsedBytes ?? 0);
+                const usedPct = Math.min(100, (activeUsedBytes / discTotalBytes) * 100);
+                const pendingPct = Math.min(
+                  Math.max(0, 100 - usedPct),
+                  (totalBytes / discTotalBytes) * 100,
+                );
+                return (
+                  <div className="space-y-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/35 px-3 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--muted-foreground)]">
+                      <span className="font-mono tabular-nums">
+                        {activeUsedBytes > 0 ? (
+                          <>
+                            已占 <strong className="font-medium text-[var(--foreground)]">{humanSize(activeUsedBytes)}</strong>
+                            {" / "}总容量 {humanSize(discTotalBytes)}
+                          </>
+                        ) : (
+                          <>
+                            总容量 <strong className="font-medium text-[var(--foreground)]">{humanSize(discTotalBytes)}</strong>
+                            {willEraseExisting && "（擦空后全盘可用）"}
+                          </>
+                        )}
+                      </span>
+                      <span className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+                        {totalBytes > 0 && (
+                          <span
+                            className={cn(
+                              exceedsDiscCapacity
+                                ? "font-medium text-[var(--danger)]"
+                                : "text-[var(--primary)]",
+                            )}
+                          >
+                            待刻 {humanSize(totalBytes)}
+                          </span>
+                        )}
+                        {effectiveAvailableBytes !== null && (
+                          <span>
+                            {effectiveAvailableBytes > 0
+                              ? `可用 ${humanSize(effectiveAvailableBytes)}`
+                              : "无剩余空间"}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[var(--border)]/75">
+                      {usedPct > 0 && (
+                        <div
+                          className="h-full bg-[var(--muted-foreground)]/55 transition-all duration-200"
+                          style={{ width: `${usedPct}%` }}
+                        />
+                      )}
+                      {pendingPct > 0 && (
+                        <div
+                          className={cn(
+                            "h-full transition-all duration-200",
+                            exceedsDiscCapacity ? "bg-[var(--danger)]" : "bg-[var(--primary)]",
+                          )}
+                          style={{ width: `${pendingPct}%` }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+            {exceedsDiscCapacity && effectiveAvailableBytes !== null && (
+              <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--danger)_35%,var(--border))] bg-[var(--danger-hover)] px-3 py-2 text-[12px] text-[var(--danger)]">
+                <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  待刻内容（{humanSize(totalBytes)}）超过当前光盘可用容量（{humanSize(effectiveAvailableBytes)}），请精简内容或更换更大容量光盘
+                </span>
+              </div>
+            )}
+
             {burnState.probeFailed && burnState.probeError && (
               <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--danger)_35%,var(--border))] bg-[var(--danger-hover)] px-3 py-2 text-[12px] text-[var(--danger)]">
                 <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
@@ -806,7 +969,9 @@ export function BurnPage() {
           label="写入模式"
           hint={
             burnState.writeMode === "multi"
-              ? "之后仍可继续追加写入"
+              ? isMacHost
+                ? "刻完不封盘（可在 Windows 端继续追加写入）"
+                : "之后仍可继续追加写入"
               : "刻完封盘，老播放机和车机兼容最好"
           }
         >

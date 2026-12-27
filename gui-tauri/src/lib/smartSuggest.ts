@@ -26,12 +26,16 @@ export type DetectedFileKind =
   | "pe-binary"
   | "other";
 
+export type SuggestActionMode = "direct" | "gui";
+
 export interface SmartSuggestionItem {
   pageId: PageId;
   title: string;
   description: string;
   badge?: string;
   hashMode?: HashWorkMode;
+  mode?: SuggestActionMode;
+  cliArgs?: string[];
 }
 
 export interface SmartSuggestionPlan {

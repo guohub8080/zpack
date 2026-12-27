@@ -1,13 +1,13 @@
 import { useAtomValue } from "jotai";
 import { ArrowRight, Sparkles } from "lucide-react";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { FileListCard } from "@/components/ui/FileListCard";
 import { FilePickActions } from "@/components/ui/FilePickActions";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { EmptyDropHero, SingleFileCard } from "@/components/ui/SettingRow";
 import { useApp } from "@/context/AppContext";
-import { pickFiles } from "@/lib/bridge";
+import { pickFiles, suggestForPaths } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 import { humanSize } from "@/lib/format";
 import { PAGE_ICONS } from "@/lib/pageIcons";
@@ -15,6 +15,7 @@ import {
   buildSmartSuggestionPlan,
   QUICK_START_NO_FILE_TOOLS,
   type SmartSuggestionItem,
+  type SmartSuggestionPlan,
 } from "@/lib/smartSuggest";
 import { contentAlignAtom } from "@/store/preferences";
 
@@ -51,12 +52,37 @@ export function HomePage() {
     }
   };
 
-  const plan = useMemo(
+  const allPaths = useMemo(() => homeEntries.map((entry) => entry.path), [homeEntries]);
+  const fallbackPlan = useMemo(
     () => (homeEntries.length > 0 ? buildSmartSuggestionPlan(homeEntries) : null),
     [homeEntries],
   );
+  const [enginePlanState, setEnginePlanState] = useState<{
+    signature: string;
+    plan: SmartSuggestionPlan;
+  } | null>(null);
+  const pathSignature = useMemo(() => allPaths.join("\0"), [allPaths]);
 
-  const allPaths = useMemo(() => homeEntries.map((entry) => entry.path), [homeEntries]);
+  // 经 Rust 引擎 `zpack suggest` 获取权威推荐（含文件头魔数嗅探，与系统右键菜单同源）
+  useEffect(() => {
+    if (allPaths.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    void suggestForPaths(allPaths).then((resolved) => {
+      if (!cancelled && resolved) {
+        setEnginePlanState({ signature: pathSignature, plan: resolved });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [allPaths, pathSignature]);
+
+  const plan =
+    enginePlanState && enginePlanState.signature === pathSignature
+      ? enginePlanState.plan
+      : fallbackPlan;
   const totalBytes = useMemo(
     () => homeEntries.reduce((sum, entry) => sum + (entry.size ?? 0), 0),
     [homeEntries],

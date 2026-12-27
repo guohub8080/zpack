@@ -139,7 +139,11 @@ export function Sidebar() {
   const [highlightedIdx, setHighlightedIdx] = useState(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const isMac = engineInfo?.os === "macos";
+  const isMac =
+    engineInfo?.os === "macos" ||
+    (!engineInfo?.os &&
+      typeof navigator !== "undefined" &&
+      /Mac/i.test(navigator.userAgent));
 
   // Ctrl+K / Cmd+K 快速呼出或收起工具搜索面板
   useEffect(() => {
@@ -221,13 +225,13 @@ export function Sidebar() {
 
   return (
     <aside className="flex h-full w-[164px] shrink-0 select-none flex-col border-r border-[var(--border)] bg-[var(--rail)]">
-      {/* 沉浸式顶区品牌行：整条可拖拽窗口，双击切换最大化 */}
+      {/* 沉浸式顶区品牌行：整条可拖拽窗口，双击切换最大化；macOS 红绿灯居中于 44px 顶带（底边 28px），下方 ZPACK 上下视觉留白对称（各 16px） */}
       <div
         data-tauri-drag-region
         onDoubleClick={() => void toggleMaximizeWindow()}
         className={cn(
           "flex shrink-0 items-center gap-2 px-[18px]",
-          isMac ? "pt-8 pb-3" : "py-3",
+          isMac ? "pt-[44px] pb-[10px]" : "py-3",
         )}
       >
         <BrandLogo className="pointer-events-none h-[17px] w-[17px]" />

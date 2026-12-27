@@ -42,6 +42,7 @@ readonly_specs:
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
 | windows | `<windows/amd64>` | `<sha>` | `rc=?` | PENDING |
+| macos | `darwin/arm64`（macOS Apple Silicon + Tauri 2） | `HEAD` | `pnpm typecheck` & `pnpm build` `rc=0`；`exdevai verify rust`（`zpack-gui-engine` 61/61、`zpack-tauri` 8/8、0 clippy 告警）`rc=0`；`cargo check --release -p zpack-tauri --features custom-protocol` 0 告警 `rc=0`；`exdevai verify e2e` 902/902（含 `verify.sh` 451 含 `suggest` 12 条）`rc=0`；完成三端统一光盘容量条、macOS 红绿灯居中/隐藏重复标题/dev Dock 图标、设置页关于与开源致谢、`--page` 启动参数桥接与 `HomePage` 接 `zpack suggest` | PASS |
 
 - **写锁自检**：`exdevai scope handoffs/active/gui-001-immersive-shell-and-pdf-studio.md` → `rc=?`
 - **待裁决 / 阻塞项**：

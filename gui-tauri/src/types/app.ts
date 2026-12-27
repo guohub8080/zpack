@@ -432,6 +432,9 @@ export interface BurnDevice {
   product: string;
   media: string;
   status: string;
+  totalBytes: number | null;
+  usedBytes: number | null;
+  freeBytes: number | null;
 }
 
 export interface DiscExistingEntry {
@@ -444,8 +447,6 @@ export interface DiscExistingSummary {
   hasContent: boolean;
   volumeLabel: string;
   filesystem: string;
-  usedBytes: number | null;
-  freeBytes: number | null;
   entries: DiscExistingEntry[];
   totalCount: number;
 }

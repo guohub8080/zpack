@@ -13,8 +13,11 @@ import {
 } from "@/context/AppContext";
 import {
   dispatchScopedNativeDrop,
+  subscribeLaunchIntent,
   subscribeNativeDrop,
+  takePendingLaunchIntent,
   toggleMaximizeWindow,
+  type LaunchIntentPayload,
 } from "@/lib/bridge";
 import { ArchiveBrowsePage } from "@/pages/ArchiveBrowsePage";
 import { BurnPage } from "@/pages/BurnPage";
@@ -228,6 +231,8 @@ function dropTargetPrompt(page: PageId): string | null {
 function AppShell() {
   const {
     activePage,
+    setActivePage,
+    handoffPathsToPage,
     engineInfo,
     ingestHomePaths,
     addCompressPaths,
@@ -305,6 +310,55 @@ function AppShell() {
       window.removeEventListener("keydown", handleKeyDown);
     };
   }, []);
+
+  // 接管右键菜单 / CLI `--page <id> -- <paths...>` / macOS 访达打开方式的冷热启动意图
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+
+    const applyLaunchIntent = (intent: LaunchIntentPayload | null) => {
+      if (!active || !intent) {
+        return;
+      }
+      const requestedPage = intent.pageId?.trim() ?? "";
+      const validPage =
+        requestedPage.length > 0 &&
+        Object.prototype.hasOwnProperty.call(PAGE_LABELS, requestedPage)
+          ? (requestedPage as PageId)
+          : null;
+      const hashMode =
+        intent.hashMode === "manifest" || intent.hashMode === "compute"
+          ? intent.hashMode
+          : undefined;
+
+      if ((!validPage || validPage === "home") && intent.paths.length > 0) {
+        setActivePage("home");
+        void ingestHomePaths(intent.paths, "replace");
+        return;
+      }
+      if (validPage) {
+        if (intent.paths.length > 0) {
+          void handoffPathsToPage(validPage, intent.paths, { hashMode });
+        } else {
+          setActivePage(validPage);
+        }
+      }
+    };
+
+    void takePendingLaunchIntent().then(applyLaunchIntent);
+    void subscribeLaunchIntent(applyLaunchIntent).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [setActivePage, ingestHomePaths, handoffPathsToPage]);
 
   // 订阅 Tauri 2 原生窗口文件拖放事件（直接拿到跨平台 OS 路径，无手写 file:// 解析）
   useEffect(() => {

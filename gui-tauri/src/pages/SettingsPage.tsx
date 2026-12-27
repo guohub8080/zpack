@@ -4,18 +4,26 @@ import {
   CheckCircle2,
   Copy,
   Cpu,
+  ExternalLink,
+  Heart,
   RefreshCw,
   XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { FieldRow, SurfaceCard } from "@/components/ui/Card";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useApp } from "@/context/AppContext";
-import { runBriefCommand } from "@/lib/bridge";
+import { openExternalUrl, runBriefCommand } from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 import { formatHwAccelFamilyLabel } from "@/lib/mediaSpec";
+import {
+  APP_RELEASE_VERSION,
+  APP_REPOSITORY_URL,
+  OPEN_SOURCE_CREDITS,
+  type CreditStackKey,
+} from "@/lib/openSourceCredits";
 import {
   UI_SCALES,
   type ContentAlign,
@@ -115,10 +123,46 @@ export function SettingsPage() {
     }
   };
 
+  const [creditFilter, setCreditFilter] = useState<"all" | CreditStackKey>("all");
+
+  const creditCounts = useMemo(() => {
+    let rustCount = 0;
+    let typescriptCount = 0;
+    let nativeCount = 0;
+    for (const item of OPEN_SOURCE_CREDITS) {
+      if (item.stack === "rust") rustCount += 1;
+      else if (item.stack === "typescript") typescriptCount += 1;
+      else nativeCount += 1;
+    }
+    return {
+      all: OPEN_SOURCE_CREDITS.length,
+      rust: rustCount,
+      typescript: typescriptCount,
+      native: nativeCount,
+    };
+  }, []);
+
+  const visibleCredits = useMemo(
+    () =>
+      creditFilter === "all"
+        ? OPEN_SOURCE_CREDITS
+        : OPEN_SOURCE_CREDITS.filter((item) => item.stack === creditFilter),
+    [creditFilter],
+  );
+
+  const handleOpenCreditUrl = async (url: string) => {
+    try {
+      await openExternalUrl(url);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      pushToast("warning", `无法打开外部链接：${detail}`);
+    }
+  };
+
   const engineConnected = Boolean(engineInfo?.path && !engineInfo?.error);
 
   return (
-    <PageContainer size="lg" className="flex flex-col gap-5">
+    <PageContainer size="lg" className="flex flex-col gap-5 pb-8">
       <SurfaceCard className="overflow-hidden divide-y divide-[var(--border)]">
         <FieldRow label="外观主题" hint="默认跟随系统">
           <SegmentedControl<ThemeMode>
@@ -305,6 +349,100 @@ export function SettingsPage() {
             </dd>
           </div>
         </dl>
+      </SurfaceCard>
+
+      {/* 关于与开源致谢 */}
+      <SurfaceCard className="p-5">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--surface-hover)] text-[var(--primary)]">
+              <Heart className="h-4.5 w-4.5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-[14px] font-semibold text-[var(--foreground)]">
+                  关于 zpack
+                </h3>
+                <span className="inline-flex items-center rounded-full bg-[var(--surface-hover)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--muted-foreground)]">
+                  v{APP_RELEASE_VERSION}
+                </span>
+              </div>
+              <p className="text-[12px] text-[var(--muted-foreground)]">
+                单文件、离线本地的压缩、文档、媒体、字体与加密工具箱 · 谨向以下开源项目致敬
+              </p>
+            </div>
+          </div>
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void handleOpenCreditUrl(APP_REPOSITORY_URL)}
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            项目仓库
+          </Button>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+          <SegmentedControl<"all" | CreditStackKey>
+            ariaLabel="开源依赖技术栈筛选"
+            value={creditFilter}
+            onChange={setCreditFilter}
+            options={[
+              { value: "all", label: `全部 (${creditCounts.all})` },
+              { value: "rust", label: `Rust 端 (${creditCounts.rust})` },
+              { value: "typescript", label: `TypeScript 端 (${creditCounts.typescript})` },
+              { value: "native", label: `内置引擎与模型 (${creditCounts.native})` },
+            ]}
+          />
+          <span className="text-[11.5px] text-[var(--muted-foreground)]">
+            点击条目可在浏览器中访问对应开源主页
+          </span>
+        </div>
+
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {visibleCredits.map((credit) => {
+            const stackLabel =
+              credit.stack === "rust"
+                ? "Rust"
+                : credit.stack === "typescript"
+                  ? "TypeScript"
+                  : "原生 / 模型";
+            return (
+              <button
+                key={`${credit.stack}:${credit.name}`}
+                type="button"
+                onClick={() => void handleOpenCreditUrl(credit.url)}
+                className="group flex cursor-pointer flex-col items-start rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3.5 py-2.5 text-left transition-colors hover:border-[var(--primary)]/60 hover:bg-[color-mix(in_srgb,var(--primary)_4%,var(--bg))]"
+              >
+                <div className="flex w-full items-center justify-between gap-2">
+                  <span className="truncate text-[12.5px] font-semibold text-[var(--foreground)] group-hover:text-[var(--primary)]">
+                    {credit.name}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {creditFilter === "all" && (
+                      <span className="rounded bg-[var(--surface-hover)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted-foreground)]">
+                        {stackLabel}
+                      </span>
+                    )}
+                    <span className="rounded border border-[var(--border)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">
+                      {credit.license}
+                    </span>
+                    <ExternalLink className="h-3 w-3 text-[var(--muted-foreground)]/60 transition-colors group-hover:text-[var(--primary)]" />
+                  </div>
+                </div>
+                {credit.packages && (
+                  <div className="mt-0.5 w-full truncate font-mono text-[10.5px] text-[var(--muted-foreground)]/80">
+                    {credit.packages}
+                  </div>
+                )}
+                <p className="mt-1 text-[11.5px] leading-relaxed text-[var(--muted-foreground)]">
+                  {credit.role}
+                </p>
+              </button>
+            );
+          })}
+        </div>
       </SurfaceCard>
     </PageContainer>
   );

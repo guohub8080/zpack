@@ -5,7 +5,9 @@
 //! - 返回修改前快照，支持前端一键毫秒级还原全部原始时间与属性。
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -157,6 +159,7 @@ fn system_time_to_epoch_ms(time_val: SystemTime) -> Option<i64> {
     }
 }
 
+#[cfg(windows)]
 fn epoch_ms_to_system_time(epoch_ms: i64) -> Option<SystemTime> {
     if epoch_ms >= 0 {
         let millis = u64::try_from(epoch_ms).ok()?;

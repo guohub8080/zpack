@@ -379,7 +379,7 @@ fn decode_name_record_string(
 ) -> Option<String> {
     // Platform 0 (Unicode) 或 Platform 3 (Windows Unicode BMP / UCS-4) 均为 UTF-16BE
     if platform_id == 0 || (platform_id == 3 && matches!(encoding_id, 1 | 10)) {
-        if raw_bytes.len() < 2 || raw_bytes.len() % 2 != 0 {
+        if raw_bytes.len() < 2 || !raw_bytes.len().is_multiple_of(2) {
             return None;
         }
         let units: Vec<u16> = raw_bytes

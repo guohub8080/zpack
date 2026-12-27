@@ -1358,6 +1358,27 @@ printf 'invalid-sub' > "$fx_work/bad.srt"
 assert_equal "subtitle 非法输入 exit" 1 "$?"
 "$NEW_CLI" media hls "$fx_work/missing.m3u8" "$fx_work/out.mp4" >/dev/null 2>&1
 assert_equal "media hls 缺失清单 exit" 1 "$?"
+
+# 6. suggest 智能推荐（万能入口 + 系统右键菜单共享引擎：正常路径 / 魔数嗅探 / --help / 退化输入）
+"$NEW_CLI" suggest --help >/dev/null 2>&1
+assert_equal "suggest --help exit" 0 "$?"
+"$NEW_CLI" suggest >/dev/null 2>&1
+assert_equal "suggest 空参数 exit" 1 "$?"
+"$NEW_CLI" suggest --unknown-flag "$fx_work/sample.ofd" >/dev/null 2>&1
+assert_equal "suggest 未知旗标 exit" 1 "$?"
+suggest_ofd_json=$("$NEW_CLI" suggest "$fx_work/sample.ofd" 2>/dev/null)
+assert_equal "suggest OFD exit" 0 "$?"
+assert_equal "suggest OFD 信封" "true" "$(echo "$suggest_ofd_json" | "$NEW_CLI" json get is_success 2>/dev/null)"
+assert_equal "suggest OFD 类型" "ofd" "$(echo "$suggest_ofd_json" | "$NEW_CLI" json get data.items.0.kind 2>/dev/null)"
+assert_equal "suggest OFD 首推页" "office" "$(echo "$suggest_ofd_json" | "$NEW_CLI" json get data.primary.0.page_id 2>/dev/null)"
+assert_equal "suggest OFD 直跑模式" "direct" "$(echo "$suggest_ofd_json" | "$NEW_CLI" json get data.primary.0.mode 2>/dev/null)"
+# 无扩展名 PDF 靠 32 字节魔数识别
+printf '%%PDF-1.7\n%%magic\n' > "$fx_work/noext_doc"
+suggest_magic_json=$("$NEW_CLI" suggest "$fx_work/noext_doc" 2>/dev/null)
+assert_equal "suggest 无后缀魔数 exit" 0 "$?"
+assert_equal "suggest 魔数识别 PDF" "pdf" "$(echo "$suggest_magic_json" | "$NEW_CLI" json get data.items.0.kind 2>/dev/null)"
+assert_equal "suggest 魔数标记" "true" "$(echo "$suggest_magic_json" | "$NEW_CLI" json get data.items.0.detected_by_magic 2>/dev/null)"
+assert_equal "suggest PDF 首推页" "pdf-edit" "$(echo "$suggest_magic_json" | "$NEW_CLI" json get data.primary.0.page_id 2>/dev/null)"
 rm -rf "$fx_work"
 
 # ---------- 汇总 ----------

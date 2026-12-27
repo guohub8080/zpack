@@ -21,6 +21,11 @@
         "center": true,
         "resizable": true,
         "decorations": false,
+        "hiddenTitle": true,
+        "trafficLightPosition": {
+          "x": 18,
+          "y": 28
+        },
         "shadow": true,
         "dragDropEnabled": true
       }

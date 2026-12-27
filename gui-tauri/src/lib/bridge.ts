@@ -3,7 +3,16 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import type { DiscExistingSummary, EngineInfo, EngineReply, PathInfo } from "@/types/app";
+import type { HashWorkMode } from "@/lib/cryptoSpec";
+import type { SmartSuggestionItem, SmartSuggestionPlan } from "@/lib/smartSuggest";
+import {
+  PAGE_LABELS,
+  type DiscExistingSummary,
+  type EngineInfo,
+  type EngineReply,
+  type PageId,
+  type PathInfo,
+} from "@/types/app";
 
 export interface StartTaskPayload {
   args: string[];
@@ -35,6 +44,12 @@ export interface NativeDropEvent {
   paths: string[];
   /** 拖放光标在 WebView 视口内的逻辑 CSS 坐标（px） */
   position?: { x: number; y: number };
+}
+
+export interface LaunchIntentPayload {
+  pageId?: string | null;
+  hashMode?: string | null;
+  paths: string[];
 }
 
 interface RegisteredDropZone {
@@ -230,8 +245,6 @@ export async function inspectDiscMedia(
       hasContent: false,
       volumeLabel: "",
       filesystem: "",
-      usedBytes: null,
-      freeBytes: null,
       entries: [],
       totalCount: 0,
     };
@@ -1135,6 +1148,110 @@ export async function openExternalUrl(url: string): Promise<void> {
     return;
   }
   await invoke("open_external_url", { url });
+}
+
+export async function takePendingLaunchIntent(): Promise<LaunchIntentPayload | null> {
+  if (!isTauriRuntime()) {
+    return null;
+  }
+  return invoke<LaunchIntentPayload | null>("take_pending_launch_intent");
+}
+
+export async function subscribeLaunchIntent(
+  handler: (intent: LaunchIntentPayload) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<LaunchIntentPayload>("zpack://launch-intent", (event) => {
+    handler(event.payload);
+  });
+}
+
+interface RawSuggestAction {
+  page_id?: string;
+  title?: string;
+  description?: string;
+  badge?: string;
+  hash_mode?: string;
+  mode?: string;
+  cli_args?: unknown;
+}
+
+interface RawSuggestPlan {
+  kind_label?: string;
+  headline?: string;
+  primary?: RawSuggestAction[];
+  more?: RawSuggestAction[];
+  universal?: RawSuggestAction[];
+}
+
+function isKnownPageId(candidate: string): candidate is PageId {
+  return Object.prototype.hasOwnProperty.call(PAGE_LABELS, candidate);
+}
+
+function mapRawSuggestActions(rawItems?: RawSuggestAction[]): SmartSuggestionItem[] {
+  if (!Array.isArray(rawItems)) {
+    return [];
+  }
+  const mapped: SmartSuggestionItem[] = [];
+  for (const item of rawItems) {
+    if (typeof item.page_id !== "string" || !isKnownPageId(item.page_id)) {
+      continue;
+    }
+    const hashMode: HashWorkMode | undefined =
+      item.hash_mode === "manifest" || item.hash_mode === "compute"
+        ? item.hash_mode
+        : undefined;
+    const mode = item.mode === "direct" || item.mode === "gui" ? item.mode : undefined;
+    const cliArgs = Array.isArray(item.cli_args)
+      ? item.cli_args.filter((arg): arg is string => typeof arg === "string")
+      : undefined;
+    mapped.push({
+      pageId: item.page_id,
+      title: typeof item.title === "string" ? item.title : PAGE_LABELS[item.page_id],
+      description: typeof item.description === "string" ? item.description : "",
+      badge: typeof item.badge === "string" ? item.badge : undefined,
+      hashMode,
+      mode,
+      cliArgs,
+    });
+  }
+  return mapped;
+}
+
+/** 调用 `zpack suggest`（与系统右键菜单共享的 Rust 引擎单一规则源，含文件头魔数嗅探） */
+export async function suggestForPaths(
+  paths: string[],
+  options?: { noProbe?: boolean },
+): Promise<SmartSuggestionPlan | null> {
+  if (!isTauriRuntime() || paths.length === 0) {
+    return null;
+  }
+  const args = ["suggest"];
+  if (options?.noProbe) {
+    args.push("--no-probe");
+  }
+  args.push("--", ...paths);
+  try {
+    const reply = await runBriefCommand(args);
+    if (reply.exit_code !== 0 || !reply.data) {
+      return null;
+    }
+    const parsed = JSON.parse(reply.data) as RawSuggestPlan;
+    if (typeof parsed.kind_label !== "string" || typeof parsed.headline !== "string") {
+      return null;
+    }
+    return {
+      kindLabel: parsed.kind_label,
+      headline: parsed.headline,
+      primary: mapRawSuggestActions(parsed.primary),
+      more: mapRawSuggestActions(parsed.more),
+      universal: mapRawSuggestActions(parsed.universal),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function pickSaveFile(options: {
