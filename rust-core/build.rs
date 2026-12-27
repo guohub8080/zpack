@@ -60,8 +60,11 @@ fn main() {
         .filter(|head_text| !head_text.is_empty())
         .unwrap_or_else(|| FALLBACK_VERSION.to_string());
     println!("cargo:rustc-env=ZPACK_VERSION={version}");
-    link_sevenz_cli();
-    link_ffmpeg_tools();
+    let linked_sevenz = link_sevenz_cli();
+    let linked_ffmpeg = link_ffmpeg_tools();
+    if linked_sevenz || linked_ffmpeg {
+        link_windows_gnu_cxx_runtime();
+    }
     embed_ocr_models();
 }
 
@@ -73,7 +76,7 @@ const SEVENZ_WINDOWS_SYSTEM_LIBS: [&str; 6] =
 /// 官方 7-Zip C++ 静态库在不在：在就链进来并发 `has_sevenz_cli`；不在时 `archive::sevenzcli` 走桩、7z 写入报「需完整版」。
 /// mac/linux 的库是 `ld -r` 合并后的单一成员归档；Windows 的库（MSVC `zpack_7zcli.lib` 或 MinGW `libzpack_7zcli.a`）
 /// 是整包对象归档，必须 whole-archive——7z 的格式 / 编码器注册靠静态构造函数，普通按需拉取的静态库拉不到这些注册对象（命令全 E_NOTIMPL）
-fn link_sevenz_cli() {
+fn link_sevenz_cli() -> bool {
     println!("cargo:rustc-check-cfg=cfg(has_sevenz_cli)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -82,34 +85,26 @@ fn link_sevenz_cli() {
         ("macos" | "linux", _) => "libzpack_7zcli.a",
         ("windows", "msvc") => "zpack_7zcli.lib",
         ("windows", _) => "libzpack_7zcli.a",
-        _ => return,
+        _ => return false,
     };
     let Some(prefix_dir) = platform_prefix_dir(&target_os, &[SEVENZ_PREFIX_ENV, FFMPEG_PREFIX_ENV])
     else {
-        return;
+        return false;
     };
     let libs_dir = prefix_dir.join("lib");
     let lib_path = libs_dir.join(lib_file);
     // 库出现 / 消失都要重跑（开发机上跑过产线前后行为不同）
     println!("cargo:rerun-if-changed={}", lib_path.display());
     if !lib_path.is_file() {
-        return;
+        return false;
     }
     println!("cargo:rustc-link-search=native={}", libs_dir.display());
     if target_os == "windows" {
-        // Windows（MSVC /MD 或 MSYS2/UCRT64 GNU）均共享动态 UCRT；注册 ctor 靠 whole-archive 整包链入
+        // Windows（MSVC /MD 或 MSYS2/UCRT64 GNU）均共享动态 UCRT；注册 ctor 靠 whole-archive 整包链入。
+        // 注意 windows-gnu 的 C++ 运行库（stdc++ / winpthread）必须在 whole-archive 之后以 `static:-bundle=` 注入，
+        // 统一由 `link_windows_gnu_cxx_runtime` 收尾（若用默认 +bundle 会被提前打包进 librust_core.rlib 而排在 7z 之前）。
         println!("cargo:rustc-link-lib=static:+whole-archive=zpack_7zcli");
         if target_env != "msvc" {
-            if libs_dir.join("libstdc++.a").is_file() {
-                println!("cargo:rustc-link-lib=static=stdc++");
-            } else {
-                println!("cargo:rustc-link-lib=stdc++");
-            }
-            if libs_dir.join("libwinpthread.a").is_file() {
-                println!("cargo:rustc-link-lib=static=winpthread");
-            } else if libs_dir.join("libpthread.a").is_file() {
-                println!("cargo:rustc-link-lib=static=pthread");
-            }
             println!("cargo:rustc-link-lib=gdi32");
         }
         for lib in SEVENZ_WINDOWS_SYSTEM_LIBS {
@@ -127,6 +122,7 @@ fn link_sevenz_cli() {
         println!("cargo:rustc-link-lib=c++");
     }
     println!("cargo:rustc-cfg=has_sevenz_cli");
+    true
 }
 
 /// 对象库要用到的 libav 家族与编码器（产线前缀里的静态库），按「谁依赖谁」排：调用方在前、
@@ -200,17 +196,14 @@ const FFMPEG_LINUX_LIBAV_LIBS: [&str; 15] = [
     "x265",
 ];
 
-/// Windows（MSYS2/UCRT64 GNU ld）静态运行库顺序：压缩与编码静态库排前，`stdc++` 居中，
-/// `winpthread` 排最后（`liblzma.a` 与 `libstdc++.a` 内部均引用 `pthread_*`，见 Windows 陷阱 #19）
-const FFMPEG_WINDOWS_STATIC_RUNTIME_LIBS: [&str; 7] = [
-    "z",
-    "bz2",
-    "lzma",
-    "iconv",
-    "stdc++",
-    "atomic",
-    "winpthread",
-];
+/// Windows（MSYS2/UCRT64 GNU ld）FFmpeg 专属静态压缩与编码支持库（以 `static:-bundle=` 排在 `librust_core.rlib`
+/// 之后、`stdc++ / winpthread` 之前）
+const FFMPEG_WINDOWS_STATIC_DEP_LIBS: [&str; 4] = ["z", "bz2", "lzma", "iconv"];
+
+/// Windows（MSYS2/UCRT64 GNU ld）7-Zip 与 FFmpeg（jxl/x265）共用的静态 C++ 与线程运行库：
+/// 必须以 `static:-bundle=` 在最后注入，确保排在 `librust_core.rlib` 与 `--whole-archive libzpack_7zcli.a`
+/// 之后，且 `winpthread` 严格排在 `lzma` 与 `stdc++` 之后（Windows 陷阱 #19）
+const WINDOWS_GNU_STATIC_CXX_RUNTIME_LIBS: [&str; 3] = ["stdc++", "atomic", "winpthread"];
 
 /// Windows 侧 libav / avdevice / schannel / mediafoundation 用到的系统出厂库与静态 GUID 库（零非系统 DLL）
 const FFMPEG_WINDOWS_SYSTEM_LIBS: [&str; 22] = [
@@ -222,7 +215,7 @@ const FFMPEG_WINDOWS_SYSTEM_LIBS: [&str; 22] = [
 /// 官方 ffmpeg / ffprobe CLI 与它们依赖的静态 libav 家族在不在：都在就链进来。
 /// 对象库发 `has_ffmpeg_cli` / `has_ffprobe_cli`（分别看两份库在不在）；libav 家族不在时两份都链不上——
 /// 那是「完整版」才有的东西（`build_cli/{mac,linux,windows}/build.sh` 产线），纯构建下媒体家族与 ffmpeg 透传报「需完整版」。
-fn link_ffmpeg_tools() {
+fn link_ffmpeg_tools() -> bool {
     println!("cargo:rustc-check-cfg=cfg(has_ffmpeg_cli)");
     println!("cargo:rustc-check-cfg=cfg(has_ffprobe_cli)");
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -231,10 +224,10 @@ fn link_ffmpeg_tools() {
         || target_os == "linux"
         || (target_os == "windows" && target_env != "msvc");
     if !supports_static_ffmpeg {
-        return;
+        return false;
     }
     let Some(prefix_dir) = platform_prefix_dir(&target_os, &[FFMPEG_PREFIX_ENV]) else {
-        return;
+        return false;
     };
     let libs_dir = prefix_dir.join("lib");
     let ffmpeg_lib = libs_dir.join("libzpack_ffmpeg_cli.a");
@@ -245,10 +238,10 @@ fn link_ffmpeg_tools() {
     }
     // 对象库引用的 libav 符号要靠静态库族解析：库族不在，对象库一份也链不了
     if !libavcodec_lib.is_file() {
-        return;
+        return false;
     }
     if !ffmpeg_lib.is_file() && !ffprobe_lib.is_file() {
-        return;
+        return false;
     }
     println!("cargo:rustc-link-search=native={}", libs_dir.display());
     if ffmpeg_lib.is_file() {
@@ -280,7 +273,8 @@ fn link_ffmpeg_tools() {
             }
         }
     } else if target_os == "windows" {
-        // Windows MSYS2/UCRT64 GNU ld 同样为严格单遍解析：libav 按由外向内排列，紧接 prefix 内静态运行库与 Win32 系统库
+        // Windows MSYS2/UCRT64 GNU ld 同样为严格单遍解析：libav 按由外向内排列，基础压缩/编码静态库以 `static:-bundle=`
+        // 排在 rlib 之后，C++ 与线程静态运行库由 `link_windows_gnu_cxx_runtime` 排在最末
         let has_jxl_merged = libs_dir.join("libjxl_merged.a").is_file();
         let libs: &[&str] = if has_jxl_merged {
             &FFMPEG_LINUX_LIBAV_LIBS
@@ -291,11 +285,9 @@ fn link_ffmpeg_tools() {
             println!("cargo:rustc-link-lib=static={lib}");
         }
         println!("cargo:rustc-link-lib=static=avutil");
-        for lib in FFMPEG_WINDOWS_STATIC_RUNTIME_LIBS {
+        for lib in FFMPEG_WINDOWS_STATIC_DEP_LIBS {
             if libs_dir.join(format!("lib{lib}.a")).is_file() {
-                println!("cargo:rustc-link-lib=static={lib}");
-            } else if lib == "winpthread" && libs_dir.join("libpthread.a").is_file() {
-                println!("cargo:rustc-link-lib=static=pthread");
+                println!("cargo:rustc-link-lib=static:-bundle={lib}");
             }
         }
         for lib in FFMPEG_WINDOWS_SYSTEM_LIBS {
@@ -310,6 +302,34 @@ fn link_ffmpeg_tools() {
         }
         for lib in FFMPEG_MACOS_SYSTEM_LIBS {
             println!("cargo:rustc-link-lib={lib}");
+        }
+    }
+    true
+}
+
+/// Windows GNU（MSYS2/UCRT64）在所有静态对象归档之后追加静态 `stdc++ / atomic / winpthread`。
+/// 必须使用 `static:-bundle=`：默认的 `+bundle` 会把 `libstdc++.a` 提前塞进 `librust_core.rlib`，
+/// 而在下游链接 `zpack.exe` 时 `--whole-archive libzpack_7zcli.a` 排在 `librust_core.rlib` 之后，
+/// 会导致 7-Zip C++ 对象找不到 `operator delete[]` 与 RTTI `typeinfo` 符号。
+fn link_windows_gnu_cxx_runtime() {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os != "windows" || target_env == "msvc" {
+        return;
+    }
+    let Some(prefix_dir) = platform_prefix_dir(&target_os, &[FFMPEG_PREFIX_ENV, SEVENZ_PREFIX_ENV])
+    else {
+        return;
+    };
+    let libs_dir = prefix_dir.join("lib");
+    println!("cargo:rustc-link-search=native={}", libs_dir.display());
+    for lib in WINDOWS_GNU_STATIC_CXX_RUNTIME_LIBS {
+        if libs_dir.join(format!("lib{lib}.a")).is_file() {
+            println!("cargo:rustc-link-lib=static:-bundle={lib}");
+        } else if lib == "winpthread" && libs_dir.join("libpthread.a").is_file() {
+            println!("cargo:rustc-link-lib=static:-bundle=pthread");
+        } else if lib == "stdc++" {
+            println!("cargo:rustc-link-lib=static:-bundle=stdc++");
         }
     }
 }
