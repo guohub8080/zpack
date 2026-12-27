@@ -17,8 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    DISP_E_MEMBERNOTFOUND, E_NOTIMPL, RPC_E_CHANGED_MODE, VARIANT_BOOL, VARIANT_FALSE,
-    VARIANT_TRUE,
+    DISP_E_MEMBERNOTFOUND, E_NOTIMPL, RPC_E_CHANGED_MODE, VARIANT_BOOL, VARIANT_FALSE, VARIANT_TRUE,
 };
 use windows::Win32::Storage::Imapi::{
     DDiscFormat2DataEvents, DDiscFormat2DataEvents_Impl, DDiscFormat2EraseEvents,
@@ -33,8 +32,7 @@ use windows::Win32::Storage::Imapi::{
     IMAPI_FORMAT2_DATA_MEDIA_STATE_UNSUPPORTED_MEDIA,
     IMAPI_FORMAT2_DATA_MEDIA_STATE_WRITE_PROTECTED, IMAPI_FORMAT2_DATA_WRITE_ACTION,
     IMAPI_FORMAT2_DATA_WRITE_ACTION_CALIBRATING_POWER, IMAPI_FORMAT2_DATA_WRITE_ACTION_COMPLETED,
-    IMAPI_FORMAT2_DATA_WRITE_ACTION_FINALIZATION,
-    IMAPI_FORMAT2_DATA_WRITE_ACTION_FORMATTING_MEDIA,
+    IMAPI_FORMAT2_DATA_WRITE_ACTION_FINALIZATION, IMAPI_FORMAT2_DATA_WRITE_ACTION_FORMATTING_MEDIA,
     IMAPI_FORMAT2_DATA_WRITE_ACTION_INITIALIZING_HARDWARE,
     IMAPI_FORMAT2_DATA_WRITE_ACTION_VALIDATING_MEDIA, IMAPI_FORMAT2_DATA_WRITE_ACTION_VERIFYING,
     IMAPI_FORMAT2_DATA_WRITE_ACTION_WRITING_DATA, IMAPI_MEDIA_PHYSICAL_TYPE, IMAPI_MEDIA_TYPE_BDR,
@@ -43,7 +41,7 @@ use windows::Win32::Storage::Imapi::{
     IMAPI_MEDIA_TYPE_DVDDASHR_DUALLAYER, IMAPI_MEDIA_TYPE_DVDDASHRW, IMAPI_MEDIA_TYPE_DVDPLUSR,
     IMAPI_MEDIA_TYPE_DVDPLUSR_DUALLAYER, IMAPI_MEDIA_TYPE_DVDPLUSRW,
     IMAPI_MEDIA_TYPE_DVDPLUSRW_DUALLAYER, IMAPI_MEDIA_TYPE_DVDRAM, IMAPI_MEDIA_TYPE_DVDROM,
-    IMAPI_MEDIA_TYPE_HDDVDRAM, IMAPI_MEDIA_TYPE_HDDVDR, IMAPI_MEDIA_TYPE_HDDVDROM,
+    IMAPI_MEDIA_TYPE_HDDVDR, IMAPI_MEDIA_TYPE_HDDVDRAM, IMAPI_MEDIA_TYPE_HDDVDROM,
     IMAPI_MEDIA_TYPE_UNKNOWN, IMAPI_SECTOR_SIZE, IMAPI_SECTORS_PER_SECOND_AT_1X_BD,
     IMAPI_SECTORS_PER_SECOND_AT_1X_CD, IMAPI_SECTORS_PER_SECOND_AT_1X_DVD,
     IMAPI_SECTORS_PER_SECOND_AT_1X_HD_DVD, MsftDiscFormat2Data, MsftDiscFormat2Erase,
@@ -182,7 +180,10 @@ impl ComGuard {
                 should_uninitialize: false,
             })
         } else {
-            Err(format!("初始化 Windows COM 环境失败: 0x{:08X}", hr.0 as u32))
+            Err(format!(
+                "初始化 Windows COM 环境失败: 0x{:08X}",
+                hr.0 as u32
+            ))
         }
     }
 }
@@ -400,12 +401,12 @@ fn probe_media(
     // SAFETY: 读取当前介质状态位与空白标志
     let status = match unsafe { data_writer.CurrentMediaStatus() } {
         Ok(state) => {
-            let physically_blank =
-                unsafe { data_writer.MediaPhysicallyBlank() }.unwrap_or(VARIANT_FALSE)
-                    != VARIANT_FALSE;
-            let heuristically_blank =
-                unsafe { data_writer.MediaHeuristicallyBlank() }.unwrap_or(VARIANT_FALSE)
-                    != VARIANT_FALSE;
+            let physically_blank = unsafe { data_writer.MediaPhysicallyBlank() }
+                .unwrap_or(VARIANT_FALSE)
+                != VARIANT_FALSE;
+            let heuristically_blank = unsafe { data_writer.MediaHeuristicallyBlank() }
+                .unwrap_or(VARIANT_FALSE)
+                != VARIANT_FALSE;
             media_status_from_state(state, physically_blank, heuristically_blank)
         }
         Err(err) if is_no_media_hresult(err.code()) => "no-media",
@@ -535,10 +536,7 @@ pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
 
 /// 向已有区段的可追加光盘追加文件 / 目录：导入原盘文件系统并流式生成续刻区段。
 /// 返回 `Ok(None)` 表示当前光盘没有可导入的前序区段（例如空白盘或刚换了盘），由上层回落到常规镜像刻录。
-pub(super) fn burn_append(
-    job: &AppendJob<'_>,
-    log: &Log,
-) -> Result<Option<BurnOutcome>, String> {
+pub(super) fn burn_append(job: &AppendJob<'_>, log: &Log) -> Result<Option<BurnOutcome>, String> {
     if cancel::is_cancel_requested() {
         return Err(cancel::CANCEL_MESSAGE.to_string());
     }
@@ -629,8 +627,8 @@ pub(super) fn burn_append(
     )?;
 
     // SAFETY: 获取虚拟根目录，把本次新增的文件 / 目录挂进去
-    let root = unsafe { fs_image.Root() }
-        .map_err(|err| format_imapi_error("获取光盘根目录失败", &err))?;
+    let root =
+        unsafe { fs_image.Root() }.map_err(|err| format_imapi_error("获取光盘根目录失败", &err))?;
     let added_files = add_inputs_to_fsi(
         &root,
         &staged_inputs.resolved_inputs,
@@ -640,8 +638,7 @@ pub(super) fn burn_append(
     )?;
     if added_files == 0 && job.flags.on_conflict == BurnConflictPolicy::Skip {
         return Err(
-            "待追加的文件在光盘中均已存在（当前策略为「跳过同名文件」），无需重复刻录"
-                .to_string(),
+            "待追加的文件在光盘中均已存在（当前策略为「跳过同名文件」），无需重复刻录".to_string(),
         );
     }
 
@@ -839,11 +836,8 @@ fn write_stream_with_progress(
     let source_unknown: IUnknown = data_writer
         .cast()
         .map_err(|err| format_imapi_error("转换刻录引擎接口失败", &err))?;
-    let _connection = ConnectionGuard::advise(
-        &source_unknown,
-        &DDiscFormat2DataEvents::IID,
-        &sink_unknown,
-    )?;
+    let _connection =
+        ConnectionGuard::advise(&source_unknown, &DDiscFormat2DataEvents::IID, &sink_unknown)?;
 
     // SAFETY: `stream` 是合法的只读 `IStream`，进度通过已注册的连接点回调送出
     let write_result = unsafe { data_writer.Write(stream) };
@@ -859,7 +853,17 @@ fn write_stream_with_progress(
     Ok(())
 }
 
-/// 快速擦除可擦写光盘（带实时进度日志）
+/// 判断当前光驱内的介质是否为支持直接从头整盘覆写的可重写光盘（如已格式化的 DVD+RW / DVD-RAM）
+fn is_recorder_overwrite_only(recorder: &IDiscRecorder2) -> bool {
+    let Ok(data_writer) = prepare_data_writer(recorder) else {
+        return false;
+    };
+    // SAFETY: `data_writer` 已绑定 `recorder`，只读查询当前介质状态位
+    unsafe { data_writer.CurrentMediaStatus() }
+        .is_ok_and(|state| (state.0 & IMAPI_FORMAT2_DATA_MEDIA_STATE_OVERWRITE_ONLY.0) != 0)
+}
+
+/// 快速擦除可擦写光盘（带实时进度日志；对支持直接整盘覆写的 DVD+RW / DVD-RAM 自动交由后续流式覆写）
 fn erase_media(recorder: &IDiscRecorder2, log: &Log) -> Result<(), String> {
     if cancel::is_cancel_requested() {
         return Err(cancel::CANCEL_MESSAGE.to_string());
@@ -876,8 +880,16 @@ fn erase_media(recorder: &IDiscRecorder2, log: &Log) -> Result<(), String> {
 
     let erasable = unsafe { eraser.IsCurrentMediaSupported(recorder) }.unwrap_or(VARIANT_FALSE);
     if erasable == VARIANT_FALSE {
+        if is_recorder_overwrite_only(recorder) {
+            crate::contract::emit_log(
+                log.as_ref(),
+                "当前可重写光盘支持直接整盘覆写，跳过独立擦除步骤，开刻后将从头覆盖并释放全部空间"
+                    .to_string(),
+            );
+            return Ok(());
+        }
         return Err(
-            "当前光盘介质不可擦除（仅 CD-RW / DVD-RW / BD-RE 等可擦写光盘支持 --blank）"
+            "当前光盘介质不可擦除（仅 CD-RW / DVD-RW / DVD+RW / DVD-RAM / BD-RE 等可重写光盘支持 --blank）"
                 .to_string(),
         );
     }
@@ -915,7 +927,10 @@ fn maybe_eject(recorder: &IDiscRecorder2, flags: &BurnFlags, log: &Log) {
     if let Err(err) = unsafe { recorder.EjectMedia() } {
         crate::contract::emit_log(
             log.as_ref(),
-            format!("刻录已完成，但自动弹出托盘失败（可手动弹出）：{}", err.message()),
+            format!(
+                "刻录已完成，但自动弹出托盘失败（可手动弹出）：{}",
+                err.message()
+            ),
         );
     }
 }
@@ -1202,9 +1217,7 @@ fn add_file_to_fsi(
                 })?;
                 crate::contract::emit_log(
                     log.as_ref(),
-                    format!(
-                        "覆盖光盘同名文件目录入口（原版占用的旧物理扇区仍保留）: {raw_name}"
-                    ),
+                    format!("覆盖光盘同名文件目录入口（原版占用的旧物理扇区仍保留）: {raw_name}"),
                 );
             }
             BurnConflictPolicy::Rename | BurnConflictPolicy::Overwrite => {
@@ -1440,7 +1453,8 @@ impl IDispatch_Impl for DataEventsSink_Impl {
             // SAFETY: COM 按契约传入有效 `DISPPARAMS`，`rgvarg` 参数顺序与 IDL 相反
             let params = unsafe { &*pdispparams };
             if !params.rgvarg.is_null() && params.cArgs >= 2 {
-                let args = unsafe { std::slice::from_raw_parts(params.rgvarg, params.cArgs as usize) };
+                let args =
+                    unsafe { std::slice::from_raw_parts(params.rgvarg, params.cArgs as usize) };
                 let progress = variant_to_dispatch(&args[0]);
                 let object = variant_to_dispatch(&args[1]);
                 self.handle_update(object, progress);
@@ -1479,8 +1493,7 @@ impl EraseEventsSink {
     fn handle_update(&self, elapsed_seconds: i32, estimated_total_seconds: i32) {
         let now = Instant::now();
         let mut guard = self.last_progress_at.lock().expect("擦除进度锁");
-        let due = guard
-            .is_none_or(|previous| now.duration_since(previous) >= PROGRESS_INTERVAL);
+        let due = guard.is_none_or(|previous| now.duration_since(previous) >= PROGRESS_INTERVAL);
         if !due {
             return;
         }
@@ -1539,7 +1552,8 @@ impl IDispatch_Impl for EraseEventsSink_Impl {
             // SAFETY: `Update(object, elapsedSeconds, estimatedTotalSeconds)` 参数逆序存放
             let params = unsafe { &*pdispparams };
             if !params.rgvarg.is_null() && params.cArgs >= 3 {
-                let args = unsafe { std::slice::from_raw_parts(params.rgvarg, params.cArgs as usize) };
+                let args =
+                    unsafe { std::slice::from_raw_parts(params.rgvarg, params.cArgs as usize) };
                 let estimated = variant_to_i32(&args[0]).unwrap_or(0);
                 let elapsed = variant_to_i32(&args[1]).unwrap_or(0);
                 self.handle_update(elapsed, estimated);
@@ -1573,10 +1587,9 @@ fn safearray_len(array: *const SAFEARRAY) -> usize {
         return 0;
     }
     // SAFETY: 读取一维 SAFEARRAY 的上下界
-    let (Ok(lower), Ok(upper)) = (
-        unsafe { SafeArrayGetLBound(array, 1) },
-        unsafe { SafeArrayGetUBound(array, 1) },
-    ) else {
+    let (Ok(lower), Ok(upper)) = (unsafe { SafeArrayGetLBound(array, 1) }, unsafe {
+        SafeArrayGetUBound(array, 1)
+    }) else {
         return 0;
     };
     if upper < lower {
@@ -1797,9 +1810,8 @@ fn choose_write_speed(
     supported_speeds: &[i32],
 ) -> i32 {
     let target = requested_multiplier.saturating_mul(base_sectors_per_second(media_type));
-    let upper_bound = target
-        .saturating_mul(SPEED_TOLERANCE_NUMERATOR)
-        / SPEED_TOLERANCE_DENOMINATOR;
+    let upper_bound =
+        target.saturating_mul(SPEED_TOLERANCE_NUMERATOR) / SPEED_TOLERANCE_DENOMINATOR;
 
     let mut valid: Vec<i32> = supported_speeds
         .iter()
@@ -1908,7 +1920,9 @@ fn translate_imapi_hresult(code: HRESULT) -> Option<&'static str> {
     {
         Some("当前光盘介质不可擦除（仅 CD-RW / DVD-RW / BD-RE 等可擦写光盘支持 --blank）")
     } else if code == IMAPI_E_INCOMPATIBLE_PREVIOUS_SESSION {
-        Some("这张盘可能是 Windows 类似于 U 盘私有格式，仅支持在 Windows 资源管理器中继续写入，跨系统通用追加请换空白盘用 zpack 刻录")
+        Some(
+            "这张盘可能是 Windows 类似于 U 盘私有格式，仅支持在 Windows 资源管理器中继续写入，跨系统通用追加请换空白盘用 zpack 刻录",
+        )
     } else if code == IMAPI_E_DUP_NAME {
         Some("光盘目录中存在重名条目")
     } else if code == IMAPI_E_WORKING_DIRECTORY_SPACE {
@@ -1930,8 +1944,14 @@ mod tests {
         assert_eq!(media_type_name(IMAPI_MEDIA_TYPE_DVDDASHRW), "DVD-RW");
         assert_eq!(media_type_name(IMAPI_MEDIA_TYPE_DVDPLUSR), "DVD+R");
         assert_eq!(media_type_name(IMAPI_MEDIA_TYPE_DVDPLUSRW), "DVD+RW");
-        assert_eq!(media_type_name(IMAPI_MEDIA_TYPE_DVDPLUSR_DUALLAYER), "DVD+R DL");
-        assert_eq!(media_type_name(IMAPI_MEDIA_TYPE_DVDDASHR_DUALLAYER), "DVD-R DL");
+        assert_eq!(
+            media_type_name(IMAPI_MEDIA_TYPE_DVDPLUSR_DUALLAYER),
+            "DVD+R DL"
+        );
+        assert_eq!(
+            media_type_name(IMAPI_MEDIA_TYPE_DVDDASHR_DUALLAYER),
+            "DVD-R DL"
+        );
         assert_eq!(media_type_name(IMAPI_MEDIA_TYPE_BDR), "BD-R");
         assert_eq!(media_type_name(IMAPI_MEDIA_TYPE_BDRE), "BD-RE");
         assert_eq!(media_type_name(IMAPI_MEDIA_TYPE_UNKNOWN), "");
@@ -1979,10 +1999,22 @@ mod tests {
     #[test]
     fn speed_selection_aligns_to_drive_tiers() {
         let dvd_tiers = [5410, 2705];
-        assert_eq!(choose_write_speed(IMAPI_MEDIA_TYPE_DVDDASHR, 4, &dvd_tiers), 2705);
-        assert_eq!(choose_write_speed(IMAPI_MEDIA_TYPE_DVDDASHR, 8, &dvd_tiers), 5410);
-        assert_eq!(choose_write_speed(IMAPI_MEDIA_TYPE_DVDDASHR, 16, &dvd_tiers), 5410);
-        assert_eq!(choose_write_speed(IMAPI_MEDIA_TYPE_DVDDASHR, 2, &dvd_tiers), 2705);
+        assert_eq!(
+            choose_write_speed(IMAPI_MEDIA_TYPE_DVDDASHR, 4, &dvd_tiers),
+            2705
+        );
+        assert_eq!(
+            choose_write_speed(IMAPI_MEDIA_TYPE_DVDDASHR, 8, &dvd_tiers),
+            5410
+        );
+        assert_eq!(
+            choose_write_speed(IMAPI_MEDIA_TYPE_DVDDASHR, 16, &dvd_tiers),
+            5410
+        );
+        assert_eq!(
+            choose_write_speed(IMAPI_MEDIA_TYPE_DVDDASHR, 2, &dvd_tiers),
+            2705
+        );
         assert_eq!(choose_write_speed(IMAPI_MEDIA_TYPE_CDR, 16, &[]), 16 * 75);
         assert_eq!(choose_write_speed(IMAPI_MEDIA_TYPE_BDR, 4, &[]), 4 * 2195);
     }
@@ -2005,7 +2037,10 @@ mod tests {
             translate_imapi_hresult(E_IMAPI_ERASE_MEDIA_NOT_ERASABLE)
                 .is_some_and(|text| text.contains("--blank"))
         );
-        assert_eq!(translate_imapi_hresult(HRESULT(0x8000_FFFF_u32 as i32)), None);
+        assert_eq!(
+            translate_imapi_hresult(HRESULT(0x8000_FFFF_u32 as i32)),
+            None
+        );
     }
 
     #[test]

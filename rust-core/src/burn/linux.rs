@@ -200,8 +200,8 @@ fn probe_sysfs_drives(
 
         let mut candidates = build_direct_access_candidates(drive, is_mounted, sr_rw, sg_rw);
         if candidates.is_empty() {
-            let can_sudo =
-                *sudo_checked.get_or_insert_with(|| can_run_noninteractive_sudo_xorriso(xorriso_bin));
+            let can_sudo = *sudo_checked
+                .get_or_insert_with(|| can_run_noninteractive_sudo_xorriso(xorriso_bin));
             if can_sudo {
                 candidates = build_sudo_access_candidates(drive, is_mounted);
             }
@@ -222,8 +222,8 @@ fn probe_sysfs_drives(
 
         // 若普通权限节点因挂载锁等原因未能打开，最后尝试一次免密 sudo 兜底
         if probed_device.is_none() && !candidates.iter().any(|c| c.mode.use_sudo) {
-            let can_sudo =
-                *sudo_checked.get_or_insert_with(|| can_run_noninteractive_sudo_xorriso(xorriso_bin));
+            let can_sudo = *sudo_checked
+                .get_or_insert_with(|| can_run_noninteractive_sudo_xorriso(xorriso_bin));
             if can_sudo {
                 for candidate in &build_sudo_access_candidates(drive, is_mounted) {
                     if let Some(toc_text) = run_xorriso_toc(xorriso_bin, candidate) {
@@ -266,16 +266,17 @@ fn build_direct_access_candidates(
         },
         dev_node: drive.block_path.clone(),
     });
-    let sg_target = sg_rw
-        .then_some(drive.sg_path.as_ref())
-        .flatten()
-        .map(|sg| XorrisoAccessTarget {
-            mode: XorrisoInvokeMode {
-                use_sudo: false,
-                use_sg_family: true,
-            },
-            dev_node: sg.clone(),
-        });
+    let sg_target =
+        sg_rw
+            .then_some(drive.sg_path.as_ref())
+            .flatten()
+            .map(|sg| XorrisoAccessTarget {
+                mode: XorrisoInvokeMode {
+                    use_sudo: false,
+                    use_sg_family: true,
+                },
+                dev_node: sg.clone(),
+            });
 
     if is_mounted {
         if let Some(sg) = sg_target {
@@ -434,7 +435,10 @@ fn list_devices_via_xorriso_scan(xorriso_bin: &Path) -> Result<Vec<BurnDevice>, 
     if is_no_drives_found(&combined) || output.exit_code == 0 {
         return Ok(Vec::new());
     }
-    Err(format!("xorriso -devices 失败: {}", failure_reason(&output)))
+    Err(format!(
+        "xorriso -devices 失败: {}",
+        failure_reason(&output)
+    ))
 }
 
 fn can_run_noninteractive_sudo_xorriso(xorriso_bin: &Path) -> bool {
@@ -442,14 +446,8 @@ fn can_run_noninteractive_sudo_xorriso(xorriso_bin: &Path) -> bool {
         return false;
     }
     let mut probe = Command::new("sudo");
-    probe.args([
-        "-n",
-        "--",
-        &xorriso_bin.to_string_lossy(),
-        "-version",
-    ]);
-    run_with_lines(&mut probe, "sudo", None, |_| {})
-        .is_ok_and(|out| out.exit_code == 0)
+    probe.args(["-n", "--", &xorriso_bin.to_string_lossy(), "-version"]);
+    run_with_lines(&mut probe, "sudo", None, |_| {}).is_ok_and(|out| out.exit_code == 0)
 }
 
 fn collect_devices_from_output(
@@ -586,7 +584,10 @@ fn find_paired_sg_node(device_meta_dir: &Path, dev_dir: &Path) -> Option<String>
 
 /// 若传入的是 `/dev/sgM`，反查 `/sys/class/scsi_generic/sgM/device/block/srN` 归一为 `/dev/srN`
 fn resolve_block_device_for_optical(device_path: &str) -> String {
-    let Some(leaf) = Path::new(device_path).file_name().and_then(|os| os.to_str()) else {
+    let Some(leaf) = Path::new(device_path)
+        .file_name()
+        .and_then(|os| os.to_str())
+    else {
         return device_path.to_owned();
     };
     if !is_sg_device_name(leaf) {
@@ -612,7 +613,9 @@ fn resolve_block_device_for_optical(device_path: &str) -> String {
 }
 
 fn format_sysfs_drive_label(drive: &SysfsOpticalDrive) -> String {
-    let label = format!("{} {}", drive.vendor, drive.product).trim().to_owned();
+    let label = format!("{} {}", drive.vendor, drive.product)
+        .trim()
+        .to_owned();
     if label.is_empty() {
         drive.block_path.clone()
     } else {
@@ -718,6 +721,12 @@ fn resolve_burn_access_target(
     }
 }
 
+/// 判断介质类型是否支持随机整盘覆写（如 `DVD+RW` / `DVD+RW DL` / `DVD-RAM`）
+fn is_overwritable_media(media: &str) -> bool {
+    let trimmed = media.trim();
+    trimmed.starts_with("DVD+RW") || trimmed.starts_with("DVD-RAM")
+}
+
 /// 把镜像写进光盘：xorriso 的 cdrecord 外壳（不封盘加 -multi，以后还能追加；--close 不加）
 pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
     let Some(xorriso_bin) = program_on_path("xorriso") else {
@@ -749,8 +758,12 @@ pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
     if job.flags.speed > 0 {
         tail_args.push(format!("speed={}", job.flags.speed));
     }
-    if job.flags.blank {
-        // 按介质自动选擦除方式（CD-RW / DVD-RW 的擦法不同）
+    if job.flags.blank
+        || (is_overwritable_media(&job.device.media)
+            && !job.device.status.is_empty()
+            && job.device.status != "blank")
+    {
+        // 按介质自动选擦除或重格式化方式（覆盖 CD-RW / DVD-RW / DVD+RW / DVD-RAM / BD-RE）
         tail_args.push("blank=as_needed".to_string());
     }
     if !job.flags.close {
@@ -804,10 +817,7 @@ struct AppendPlan {
 /// - 经 `xorriso -indev` 导入原盘完整 ISO9660 / Rock Ridge / Joliet 目录树并自动按 NWA 重定位新区段 LBA；
 /// - 若检测与开刻之间光盘已变成空白盘，返回 `Ok(None)` 交回上层走 `master_image`（支持 >4 GiB ISO+UDF 桥）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn burn_append(
-    job: &AppendJob<'_>,
-    log: &Log,
-) -> Result<Option<BurnOutcome>, String> {
+pub(super) fn burn_append(job: &AppendJob<'_>, log: &Log) -> Result<Option<BurnOutcome>, String> {
     if cancel::is_cancel_requested() {
         return Err(cancel::CANCEL_MESSAGE.to_string());
     }
@@ -1141,8 +1151,7 @@ fn plan_append_operations(
 
     if plan.files.is_empty() && plan.empty_dirs.is_empty() {
         return Err(
-            "待追加的文件在光盘中均已存在（当前策略为「跳过同名文件」），无需重复刻录"
-                .to_string(),
+            "待追加的文件在光盘中均已存在（当前策略为「跳过同名文件」），无需重复刻录".to_string(),
         );
     }
 
@@ -1473,7 +1482,8 @@ fn apply_media_lines(device: &mut BurnDevice, toc: &str) {
         });
         device.total_bytes = total;
         device.used_bytes = used;
-        device.free_bytes = free.or_else(|| (device.status == "full" && total.is_some()).then_some(0));
+        device.free_bytes =
+            free.or_else(|| (device.status == "full" && total.is_some()).then_some(0));
     }
 }
 
@@ -1866,6 +1876,11 @@ R:1: drwxr-xr-x    1 0        0               0 Dec 27 22:30 '/'\n";
 
         assert_eq!(format_native_xorriso_speed(8, "DVD-R"), "8xDVD");
         assert_eq!(format_native_xorriso_speed(4, "BD-RE"), "4xBD");
+        assert!(is_overwritable_media("DVD+RW"));
+        assert!(is_overwritable_media("DVD+RW DL"));
+        assert!(is_overwritable_media("DVD-RAM"));
+        assert!(!is_overwritable_media("DVD-RW"));
+        assert!(!is_overwritable_media("DVD-R"));
         assert!(
             translate_xorriso_progress_line(
                 "xorriso : UPDATE : Writing:       1440s   42.5%   fifo  98%  buf  99%   4.0xD"

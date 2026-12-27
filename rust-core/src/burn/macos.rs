@@ -163,12 +163,7 @@ fn device_row(index: usize, info: Option<RawRef>, status: Option<RawRef>) -> Bur
     BurnDevice {
         index,
         path: bsd_name
-            .map(|name| {
-                Path::new("/dev")
-                    .join(name)
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            .map(|name| Path::new("/dev").join(name).to_string_lossy().into_owned())
             .unwrap_or_default(),
         vendor: string_value(dictionary_value(info, key!(DRDeviceVendorNameKey)))
             .unwrap_or_default(),
@@ -194,10 +189,16 @@ fn media_capacity(
     if resolved_status == "no-media" || media_info.is_none() {
         return (None, None, None);
     }
-    let used = number_u64(dictionary_value(media_info, key!(DRDeviceMediaBlocksUsedKey)))
-        .map(|blocks| blocks.saturating_mul(DISC_SECTOR_BYTES));
-    let free = number_u64(dictionary_value(media_info, key!(DRDeviceMediaBlocksFreeKey)))
-        .map(|blocks| blocks.saturating_mul(DISC_SECTOR_BYTES));
+    let used = number_u64(dictionary_value(
+        media_info,
+        key!(DRDeviceMediaBlocksUsedKey),
+    ))
+    .map(|blocks| blocks.saturating_mul(DISC_SECTOR_BYTES));
+    let free = number_u64(dictionary_value(
+        media_info,
+        key!(DRDeviceMediaBlocksFreeKey),
+    ))
+    .map(|blocks| blocks.saturating_mul(DISC_SECTOR_BYTES));
     let overwritable = number_u64(dictionary_value(
         media_info,
         key!(DRDeviceMediaBlocksOverwritableKey),
@@ -383,8 +384,7 @@ pub(super) fn preflight_media(device: &BurnDevice, flags: &BurnFlags) -> Result<
     };
     match device.status.as_str() {
         "no-media" => Err(
-            "所选刻录机内未检测到光盘（可能未放入光盘或托盘未合上），请放好光盘后重试"
-                .to_string(),
+            "所选刻录机内未检测到光盘（可能未放入光盘或托盘未合上），请放好光盘后重试".to_string(),
         ),
         "appendable" if !flags.blank && !is_overwritable_media(&device.media) => {
             if is_erasable_media(&device.media) {
@@ -416,7 +416,17 @@ pub(super) fn preflight_media(device: &BurnDevice, flags: &BurnFlags) -> Result<
 pub(super) fn burn_image(job: &BurnJob<'_>, log: &Log) -> Result<(), String> {
     preflight_media(job.device, job.flags)?;
     if job.flags.blank {
-        erase(job.device, log)?;
+        if is_overwritable_media(&job.device.media) {
+            crate::contract::emit_log(
+                log.as_ref(),
+                format!(
+                    "{} 支持直接整盘覆写，跳过独立擦除步骤，开刻后将从头覆盖并释放全部空间",
+                    job.device.media
+                ),
+            );
+        } else {
+            erase(job.device, log)?;
+        }
     }
     let mut command = Command::new("hdiutil");
     command
@@ -743,7 +753,10 @@ mod tests {
                 Some(2_189_504 * DISC_SECTOR_BYTES),
             )
         );
-        assert_eq!(media_capacity("no-media", append_media_info.get()), (None, None, None));
+        assert_eq!(
+            media_capacity("no-media", append_media_info.get()),
+            (None, None, None)
+        );
     }
 
     /// 状态字典的几种样子：没介质、可追加、已写满、正在换盘
