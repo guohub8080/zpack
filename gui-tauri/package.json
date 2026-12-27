@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:kylin": "tsc --noEmit && vite build --mode kylin",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "tauri": "tauri"

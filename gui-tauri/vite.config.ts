@@ -4,14 +4,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig, normalizePath, type Plugin } from "vite";
+import { defineConfig, normalizePath, type Alias, type Plugin } from "vite";
 import { isString } from "es-toolkit/predicate";
 import { defaultTo } from "es-toolkit/compat";
 
 const currentDir = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
 const repoRoot = path.resolve(currentDir, "..");
 
-/** 兼顾银河麒麟 V10 SP1 等信创旧版奇安信/Chromium 内核的编译基线（Chrome 78） */
+/** 仅银河麒麟 V10 SP1（`--mode kylin` 或 `ZPACK_TARGET=kylin`）启用 Chrome 78 降级基线 */
 const LEGACY_CHROMIUM_BUILD_TARGET = "chrome78";
 
 /** LightningCSS 版本位编码（major << 16） */
@@ -19,6 +19,9 @@ const LIGHTNINGCSS_CHROME78_VERSION = 78 << 16;
 
 /** 选择器伪类展开最大迭代轮次（防止极端嵌套死循环） */
 const MAX_PSEUDO_EXPAND_PASSES = 12;
+
+/** Kylin 降级产物独立输出目录（放在已忽略的 `dev_temp/` 下，绝不覆盖现代端 `gui-tauri/dist/`） */
+const KYLIN_DIST_OUT_DIR = path.resolve(repoRoot, "dev_temp", "gui-kylin-dist");
 
 interface PostcssDeclNode {
   prop: string;
@@ -230,8 +233,8 @@ function lowerWhereAndIsSelectors(selectorList: string): string {
 }
 
 /**
- * 将 Tailwind CSS v4 产出的现代 CSS 语法（`@layer`、`oklch`/`oklab`、`:where`/`:is`、独立 `translate`/`scale`/`rotate`、`inset`）
- * 无损降级到 Chrome 78 基线，彻底消除银河麒麟奇安信浏览器等旧 Chromium 内核丢弃整张样式表的白屏/裸奔隐患。
+ * 仅在 Kylin 构建模式下将 Tailwind CSS v4 产出的现代 CSS（`@layer`、`oklch`/`oklab`、`:where`/`:is`、独立 `translate`/`scale`/`rotate`、`inset`）
+ * 无损降级到 Chrome 78 基线；macOS / Windows 现代构建完全不执行本转换。
  */
 function lowerCssForLegacyChromium(rawCssBytes: Uint8Array, fileName: string): string {
   const firstPass = lightningCssLib.transform({
@@ -334,7 +337,7 @@ function legacyChromiumCssCompatPlugin(): Plugin {
 /**
  * 零入库、全离线挂载 pdfjs-dist 的 CMap / 标准字体 / WASM 解码器：
  * - dev 模式由开发服务器直接从 node_modules 提供，无需复制进 public/；
- * - build 模式随构建复制到 dist/ 供 Tauri 离线打包，不污染 Git 仓库。
+ * - build 模式随构建复制到对应 outDir（现代为 `dist/`，Kylin 为 `dev_temp/gui-kylin-dist/`）。
  */
 function pdfjsStaticAssetsPlugin(): Plugin {
   let outDir = path.resolve(currentDir, "dist");
@@ -385,45 +388,77 @@ function pdfjsStaticAssetsPlugin(): Plugin {
   };
 }
 
-export default defineConfig({
-  root: normalizePath(currentDir),
-  plugins: [react(), tailwindcss(), pdfjsStaticAssetsPlugin(), legacyChromiumCssCompatPlugin()],
-  clearScreen: false,
-  resolve: {
-    alias: [
-      {
-        find: "@",
-        replacement: path.resolve(currentDir, "src"),
-      },
-      {
-        find: /^pdfjs-dist$/,
-        replacement: path.resolve(
-          currentDir,
-          "node_modules",
-          "pdfjs-dist",
-          "legacy",
-          "build",
-          "pdf.mjs",
-        ),
-      },
-    ],
-  },
-  worker: {
-    format: "iife",
-  },
-  build: {
-    target: LEGACY_CHROMIUM_BUILD_TARGET,
-    cssTarget: LEGACY_CHROMIUM_BUILD_TARGET,
-  },
-  server: {
-    port: 1420,
-    strictPort: true,
-    watch: {
-      ignored: ["**/src-tauri/**"],
+export default defineConfig(({ mode }) => {
+  const isKylinBuild = mode === "kylin" || process.env.ZPACK_TARGET === "kylin";
+  const aliases: Alias[] = isKylinBuild
+    ? [
+        {
+          find: "@",
+          replacement: path.resolve(currentDir, "src"),
+        },
+        {
+          find: /^pdfjs-dist$/,
+          replacement: path.resolve(
+            currentDir,
+            "node_modules",
+            "pdfjs-dist",
+            "legacy",
+            "build",
+            "pdf.mjs",
+          ),
+        },
+      ]
+    : [
+        {
+          find: /^@\/lib\/polyfills$/,
+          replacement: path.resolve(currentDir, "src", "lib", "polyfills.modern.ts"),
+        },
+        {
+          find: /^@\/lib\/pdfWorkerEntry$/,
+          replacement: path.resolve(currentDir, "src", "lib", "pdfWorkerEntry.modern.ts"),
+        },
+        {
+          find: "@",
+          replacement: path.resolve(currentDir, "src"),
+        },
+      ];
+
+  const plugins: Plugin[] = [react(), tailwindcss(), pdfjsStaticAssetsPlugin()];
+  if (isKylinBuild) {
+    plugins.push(legacyChromiumCssCompatPlugin());
+  }
+
+  return {
+    root: normalizePath(currentDir),
+    plugins,
+    clearScreen: false,
+    resolve: {
+      alias: aliases,
     },
-    fs: {
-      // 直接复用仓库已有 rust-gui/assets/fonts/*.woff2，避免 18MB 字体重复入库
-      allow: [normalizePath(repoRoot)],
+    worker: {
+      format: isKylinBuild ? "iife" : "es",
     },
-  },
+    build: isKylinBuild
+      ? {
+          outDir: normalizePath(KYLIN_DIST_OUT_DIR),
+          emptyOutDir: true,
+          target: LEGACY_CHROMIUM_BUILD_TARGET,
+          cssTarget: LEGACY_CHROMIUM_BUILD_TARGET,
+        }
+      : {
+          outDir: "dist",
+          emptyOutDir: true,
+        },
+    server: {
+      port: 1420,
+      strictPort: true,
+      watch: {
+        ignored: ["**/src-tauri/**"],
+      },
+      fs: {
+        // 直接复用仓库已有 rust-gui/assets/fonts/*.woff2，避免 18MB 字体重复入库
+        allow: [normalizePath(repoRoot)],
+      },
+    },
+  };
 });
