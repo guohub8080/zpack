@@ -1,6 +1,6 @@
 ---
 id: release-001-embedded-kylin-tarball-and-installer
-status: IN_PROGRESS
+status: READY_FOR_REVIEW
 owner: release-worker
 base_commit: baeb009
 platforms_required:
@@ -46,13 +46,13 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：`d8e8054`
+- **交付提交**：`7b42717`
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| macos | `darwin/arm64`（`exdevai verify rust` 全绿、`sh -n`/`bash -n`/`release.yml` YAML 校验、`install.sh` 5 项本地 HTTP 模拟含 SHA256 篡改拦截全过、`exdevai check` 6/6） | `d8e8054` | `rc=0` | PASS |
-| linux | `ubuntu:20.04 (linux/amd64, GLIBC_2.30<=2.31, xorriso 多区段续刻/目录树展开/SMB 解析/流式拖放/深色 CSS/SUDO_USER 覆盖安装 E2E 全通, sha256sum -c OK)` | `d8e8054` | `rc=0` | PASS |
+| macos | `darwin/arm64`（`exdevai verify rust` 全绿、`sh -n`/`bash -n`/`release.yml` YAML 校验、`install.sh` 5 项本地 HTTP 模拟含 SHA256 篡改拦截全过、`exdevai check` 6/6） | `7b42717` | `rc=0` | PASS |
+| linux | `ubuntu:20.04 (linux/amd64, GLIBC_2.30<=2.31, xorriso 多区段续刻/目录树展开/SMB 解析/流式拖放/深色 CSS/SUDO_USER 覆盖安装 E2E 全通, sha256sum -c OK)` | `7b42717` | `rc=0` | PASS |
 
 - **写锁自检**：`exdevai scope handoffs/active/release-001-embedded-kylin-tarball-and-installer.md` → `rc=0`
 - **待裁决 / 阻塞项**：无
