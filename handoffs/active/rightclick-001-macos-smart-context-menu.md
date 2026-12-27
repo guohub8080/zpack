@@ -1,6 +1,6 @@
 ---
 id: rightclick-001-macos-smart-context-menu
-status: IN_PROGRESS
+status: READY_FOR_REVIEW
 owner: rightclick-worker
 base_commit: a535e37
 platforms_required:
@@ -42,12 +42,12 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：见本提交（`rightclick-001` 独立职责提交）
+- **交付提交**：`ca505be`
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| macos | `darwin/arm64`（macOS Apple Silicon + Xcode Release + Apple Development 签名） | `HEAD` | `bash build_cli/mac/build.sh`（82M，0 brew 依赖）`rc=0`；`bash gui-tauri/scripts/install-macos.sh`（`/Applications/zpack.app` 114M，验签通过）`rc=0`；`bash ui/right-click/macos/build-xcode.sh`（Xcode 编译 + Hardened Runtime 验签 + LaunchServices/pluginkit 唯一真身四项验收全绿）`rc=0`；内嵌引擎 `zpack suggest` 对 zip/pdf/png 实测正常；`exdevai check` 6/6 `rc=0` | PASS |
+| macos | `darwin/arm64`（macOS Apple Silicon + Xcode Release + Apple Development 签名） | `ca505be` | `bash build_cli/mac/build.sh`（82M，0 brew 依赖）`rc=0`；`bash gui-tauri/scripts/install-macos.sh`（`/Applications/zpack.app` 114M，验签通过）`rc=0`；`bash ui/right-click/macos/build-xcode.sh`（Xcode 编译 + Hardened Runtime 验签 + LaunchServices/pluginkit 唯一真身四项验收全绿）`rc=0`；内嵌引擎 `zpack suggest` 对 zip/pdf/png 实测正常；`exdevai check` 6/6 `rc=0` | PASS |
 
 - **写锁自检**：`exdevai scope handoffs/active/rightclick-001-macos-smart-context-menu.md` → `rc=0`
 - **待裁决 / 阻塞项**：无
