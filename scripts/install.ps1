@@ -12,11 +12,17 @@
   $env:ZPACK_INSTALL_DIR="D:\Tools\zpack"; irm https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.ps1 | iex
 
 .EXAMPLE
+  # 安装或拉取桌面版安装包（gui）
+  $env:ZPACK_EDITION="gui"; irm https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.ps1 | iex
+
+.EXAMPLE
   # 仅拉取离线压缩包到桌面（适合刻盘）
   $env:ZPACK_DOWNLOAD_ONLY="1"; $env:ZPACK_INSTALL_DIR="$HOME\Desktop"; irm https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.ps1 | iex
 #>
 param(
   [string]$Dir = $env:ZPACK_INSTALL_DIR,
+  [ValidateSet("cli", "gui")]
+  [string]$Edition = $(if ($env:ZPACK_EDITION) { $env:ZPACK_EDITION } else { "cli" }),
   [string]$Version = $(if ($env:ZPACK_VERSION) { $env:ZPACK_VERSION } else { "latest" }),
   [string]$Repo = $(if ($env:ZPACK_REPO) { $env:ZPACK_REPO } else { "guohub8080/zpack" }),
   [string]$Mirror = $env:ZPACK_GITHUB_MIRROR,
@@ -34,7 +40,7 @@ if (-not $NoModifyPath -and ($env:ZPACK_NO_MODIFY_PATH -eq "1" -or $env:ZPACK_NO
   $NoModifyPath = $true
 }
 
-$Asset = "zpack-windows-x86_64.zip"
+$Asset = if ($Edition -eq "gui") { "zpack-windows-x86_64-setup.exe" } else { "zpack-windows-x86_64.zip" }
 
 if ([string]::IsNullOrWhiteSpace($Dir)) {
   if ($DownloadOnly) {
@@ -98,12 +104,20 @@ try {
   $ResolvedDir = (Resolve-Path -Path $Dir).Path
 
   if ($DownloadOnly) {
-    $DestZip = Join-Path $ResolvedDir $Asset
-    Copy-Item -Path $ZipPath -Destination $DestZip -Force
+    $DestAsset = Join-Path $ResolvedDir $Asset
+    Copy-Item -Path $ZipPath -Destination $DestAsset -Force
     if ($ExpectedSha) {
-      Set-Content -Path "$DestZip.sha256" -Value "$ExpectedSha  $Asset" -Encoding ASCII
+      Set-Content -Path "$DestAsset.sha256" -Value "$ExpectedSha  $Asset" -Encoding ASCII
     }
-    Write-Host "✓ 离线压缩包已保存至: $DestZip"
+    Write-Host "✓ 离线安装包已保存至: $DestAsset"
+    return
+  }
+
+  if ($Edition -eq "gui") {
+    $SetupDest = Join-Path $ResolvedDir $Asset
+    Copy-Item -Path $ZipPath -Destination $SetupDest -Force
+    Write-Host "✓ 正在启动 Windows 桌面版安装向导: $SetupDest"
+    Start-Process -FilePath $SetupDest -Wait
     return
   }
 

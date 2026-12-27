@@ -136,24 +136,38 @@ jobs:
           if-no-files-found: error
 
   build-windows-x86_64:
-    name: Windows x86_64 MSVC 单文件（7-Zip + PP-OCRv5）
+    name: Windows x86_64 全静态单文件 + NSIS 桌面安装包（7-Zip + FFmpeg n9.0 + PP-OCRv5）
     runs-on: windows-latest
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v7
 
-      - name: 准备 Rust MSVC 工具链
-        run: |
-          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-          rustup default stable-x86_64-pc-windows-msvc
+      - name: 配置 MSYS2 UCRT64 全静态编译工具链
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git make perl diffutils tar xz curl
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libiconv
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-bzip2
+            mingw-w64-ucrt-x86_64-xz
+            mingw-w64-ucrt-x86_64-rust
 
-      - name: 缓存官方 7-Zip 25.01 静态库（zpack_7zcli.lib）
+      - name: 缓存 Windows 全静态底座（7-Zip + 编码器全家 + FFmpeg n9.0 + FFprobe n9.0）
         uses: actions/cache@v6
         with:
-          path: build_cli/windows/prefix/lib/zpack_7zcli.lib
-          key: win-sevenz-25.01-${{ hashFiles('build_cli/windows/sevenzip_static.sh', 'build_cli/windows/sevenzip_patch.pl', 'build_cli/windows/sevenzip_host/**') }}
+          path: build_cli/windows/prefix
+          key: win-ucrt64-full-prefix-v1-${{ hashFiles('build_cli/windows/deps_static.sh', 'build_cli/windows/ffprobe_static.sh', 'build_cli/windows/sevenzip_gnu_static.sh', 'build_cli/windows/sevenzip_patch.pl', 'build_cli/windows/sevenzip_host/**') }}
 
       - name: 缓存 PP-OCRv5-mobile 离线 OCR 权重
         uses: actions/cache@v6
@@ -168,30 +182,38 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            target/x86_64-pc-windows-msvc/release/deps
-            target/x86_64-pc-windows-msvc/release/build
-          key: win-cargo-msvc-${{ hashFiles('Cargo.lock') }}
+            target/x86_64-pc-windows-gnu/release/deps
+            target/x86_64-pc-windows-gnu/release/build
+            target/release/deps
+            target/release/build
+          key: win-cargo-full-v1-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            win-cargo-msvc-
+            win-cargo-full-v1-
 
-      - name: 构建 Windows 单文件并审计 PE 导入表
+      - name: 构建 Windows 全静态单文件引擎并审计 PE 导入表与内嵌能力
+        shell: msys2 {0}
         run: |
           bash build_cli/windows/build.sh deps
           bash build_cli/windows/build.sh build
 
-      - name: 冒烟并打包 zpack-windows-x86_64.zip
+      - name: 构建 Windows NSIS 桌面安装包并打包发行归档
         run: |
-          ./bin/zpack.exe --version
-          ocr_out="$(./bin/zpack.exe image ocr gui-tauri/src-tauri/icons/icon.png --engine builtin)"
-          echo "$ocr_out" | grep -q '"engine":"builtin-ppocrv5"'
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup default stable-x86_64-pc-windows-msvc
+          corepack enable
+          corepack prepare pnpm@latest --activate
+          bash build_cli/windows/build.sh installer
           mkdir -p dev_temp
           powershell -NoProfile -Command "Compress-Archive -Force -Path 'bin/zpack.exe' -DestinationPath 'dev_temp/zpack-windows-x86_64.zip'"
-          ls -lh dev_temp/zpack-windows-x86_64.zip
+          cp -f bin/zpack-windows-x86_64-setup.exe dev_temp/zpack-windows-x86_64-setup.exe
+          ls -lh dev_temp/zpack-windows-x86_64.zip dev_temp/zpack-windows-x86_64-setup.exe
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-windows
-          path: dev_temp/zpack-windows-x86_64.zip
+          path: |
+            dev_temp/zpack-windows-x86_64.zip
+            dev_temp/zpack-windows-x86_64-setup.exe
           if-no-files-found: error
 
   publish-release:
@@ -207,7 +229,7 @@ jobs:
       - name: 生成统一 SHA256SUMS.txt
         working-directory: release-staging
         run: |
-          sha256sum zpack-*.tar.gz zpack-*.zip > SHA256SUMS.txt
+          sha256sum zpack-*.tar.gz zpack-*.zip zpack-*-setup.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 
