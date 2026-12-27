@@ -36,4 +36,12 @@ RUN curl -sSL --retry 3 https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/nasm-
  && rm -rf /tmp/nasm.tar.xz /tmp/nasm-src \
  && nasm -v
 
+# 预装与银河麒麟 V10 SP1 同版本的 xorriso / sudo / udev / acl，用于容器内多区段续刻与提权安装 E2E 验收
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    acl \
+    sudo \
+    udev \
+    xorriso \
+ && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /workspace
