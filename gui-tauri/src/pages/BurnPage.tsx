@@ -10,9 +10,11 @@ import { FileListCard } from "@/components/ui/FileListCard";
 import { FilePickActions } from "@/components/ui/FilePickActions";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
+import { Select, type SelectOption } from "@/components/ui/Select";
 import { Slider } from "@/components/ui/Slider";
 import { useApp } from "@/context/AppContext";
 import {
+  cleanupTransientDropPaths,
   inspectDiscMedia,
   inspectStorageLocation,
   pickFiles,
@@ -47,6 +49,26 @@ const EMPTY_DISC_SUMMARY: DiscExistingSummary = {
   entries: [],
   totalCount: 0,
 };
+
+/** 续刻同名文件冲突处理下拉选项 */
+const CONFLICT_POLICY_OPTIONS: SelectOption<BurnConflictPolicy>[] = [
+  {
+    value: "rename",
+    label: "自动改名并存（如 文件-2.ext，保留新旧两版）",
+  },
+  {
+    value: "skip",
+    label: "跳过同名文件（保留盘内旧文件）",
+  },
+  {
+    value: "overwrite",
+    label: "覆盖目录入口（显示新版，旧扇区仍占空间）",
+  },
+  {
+    value: "fail",
+    label: "遇同名即报错中止",
+  },
+];
 
 function optionalByteCount(raw: unknown): number | null {
   return isNumber(raw) && Number.isFinite(raw) && raw >= 0 ? raw : null;
@@ -140,17 +162,18 @@ function deviceCaution(
   blankBeforeBurn: boolean,
   holdsDiscImage: boolean,
   isMacHost: boolean,
+  pureUdfAppendBlocked: boolean,
 ): string | null {
   if (!device) {
     return null;
   }
   if (device.status === "no-media") {
-    return "所选刻录机内未检测到光盘（可能未放入光盘，或托盘打开后尚未合上）——放好光盘并合上托盘后点击右侧「刷新」";
+    return "未检测到光盘，放盘合舱后点「刷新」";
   }
   if (device.status === "full" && !overwritable && !(erasable && blankBeforeBurn)) {
     return erasable
-      ? "这张可擦写光盘已写满——如需重新写入，请勾选下方「先擦空再烧」或更换光盘"
-      : "这张光盘已封盘写满且不可擦除——请更换空白或可追加光盘后点击「刷新」";
+      ? "光盘已满，请勾选「先擦空再烧」或换盘"
+      : "光盘已封盘，请更换光盘";
   }
   if (
     isMacHost &&
@@ -159,8 +182,11 @@ function deviceCaution(
     !(erasable && blankBeforeBurn)
   ) {
     return erasable
-      ? "这张可擦写光盘已有历史刻录区段，macOS 系统刻录框架（DiscRecording）不支持多区段续刻——请勾选下方「先擦空再烧」重新写入，或更换空白光盘"
-      : "这张光盘已有历史刻录区段，macOS 系统刻录框架（DiscRecording）不支持多区段续刻（Windows 端通过 IMAPI2 原生支持）——请更换空白光盘后点击「刷新」";
+      ? "macOS 不支持续刻，请勾选「先擦空再烧」或换空白盘"
+      : "macOS 不支持多区段续刻，请换空白光盘";
+  }
+  if (pureUdfAppendBlocked) {
+    return "该盘为纯 UDF（U盘模式），Linux 无法混写续刻；请在 Windows 继续追加或换空白盘";
   }
   if (
     holdsDiscImage &&
@@ -169,8 +195,8 @@ function deviceCaution(
     !(erasable && blankBeforeBurn)
   ) {
     return erasable
-      ? "直接刻录 ISO/IMG 镜像需整盘写入——请勾选下方「先擦空再烧」，或改放普通文件追加写入"
-      : "直接刻录 ISO/IMG 镜像需使用空白光盘；向已有内容的光盘续刻请放入普通文件或文件夹";
+      ? "刻录镜像需整盘写入，请勾选「先擦空再烧」"
+      : "刻录镜像需使用空白光盘";
   }
   return null;
 }
@@ -184,19 +210,6 @@ function formatExistingEntrySize(entry: DiscExistingEntry): string {
     return childCount > 0 ? `${childCount} 项` : "文件夹";
   }
   return humanSize(defaultTo(entry.size, 0));
-}
-
-function conflictPolicyHint(policy: BurnConflictPolicy): string {
-  switch (policy) {
-    case "rename":
-      return "同名文件夹自动合并；同名文件自动改名为 文件-2.ext 并存，新旧版本均保留可见";
-    case "skip":
-      return "同名文件夹自动合并；光盘中已存在的同名文件自动跳过，仅写入新增文件";
-    case "overwrite":
-      return "同名文件夹自动合并；在新区段替换同名文件目录入口（原版占用的旧物理扇区不会释放）";
-    case "fail":
-      return "开刻前一旦检测到任何与原盘同路径的文件，立即报错中止，不动激光";
-  }
 }
 
 function ExistingDiscTreeNodes({
@@ -456,6 +469,13 @@ export function BurnPage() {
       !overwritable &&
       !willEraseExisting,
   );
+  const pureUdfAppendBlocked = Boolean(
+    !isMacHost &&
+      selectedDevice?.status === "appendable" &&
+      !overwritable &&
+      !willEraseExisting &&
+      discSummary.filesystem === "UDF",
+  );
   const caution = deviceCaution(
     selectedDevice,
     erasable,
@@ -463,6 +483,7 @@ export function BurnPage() {
     burnState.blankBeforeBurn,
     holdsDiscImage,
     isMacHost,
+    pureUdfAppendBlocked,
   );
 
   const discHasExistingContent = Boolean(
@@ -474,6 +495,7 @@ export function BurnPage() {
 
   const appendingExistingDisc =
     !isMacHost &&
+    !pureUdfAppendBlocked &&
     selectedDevice?.status === "appendable" &&
     !willEraseExisting &&
     !holdsDiscImage;
@@ -600,10 +622,16 @@ export function BurnPage() {
   };
 
   const handleRemove = (targetPath: string) => {
+    void cleanupTransientDropPaths([targetPath]);
     setBurnState((prev) => ({
       ...prev,
       entries: prev.entries.filter((item) => item.path !== targetPath),
     }));
+  };
+
+  const handleClearEntries = () => {
+    void cleanupTransientDropPaths(burnState.entries.map((item) => item.path));
+    setBurnState((prev) => ({ ...prev, entries: [] }));
   };
 
   const blockerText = (() => {
@@ -620,15 +648,18 @@ export function BurnPage() {
       return "未检测到刻录机";
     }
     if (selectedDevice?.status === "no-media") {
-      return "未检测到光盘（请放盘或合上托盘）";
+      return "未检测到光盘";
     }
     if (selectedDevice?.status === "full" && !overwritable && !willEraseExisting) {
-      return erasable ? "光盘已满，请先勾选先擦空再烧" : "光盘已封盘，请更换光盘";
+      return erasable ? "光盘已满，请先勾选擦空" : "光盘已封盘，请更换光盘";
     }
     if (macMultisessionBlocked) {
       return erasable
-        ? "macOS 不支持续刻，请先勾选先擦空再烧"
-        : "macOS 不支持多区段续刻，请换空白光盘";
+        ? "macOS 不支持续刻，请先擦空"
+        : "macOS 不支持续刻，请换空白盘";
+    }
+    if (pureUdfAppendBlocked) {
+      return "纯 UDF 光盘不支持 Linux 续刻";
     }
     if (
       holdsDiscImage &&
@@ -636,17 +667,17 @@ export function BurnPage() {
       !overwritable &&
       !willEraseExisting
     ) {
-      return "刻录镜像需空白光盘（或先擦空）";
+      return "刻录镜像需空白光盘";
     }
     if (exceedsDiscCapacity) {
-      return "待刻内容超出光盘可用空间";
+      return "超出光盘可用空间";
     }
     if (
       appendingExistingDisc &&
       burnState.conflictPolicy === "fail" &&
       overlappingExistingInfo.fileConflicts.length > 0
     ) {
-      return "存在同名文件（已选遇同名报错）";
+      return "存在同名文件（已选报错中止）";
     }
     return "";
   })();
@@ -732,27 +763,27 @@ export function BurnPage() {
               )}
               {discSummary.volumeLabel && (
                 <span className="rounded border border-[var(--border)] bg-[var(--surface-hover)]/60 px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)]">
-                  卷标 {discSummary.volumeLabel}
+                  {discSummary.volumeLabel}
+                </span>
+              )}
+              {discSummary.filesystem === "UDF" && (
+                <span className="rounded border border-[color-mix(in_srgb,var(--warning)_38%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_10%,var(--surface))] px-1.5 py-0.5 font-mono text-[11px] text-[var(--warning)]">
+                  纯 UDF
                 </span>
               )}
               {isNumber(discSummary.sessionCount) && discSummary.sessionCount > 0 && (
                 <span className="tabular-nums">
-                  · 已刻 {discSummary.sessionCount} 个区段
+                  · {discSummary.sessionCount} 区段
                 </span>
               )}
               {discSummary.totalCount > 0 && (
                 <span className="tabular-nums">
-                  · 根目录 {discSummary.totalCount} 项
+                  · {discSummary.totalCount} 项
                 </span>
               )}
               {!isNull(existingEntriesBytes) && (
                 <span className="font-mono tabular-nums">
-                  · 物理已占 {humanSize(existingEntriesBytes)}
-                </span>
-              )}
-              {!isNull(discTotalBytes) && discTotalBytes > 0 && (
-                <span className="font-mono tabular-nums">
-                  · 总容量 {humanSize(discTotalBytes)}
+                  · 已占 {humanSize(existingEntriesBytes)}
                 </span>
               )}
               {selectedDevice.status === "appendable" &&
@@ -760,7 +791,7 @@ export function BurnPage() {
                 !isNull(discFreeBytes) &&
                 discFreeBytes > 0 && (
                   <span className="font-mono tabular-nums">
-                    · 剩余可写 {humanSize(discFreeBytes)}
+                    · 剩余 {humanSize(discFreeBytes)}
                   </span>
                 )}
             </div>
@@ -773,9 +804,7 @@ export function BurnPage() {
                   : "text-[var(--muted-foreground)]",
               )}
             >
-              {willEraseExisting
-                ? "已勾选先擦空 · 开刻前将清空原有内容"
-                : "盘内已刻 · 只读不可删改（点击文件夹可展开查看）"}
+              {willEraseExisting ? "开刻前将擦空" : "只读"}
             </span>
           </div>
 
@@ -800,7 +829,7 @@ export function BurnPage() {
                 />
                 {discSummary.totalCount > discSummary.entries.length && (
                   <li className="select-none px-3 py-2 text-[11.5px] text-[var(--muted-foreground)] opacity-70">
-                    …光盘根目录另有 {discSummary.totalCount - discSummary.entries.length} 项已有内容（只读）
+                    …另有 {discSummary.totalCount - discSummary.entries.length} 项
                   </li>
                 )}
               </ul>
@@ -809,7 +838,9 @@ export function BurnPage() {
                 <span className="inline-flex items-center gap-2">
                   <Disc3 className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
                   <span>
-                    这张{selectedDevice.media ? ` ${selectedDevice.media} ` : ""}光盘已存在历史刻录区段（只读，不可在此删除；点击右侧「刷新」可重读目录）
+                    {discSummary.filesystem === "UDF"
+                      ? "盘内为纯 UDF 区段（只读）"
+                      : "盘内已有历史刻录区段（点「刷新」可重读）"}
                   </span>
                 </span>
                 <span className="shrink-0 rounded bg-[var(--border)]/75 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--muted-foreground)]">
@@ -821,11 +852,11 @@ export function BurnPage() {
         </section>
       )}
 
-      {/* 分区二：本次待刻录内容区（与上方灰色已有内容明确分开，可正常添加与移除） */}
+      {/* 分区二：本次待刻录内容区 */}
       <section aria-label="本次待刻录内容" className="space-y-2.5">
         {discHasExistingContent && burnState.entries.length === 0 && (
           <div className="text-[12.5px] font-medium text-[var(--foreground)]">
-            {appendingExistingDisc ? "本次新增刻录内容" : "本次待刻录内容"}
+            {appendingExistingDisc ? "本次新增内容" : "本次待刻内容"}
           </div>
         )}
 
@@ -834,13 +865,13 @@ export function BurnPage() {
             <div className="min-w-0">
               <div className="text-[13.5px] font-medium text-[var(--foreground)]">
                 {appendingExistingDisc
-                  ? "拖入本次要追加刻录的文件或文件夹"
+                  ? "拖入要追加的文件或文件夹"
                   : "拖入文件、文件夹或单个 ISO 镜像"}
               </div>
               <div className="mt-0.5 text-[12px] text-[var(--muted-foreground)]">
                 {appendingExistingDisc
-                  ? "将作为新区段续刻写入，上方灰色的光盘已有内容会原样保留"
-                  : "支持普通文件、文件夹，或直接刻录单个 ISO 镜像"}
+                  ? "原有盘内内容保持不变"
+                  : "支持数据刻录与单个 ISO/IMG 镜像直刻"}
               </div>
             </div>
             <FilePickActions
@@ -855,11 +886,7 @@ export function BurnPage() {
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="text-[13px] text-[var(--muted-foreground)]">
-                {discHasExistingContent
-                  ? appendingExistingDisc
-                    ? "本次新增待刻录 "
-                    : "本次待刻录 "
-                  : "待刻录 "}
+                {appendingExistingDisc ? "本次追加 " : "待刻录 "}
                 <span className="font-semibold text-[var(--foreground)] tabular-nums">
                   {burnState.entries.length}
                 </span>{" "}
@@ -880,14 +907,13 @@ export function BurnPage() {
 
             {overlappingExistingInfo.folderMerges.length > 0 && (
               <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/55 px-3 py-2 text-[12px] text-[var(--muted-foreground)]">
-                光盘已有同名文件夹（
+                同名文件夹将自动合并：
                 <span className="font-mono text-[var(--foreground)]">
                   {overlappingExistingInfo.folderMerges.slice(0, 3).join("、")}
                   {overlappingExistingInfo.folderMerges.length > 3
                     ? ` 等 ${overlappingExistingInfo.folderMerges.length} 项`
                     : ""}
                 </span>
-                ）：续刻时将自动合并子目录，保留原盘已有子文件并写入新增子项
               </div>
             )}
 
@@ -902,34 +928,21 @@ export function BurnPage() {
                       : "border-[var(--border)] bg-[var(--surface-hover)]/55 text-[var(--muted-foreground)]",
                 )}
               >
-                光盘中已存在同名文件（
+                存在同名文件（
                 <span className="font-mono font-medium">
                   {overlappingExistingInfo.fileConflicts.slice(0, 3).join("、")}
                   {overlappingExistingInfo.fileConflicts.length > 3
                     ? ` 等 ${overlappingExistingInfo.fileConflicts.length} 项`
                     : ""}
                 </span>
-                ）：
-                {burnState.conflictPolicy === "rename" && (
-                  <>
-                    当前按「自动改名并存」将新文件存为 <span className="font-mono">-2</span> 后缀，新旧两个版本均保留可见（可在下方「同名文件」切换策略）
-                  </>
-                )}
-                {burnState.conflictPolicy === "skip" &&
-                  "当前按「跳过同名」将保留光盘原有文件、跳过同名项（可在下方「同名文件」切换策略）"}
-                {burnState.conflictPolicy === "overwrite" &&
-                  "当前按「覆盖目录入口」将在新区段指向新文件；注意光盘不支持原地修改，被替换的旧版物理扇区仍会继续占用盘面空间"}
-                {burnState.conflictPolicy === "fail" &&
-                  "当前已选「遇同名报错」，请先移除同名文件，或在下方「同名文件」切换为改名并存 / 跳过 / 覆盖"}
+                ），按下方「同名文件」策略处理
               </div>
             )}
 
             {hasNetworkSource && (
               <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--primary)_26%,var(--border))] bg-[color-mix(in_srgb,var(--primary)_7%,var(--surface))] px-3 py-2 text-[12px] text-[var(--muted-foreground)]">
                 <Network className="h-3.5 w-3.5 shrink-0 text-[var(--primary)]" />
-                <span>
-                  检测到网络共享（SMB）内容：开始刻录前将自动完整缓存至本机临时目录，确保激光烧录阶段不断流、不废盘
-                </span>
+                <span>含 SMB 网络文件，开刻前自动暂存至本机防断流</span>
               </div>
             )}
           </div>
@@ -1083,11 +1096,11 @@ export function BurnPage() {
                       <span className="font-mono tabular-nums">
                         {activeUsedBytes > 0 ? (
                           <>
-                            物理已占 <strong className="font-medium text-[var(--foreground)]">{humanSize(activeUsedBytes)}</strong>
-                            {" / "}总容量 {humanSize(discTotalBytes)}
-                            {isNumber(visibleBytes) && visibleBytes > 0 && isNumber(sessionOverheadBytes) && sessionOverheadBytes > 0 && (
+                            已占 <strong className="font-medium text-[var(--foreground)]">{humanSize(activeUsedBytes)}</strong>
+                            {" / "}{humanSize(discTotalBytes)}
+                            {isNumber(visibleBytes) && visibleBytes > 0 && isNumber(sessionOverheadBytes) && sessionOverheadBytes > 1024 * 1024 && (
                               <span className="text-[var(--muted-foreground)]">
-                                {" "}（可见文件 {humanSize(visibleBytes)} + 区段导轨/历史旧扇区 {humanSize(sessionOverheadBytes)}）
+                                {" "}（文件 {humanSize(visibleBytes)} · 导轨/旧版 {humanSize(sessionOverheadBytes)}）
                               </span>
                             )}
                           </>
@@ -1107,13 +1120,13 @@ export function BurnPage() {
                                 : "text-[var(--primary)]",
                             )}
                           >
-                            本次待刻 {humanSize(totalBytes)}
+                            待刻 {humanSize(totalBytes)}
                           </span>
                         )}
                         {!isNull(effectiveAvailableBytes) && (
                           <span>
                             {effectiveAvailableBytes > 0
-                              ? `剩余可写 ${humanSize(effectiveAvailableBytes)}`
+                              ? `剩余 ${humanSize(effectiveAvailableBytes)}`
                               : "无剩余空间"}
                           </span>
                         )}
@@ -1137,11 +1150,9 @@ export function BurnPage() {
                       )}
                     </div>
                     {discHasExistingContent && !willEraseExisting && (
-                      <div className="flex items-start gap-1.5 pt-0.5 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
-                        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
-                        <span>
-                          光盘按区段单向烧录，已烧录扇区不可删除或原地修改（即使覆盖或隐藏旧文件，旧扇区仍永久占用空间）；每次分批追加另需约 13～22 MB 区段导入/导出轨开销。仅可擦写光盘（RW/RE）勾选「先擦空再烧」整盘擦除后才能真正回收空间。
-                        </span>
+                      <div className="flex items-center gap-1.5 pt-0.5 text-[11px] text-[var(--muted-foreground)]">
+                        <Info className="h-3 w-3 shrink-0 opacity-75" aria-hidden="true" />
+                        <span>已刻扇区不可删改（覆盖仍占旧空间，每次续刻约耗 15MB 导轨开销）</span>
                       </div>
                     )}
                   </div>
@@ -1152,7 +1163,7 @@ export function BurnPage() {
               <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--danger)_35%,var(--border))] bg-[var(--danger-hover)] px-3 py-2 text-[12px] text-[var(--danger)]">
                 <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
                 <span>
-                  待刻内容（{humanSize(totalBytes)}）超过当前光盘可用容量（{humanSize(effectiveAvailableBytes)}），请精简内容或更换更大容量光盘
+                  待刻 {humanSize(totalBytes)} 超出可用空间 {humanSize(effectiveAvailableBytes)}
                 </span>
               </div>
             )}
@@ -1177,14 +1188,8 @@ export function BurnPage() {
           label={appendingExistingDisc ? "追加后状态" : "封盘策略"}
           hint={
             burnState.writeMode === "multi"
-              ? appendingExistingDisc
-                ? "本次追加写入后保持开放，后续仍可继续追加新文件"
-                : isMacHost
-                  ? "刻完不封盘（可在 Windows / Linux 端继续追加写入）"
-                  : "刻完不封盘，后续仍可继续追加新文件"
-              : appendingExistingDisc
-                ? "本次追加完成后立即封盘定稿，此后不可再追加，跨电脑与老光驱兼容性最好"
-                : "刻完立即封盘定稿，此后不可再追加，老播放机和车机兼容最好"
+              ? "刻后可继续追加"
+              : "刻完封盘，不可再追加，兼容性最好"
           }
         >
           <SegmentedControl<BurnWriteMode>
@@ -1193,7 +1198,7 @@ export function BurnPage() {
             options={
               appendingExistingDisc
                 ? [
-                    { value: "multi", label: "继续可追加（不封盘）" },
+                    { value: "multi", label: "继续可追加" },
                     { value: "mastered", label: "追加后封盘" },
                   ]
                 : [
@@ -1205,26 +1210,20 @@ export function BurnPage() {
         </FieldRow>
 
         {appendingExistingDisc && (
-          <FieldRow
-            label="同名文件"
-            hint={conflictPolicyHint(burnState.conflictPolicy)}
-          >
-            <SegmentedControl<BurnConflictPolicy>
+          <FieldRow label="同名文件" hint="同名文件夹自动合并">
+            <Select<BurnConflictPolicy>
               value={burnState.conflictPolicy}
+              options={CONFLICT_POLICY_OPTIONS}
               onChange={(conflictPolicy) =>
                 setBurnState((prev) => ({ ...prev, conflictPolicy }))
               }
-              options={[
-                { value: "rename", label: "自动改名并存" },
-                { value: "skip", label: "跳过同名" },
-                { value: "overwrite", label: "覆盖目录入口" },
-                { value: "fail", label: "遇同名报错" },
-              ]}
+              ariaLabel="同名文件处理策略"
+              className="w-full sm:max-w-md"
             />
           </FieldRow>
         )}
 
-        <FieldRow label="刻录速度" hint="速度过快可能引发兼容问题">
+        <FieldRow label="刻录速度" hint="默认自动匹配倍速">
           <div className="flex items-center gap-4 pt-0.5">
             <Slider
               min={0}
@@ -1246,7 +1245,7 @@ export function BurnPage() {
           </div>
         </FieldRow>
 
-        <FieldRow label="光盘卷标" hint="光盘显示名称">
+        <FieldRow label="光盘卷标">
           <div className="space-y-1.5">
             <input
               type="text"
@@ -1303,7 +1302,7 @@ export function BurnPage() {
           <Button
             variant="danger-outline"
             size="lg"
-            onClick={() => setBurnState((prev) => ({ ...prev, entries: [] }))}
+            onClick={handleClearEntries}
           >
             清空内容
           </Button>

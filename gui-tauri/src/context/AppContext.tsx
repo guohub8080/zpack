@@ -1910,7 +1910,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           );
           pushToast("success", `${updated.title} · ${defaultTo(updated.result, "已完成")}`);
           if (updated.summarizeKind === "burn") {
-            setBurnState((prev) => ({ ...prev, probedOnce: false }));
+            setBurnState((prev) => ({ ...prev, entries: [], probedOnce: false }));
           }
           if (updated.openAfter === "open-folder") {
             if (updated.product) {

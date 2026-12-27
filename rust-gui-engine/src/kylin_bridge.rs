@@ -102,6 +102,18 @@ const MAX_BROWSER_STDERR_BYTES: usize = 8192;
 /// 强制 Chromium / 奇安信浏览器对本地回环地址绕过政企内网 HTTP 代理
 const LOCAL_PROXY_BYPASS_ARG: &str = "--proxy-bypass-list=127.0.0.1;localhost;<local>";
 
+/// 默认优先复用的本地回环端口区间（固定浏览器 Origin，确保 `localStorage` 与窗口缩放在重启间天然保留）
+const PREFERRED_LOOPBACK_PORTS: std::ops::RangeInclusive<u16> = 37845..=37854;
+
+/// 跨端口 / 跨会话用户界面偏好持久化文件名（保存缩放比例、深浅主题、并发数等 `zpack.pref.*` 键值）
+const PREFS_FILE_NAME: &str = "preferences.json";
+
+/// 允许落盘的最大偏好键数量
+const MAX_PREFS_ENTRIES: usize = 48;
+
+/// 单个偏好值的最大字节上限（16 KiB）
+const MAX_PREF_VALUE_BYTES: usize = 16 * 1024;
+
 /// 内嵌前端二进制资源包魔数头（与 `rust-gui-engine/build.rs` 保持一致）
 const EMBEDDED_DIST_MAGIC: &[u8; 8] = b"ZPDIST01";
 
@@ -260,6 +272,8 @@ struct BridgeState {
     gif_sessions: Mutex<HashMap<String, Arc<Mutex<Option<GifEncodeSession>>>>>,
     clipboard_temp_files: Mutex<Vec<PathBuf>>,
     pending_launch_intent: Mutex<Option<LaunchIntent>>,
+    cached_engine_info: Mutex<Option<EngineInfo>>,
+    persisted_prefs: Mutex<HashMap<String, String>>,
     last_user_agent: Mutex<Option<String>>,
     boot_request_trace: Mutex<Vec<String>>,
     launched_browser: Mutex<Option<String>>,
@@ -274,6 +288,7 @@ impl BridgeState {
         embedded_assets: HashMap<&'static str, &'static [u8]>,
         exe_dir: PathBuf,
         initial_intent: Option<LaunchIntent>,
+        initial_prefs: HashMap<String, String>,
     ) -> Self {
         Self {
             token,
@@ -296,6 +311,8 @@ impl BridgeState {
             gif_sessions: Mutex::new(HashMap::new()),
             clipboard_temp_files: Mutex::new(Vec::new()),
             pending_launch_intent: Mutex::new(initial_intent),
+            cached_engine_info: Mutex::new(None),
+            persisted_prefs: Mutex::new(initial_prefs),
             last_user_agent: Mutex::new(None),
             boot_request_trace: Mutex::new(Vec::new()),
             launched_browser: Mutex::new(None),
@@ -681,6 +698,8 @@ fn launch_kylin_browser(url: &str, state: &Arc<BridgeState>) {
     // 优先麒麟预装奇安信可信浏览器独立应用窗口模式（无地址栏、原生 UKUI 标题栏、100% 搜狗/fcitx 中文输入）
     let app_args = vec![
         LOCAL_PROXY_BYPASS_ARG.to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
         format!("--app={url}"),
     ];
     for candidate in CHROMIUM_BROWSER_CANDIDATES {
@@ -701,6 +720,8 @@ fn launch_kylin_browser(url: &str, state: &Arc<BridgeState>) {
 fn launch_kylin_browser_standard_window(url: &str, state: &Arc<BridgeState>) -> bool {
     let normal_args = vec![
         LOCAL_PROXY_BYPASS_ARG.to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
         "--new-window".to_owned(),
         url.to_owned(),
     ];
@@ -758,6 +779,18 @@ fn install_kylin_panic_hook(exe_dir: PathBuf) {
     }));
 }
 
+fn bind_loopback_listener(requested_port: u16) -> std::io::Result<TcpListener> {
+    if requested_port != 0 {
+        return TcpListener::bind(("127.0.0.1", requested_port));
+    }
+    for candidate_port in PREFERRED_LOOPBACK_PORTS {
+        if let Ok(bound) = TcpListener::bind(("127.0.0.1", candidate_port)) {
+            return Ok(bound);
+        }
+    }
+    TcpListener::bind(("127.0.0.1", 0))
+}
+
 fn main() {
     let raw_args: Vec<String> = env::args_os()
         .skip(1)
@@ -776,7 +809,6 @@ fn main() {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     install_kylin_panic_hook(exe_dir.clone());
-    sweep_stale_drop_cache_dirs(&exe_dir);
 
     let dist_dir = resolve_dist_dir(config.dist_override.as_deref(), &exe_dir);
     let prefer_disk_dist = config
@@ -784,9 +816,10 @@ fn main() {
         .as_deref()
         .is_some_and(|dir| dir.join("index.html").is_file());
     let embedded_assets = load_embedded_dist_assets();
+    let initial_prefs = load_persisted_kylin_prefs(&exe_dir);
     let token = generate_session_token();
 
-    let listener = match TcpListener::bind(("127.0.0.1", config.port)) {
+    let listener = match bind_loopback_listener(config.port) {
         Ok(bound) => bound,
         Err(err) => {
             let bind_msg = format!("zpack-kylin 无法监听 127.0.0.1:{}: {err}", config.port);
@@ -805,7 +838,17 @@ fn main() {
         embedded_assets,
         exe_dir,
         config.initial_intent,
+        initial_prefs,
     ));
+
+    // 后台并发预热 `zpack --version` 并清理历史僵尸拖放缓存，使浏览器窗口与首屏 `engine_info` 零等待秒开
+    {
+        let bg_state = Arc::clone(&state);
+        thread::spawn(move || {
+            let _ = compute_or_get_engine_info(&bg_state);
+            sweep_stale_drop_cache_dirs(&bg_state.exe_dir);
+        });
+    }
 
     println!("ZPACK_KYLIN_URL={url}");
     let _ = std::io::stdout().flush();
@@ -1160,6 +1203,15 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<BridgeState>) {
         return;
     }
 
+    if req.path == "/api/prefs" {
+        if !is_authorized(&req, &state.token) {
+            write_json_error(&mut stream, "403 Forbidden", "会话令牌无效");
+            return;
+        }
+        handle_kylin_prefs(&mut stream, &req, state);
+        return;
+    }
+
     if req.path == "/api/client-error" {
         if !is_authorized(&req, &state.token) {
             write_json_error(&mut stream, "403 Forbidden", "会话令牌无效");
@@ -1294,16 +1346,66 @@ fn handle_client_error(stream: &mut TcpStream, req: &HttpRequest, state: &Bridge
     write_json_ok(stream, &json!({ "recorded": true }));
 }
 
-/// 生成纯 ES5 首屏异常兜底与白屏自检脚本：
-/// - 捕获模块语法错误（`SyntaxError`）、静态资源 404/加载失败、未处理 Promise 异常并即时回传 `Debug/`；
-/// - 若 5 秒后 `#root` 仍未挂载任何节点，直接在窗口内渲染原生 HTML 排障提示卡，彻底杜绝无提示白屏。
-fn build_kylin_boot_guard_script(token: &str) -> String {
+/// 生成纯 ES5 首屏偏好预注入、异常兜底与白屏自检脚本：
+/// - 首帧绘制前同步将磁盘持久化的 `zpack.pref.*`（缩放档位、深浅主题等）写回 `localStorage` 并预置 `zoom`；
+/// - 拦截 `Storage.prototype.setItem / removeItem` 将后续 `zpack.pref.*` 变更实时落盘到 `preferences.json`；
+/// - 捕获模块语法错误、静态资源加载失败、未处理 Promise 异常并回传 `Debug/`。
+fn build_kylin_boot_guard_script(token: &str, prefs: &HashMap<String, String>) -> String {
     let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_owned());
+    let prefs_json = serde_json::to_string(prefs)
+        .unwrap_or_else(|_| "{}".to_owned())
+        .replace("</", "<\\/");
     format!(
         concat!(
             "<script>(function(){{",
             "window.__ZPACK_KYLIN_TOKEN__={token_json};",
             "if(!window.globalThis){{window.globalThis=window;}}",
+            "function postPrefs(mapObj){{",
+            "try{{",
+            "var px=new XMLHttpRequest();",
+            "px.open('POST','/api/prefs?token='+encodeURIComponent(window.__ZPACK_KYLIN_TOKEN__),true);",
+            "px.setRequestHeader('Content-Type','application/json');",
+            "px.setRequestHeader('X-Zpack-Token',window.__ZPACK_KYLIN_TOKEN__);",
+            "px.send(JSON.stringify({{entries:mapObj}}));",
+            "}}catch(_ignore){{}}",
+            "}}",
+            "try{{",
+            "var initPrefs={prefs_json};",
+            "var ls=window.localStorage;",
+            "if(ls&&window.Storage&&window.Storage.prototype){{",
+            "var origSet=window.Storage.prototype.setItem;",
+            "var origRem=window.Storage.prototype.removeItem;",
+            "for(var pk in initPrefs){{",
+            "if(Object.prototype.hasOwnProperty.call(initPrefs,pk)){{",
+            "origSet.call(ls,pk,String(initPrefs[pk]));",
+            "}}",
+            "}}",
+            "var backfill={{}},hasBackfill=false;",
+            "for(var li=0;li<ls.length;li+=1){{",
+            "var lk=ls.key(li);",
+            "if(lk&&lk.indexOf('zpack.pref.')===0&&!Object.prototype.hasOwnProperty.call(initPrefs,lk)){{",
+            "var lv=ls.getItem(lk);",
+            "if(lv!==null){{backfill[lk]=lv;hasBackfill=true;}}",
+            "}}",
+            "}}",
+            "if(hasBackfill){{postPrefs(backfill);}}",
+            "var rawScale=ls.getItem('zpack.pref.scale');",
+            "var scaleMap={{'\"100\"':'1','\"115\"':'1.15','\"125\"':'1.25','\"140\"':'1.4'}};",
+            "if(rawScale&&scaleMap[rawScale]){{document.documentElement.style.zoom=scaleMap[rawScale];}}",
+            "window.Storage.prototype.setItem=function(k,v){{",
+            "origSet.call(this,k,v);",
+            "if(this===ls&&typeof k==='string'&&k.indexOf('zpack.pref.')===0){{",
+            "var patch={{}};patch[k]=String(v);postPrefs(patch);",
+            "}}",
+            "}};",
+            "window.Storage.prototype.removeItem=function(k){{",
+            "origRem.call(this,k);",
+            "if(this===ls&&typeof k==='string'&&k.indexOf('zpack.pref.')===0){{",
+            "var patch={{}};patch[k]=null;postPrefs(patch);",
+            "}}",
+            "}};",
+            "}}",
+            "}}catch(_prefErr){{}}",
             "var sentCount=0,captured=[];",
             "function postErr(kind,msg,detail){{",
             "captured.push('['+kind+'] '+msg+(detail?'\\n'+detail:''));",
@@ -1358,7 +1460,8 @@ fn build_kylin_boot_guard_script(token: &str) -> String {
             "}},5000);",
             "}})();</script>"
         ),
-        token_json = token_json
+        token_json = token_json,
+        prefs_json = prefs_json
     )
 }
 
@@ -1380,7 +1483,12 @@ fn serve_index_html(stream: &mut TcpStream, state: &BridgeState) {
         return;
     };
     let html = String::from_utf8_lossy(&raw_bytes);
-    let inject = build_kylin_boot_guard_script(&state.token);
+    let prefs_snapshot = state
+        .persisted_prefs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let inject = build_kylin_boot_guard_script(&state.token, &prefs_snapshot);
     let patched = if let Some(pos) = html.find("<head>") {
         let mut out = String::with_capacity(html.len() + inject.len());
         out.push_str(&html[..pos + "<head>".len()]);
@@ -1767,6 +1875,190 @@ fn cleanup_own_drop_cache_dirs(exe_dir: &Path, pid: u32) {
     }
 }
 
+fn cleanup_drop_cache_paths_impl(exe_dir: &Path, raw_paths: &[String]) {
+    let allowed_roots: Vec<PathBuf> = [
+        exe_dir.join(DROP_CACHE_DIR_NAME),
+        env::temp_dir().join(format!("zpack-{DROP_CACHE_DIR_NAME}")),
+    ]
+    .into_iter()
+    .filter_map(|root| root.canonicalize().ok().or(Some(root)))
+    .collect();
+
+    for raw in raw_paths {
+        if !is_transient_drop_cache_path(raw) {
+            continue;
+        }
+        let target = PathBuf::from(raw);
+        let check_target = target.canonicalize().unwrap_or_else(|_| target.clone());
+        if !allowed_roots
+            .iter()
+            .any(|root| check_target.starts_with(root) && check_target != *root)
+        {
+            continue;
+        }
+        if check_target.is_dir() {
+            let _ = fs::remove_dir_all(&check_target);
+        } else {
+            let _ = fs::remove_file(&check_target);
+        }
+        if let Some(batch_parent) = check_target.parent()
+            && allowed_roots
+                .iter()
+                .any(|root| batch_parent.starts_with(root) && batch_parent != *root)
+        {
+            let _ = fs::remove_dir(batch_parent);
+        }
+    }
+}
+
+fn is_allowed_pref_key(key: &str) -> bool {
+    (key.starts_with("zpack.pref.") || key == "zpack.tauri.settings.v1") && key.len() <= 96
+}
+
+fn resolve_kylin_prefs_path(exe_dir: &Path) -> Option<PathBuf> {
+    if !is_inside_macos_app_bundle(exe_dir) && ensure_writable_debug_dir(exe_dir) {
+        return Some(exe_dir.join(PREFS_FILE_NAME));
+    }
+    let config_dir = if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        PathBuf::from(xdg).join("zpack")
+    } else {
+        let home = env::var_os("HOME")?;
+        PathBuf::from(home).join(".config").join("zpack")
+    };
+    ensure_writable_debug_dir(&config_dir).then(|| config_dir.join(PREFS_FILE_NAME))
+}
+
+fn load_persisted_kylin_prefs(exe_dir: &Path) -> HashMap<String, String> {
+    let Some(prefs_path) = resolve_kylin_prefs_path(exe_dir) else {
+        return HashMap::new();
+    };
+    let Ok(raw_text) = fs::read_to_string(prefs_path) else {
+        return HashMap::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&raw_text) else {
+        return HashMap::new();
+    };
+    parsed
+        .into_iter()
+        .filter(|(k, v)| is_allowed_pref_key(k) && v.len() <= MAX_PREF_VALUE_BYTES)
+        .take(MAX_PREFS_ENTRIES)
+        .collect()
+}
+
+fn save_persisted_kylin_prefs(exe_dir: &Path, prefs: &HashMap<String, String>) {
+    let Some(prefs_path) = resolve_kylin_prefs_path(exe_dir) else {
+        return;
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(prefs) {
+        let _ = atomic_write_bytes(&prefs_path, &bytes);
+    }
+}
+
+fn handle_kylin_prefs(stream: &mut TcpStream, req: &HttpRequest, state: &BridgeState) {
+    if req.method == "GET" {
+        let snapshot = state
+            .persisted_prefs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        write_json_ok(stream, &json!({ "entries": snapshot }));
+        return;
+    }
+
+    let parsed: Value = match serde_json::from_slice(&req.body) {
+        Ok(val) => val,
+        Err(err) => {
+            write_json_error(stream, "400 Bad Request", &format!("偏好 JSON 无效：{err}"));
+            return;
+        }
+    };
+    let Some(entries_obj) = parsed.get("entries").and_then(Value::as_object) else {
+        write_json_error(stream, "400 Bad Request", "缺少 entries 字段");
+        return;
+    };
+
+    let snapshot = {
+        let mut prefs = state
+            .persisted_prefs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (key, val) in entries_obj {
+            if !is_allowed_pref_key(key) {
+                continue;
+            }
+            if val.is_null() {
+                prefs.remove(key);
+            } else if let Some(text) = val.as_str()
+                && text.len() <= MAX_PREF_VALUE_BYTES
+                && (prefs.contains_key(key) || prefs.len() < MAX_PREFS_ENTRIES)
+            {
+                prefs.insert(key.clone(), text.to_owned());
+            }
+        }
+        prefs.clone()
+    };
+    save_persisted_kylin_prefs(&state.exe_dir, &snapshot);
+    write_json_ok(stream, &json!({ "saved": true }));
+}
+
+fn compute_or_get_engine_info(state: &BridgeState) -> EngineInfo {
+    if let Some(cached) = state
+        .cached_engine_info
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+        && cached.version.is_some()
+    {
+        return cached;
+    }
+
+    let located = state.tasks.engine_path();
+    let path_text = located
+        .as_ref()
+        .map(|item| item.to_string_lossy().into_owned());
+    let (version, error) = match located {
+        Some(_) => {
+            let probe_id = state.alloc_id("version-");
+            match state.tasks.run(&probe_id, &[VERSION_FLAG.to_owned()], None) {
+                Ok(reply) if reply.exit_code == 0 => {
+                    let text = reply
+                        .stdout
+                        .as_deref()
+                        .or(reply.data.as_deref())
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    (Some(text), None)
+                }
+                Ok(reply) => (
+                    None,
+                    Some(
+                        reply
+                            .error_info
+                            .unwrap_or_else(|| "无法查询引擎版本".to_owned()),
+                    ),
+                ),
+                Err(err) => (None, Some(err)),
+            }
+        }
+        None => (None, Some("未找到 zpack 引擎二进制".to_owned())),
+    };
+    let info = EngineInfo {
+        path: path_text,
+        version,
+        error,
+        os: env::consts::OS.to_owned(),
+        arch: env::consts::ARCH.to_owned(),
+    };
+    if info.version.is_some() {
+        *state
+            .cached_engine_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(info.clone());
+    }
+    info
+}
+
 fn sweep_stale_drop_cache_dirs(exe_dir: &Path) {
     let current_pid = std::process::id();
     for root in [
@@ -2086,40 +2378,12 @@ fn dispatch_json_command(
     args: &Value,
 ) -> Result<Value, String> {
     match command_name {
-        "engine_info" => {
-            let located = state.tasks.engine_path();
-            let path_text = located.as_ref().map(|item| item.to_string_lossy().into_owned());
-            let (version, error) = match located {
-                Some(_) => {
-                    let probe_id = state.alloc_id("version-");
-                    match state.tasks.run(&probe_id, &[VERSION_FLAG.to_owned()], None) {
-                        Ok(reply) if reply.exit_code == 0 => {
-                            let text = reply
-                                .stdout
-                                .as_deref()
-                                .or(reply.data.as_deref())
-                                .unwrap_or("")
-                                .trim()
-                                .to_owned();
-                            (Some(text), None)
-                        }
-                        Ok(reply) => (
-                            None,
-                            Some(reply.error_info.unwrap_or_else(|| "无法查询引擎版本".to_owned())),
-                        ),
-                        Err(err) => (None, Some(err)),
-                    }
-                }
-                None => (None, Some("未找到 zpack 引擎二进制".to_owned())),
-            };
-            serde_json::to_value(EngineInfo {
-                path: path_text,
-                version,
-                error,
-                os: env::consts::OS.to_owned(),
-                arch: env::consts::ARCH.to_owned(),
-            })
-            .map_err(|err| err.to_string())
+        "engine_info" => serde_json::to_value(compute_or_get_engine_info(state))
+            .map_err(|err| err.to_string()),
+        "cleanup_drop_cache_paths" => {
+            let paths = str_vec_arg(args, "paths");
+            cleanup_drop_cache_paths_impl(&state.exe_dir, &paths);
+            Ok(Value::Null)
         }
         "measure_paths" => {
             let paths: Vec<String> = str_vec_arg(args, "paths")
@@ -2689,6 +2953,18 @@ fn start_task_impl(state: &Arc<BridgeState>, request: StartTaskRequest) -> Resul
     let task_id_clone = task_id.clone();
     let partial_archive = request.partial_archive;
     let cleanup_files = request.cleanup_files.unwrap_or_default();
+    let is_burn_task = request.args.first().map(String::as_str) == Some("burn");
+    let burn_drop_inputs: Vec<String> = if is_burn_task {
+        request
+            .args
+            .iter()
+            .skip(1)
+            .filter(|arg| is_transient_drop_cache_path(arg))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let engine_pid_slot = Arc::new(Mutex::new(None::<u32>));
     let engine_pid_for_sink = Arc::clone(&engine_pid_slot);
 
@@ -2722,6 +2998,9 @@ fn start_task_impl(state: &Arc<BridgeState>, request: StartTaskRequest) -> Resul
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     remove_partial_task_outputs(Path::new(partial), pid);
+                }
+                if reply.exit_code == 0 && !reply.cancelled && !burn_drop_inputs.is_empty() {
+                    cleanup_drop_cache_paths_impl(&state_clone.exe_dir, &burn_drop_inputs);
                 }
                 for temp_file in &cleanup_files {
                     remove_transient_file(Path::new(temp_file));
@@ -3625,9 +3904,13 @@ mod tests {
     #[test]
     fn boot_guard_and_debug_report_writer_redact_token_and_persist() {
         let token = "secret-session-token-987654";
-        let guard = build_kylin_boot_guard_script(token);
+        let mut init_prefs = HashMap::new();
+        init_prefs.insert("zpack.pref.scale".to_owned(), "\"125\"".to_owned());
+        let guard = build_kylin_boot_guard_script(token, &init_prefs);
         assert!(guard.contains(token));
         assert!(guard.contains("/api/client-error"));
+        assert!(guard.contains("/api/prefs"));
+        assert!(guard.contains("zpack.pref.scale"));
         assert!(!guard.contains("=>"));
 
         let redacted = redact_token_in_text(
@@ -3640,6 +3923,23 @@ mod tests {
         let scratch = env::temp_dir().join(format!("zpack-kylin-debug-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
         fs::create_dir_all(&scratch).expect("创建临时测试目录");
+
+        save_persisted_kylin_prefs(&scratch, &init_prefs);
+        let reloaded = load_persisted_kylin_prefs(&scratch);
+        assert_eq!(reloaded.get("zpack.pref.scale").map(String::as_str), Some("\"125\""));
+
+        let drop_batch = scratch
+            .join(DROP_CACHE_DIR_NAME)
+            .join(format!("{}-b1", std::process::id()));
+        fs::create_dir_all(&drop_batch).expect("创建拖放暂存目录");
+        let staged_file = drop_batch.join("demo.docx");
+        fs::write(&staged_file, b"hello").expect("写暂存文件");
+        cleanup_drop_cache_paths_impl(
+            &scratch,
+            &[staged_file.to_string_lossy().into_owned()],
+        );
+        assert!(!staged_file.exists());
+        assert!(!drop_batch.exists());
 
         let report_path = write_kylin_debug_report_to_dir(
             &scratch,

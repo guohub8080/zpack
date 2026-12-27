@@ -107,22 +107,15 @@ pub fn inspect_disc_existing_content(device_path: &str, media_status: &str) -> D
         if status_implies_content {
             mounted_summary.has_content = true;
         }
-        #[cfg(target_os = "linux")]
-        if mounted_summary.session_count.is_none() {
-            mounted_summary.session_count = probe_linux_session_count(trimmed_path);
-        }
         return mounted_summary;
     }
 
     #[cfg(target_os = "linux")]
-    if let Some(mut xorriso_summary) = inspect_linux_xorriso_disc(trimmed_path) {
-        if status_implies_content {
-            xorriso_summary.has_content = true;
-        }
-        return xorriso_summary;
-    }
+    let raw_resolved = resolve_linux_optical_block_path(trimmed_path);
+    #[cfg(not(target_os = "linux"))]
+    let raw_resolved = trimmed_path.to_owned();
 
-    let raw_candidate = Path::new(trimmed_path);
+    let raw_candidate = Path::new(&raw_resolved);
     if !raw_candidate.is_dir()
         && let Ok(mut raw_file) = std::fs::File::open(raw_candidate)
     {
@@ -139,6 +132,21 @@ pub fn inspect_disc_existing_content(device_path: &str, media_status: &str) -> D
             }
             return iso_summary;
         }
+        if detect_raw_pure_udf_reader(&mut raw_file) {
+            return DiscExistingSummary {
+                has_content: true,
+                filesystem: "UDF".to_owned(),
+                ..DiscExistingSummary::default()
+            };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(mut xorriso_summary) = inspect_linux_xorriso_disc(&raw_resolved) {
+        if status_implies_content {
+            xorriso_summary.has_content = true;
+        }
+        return xorriso_summary;
     }
 
     DiscExistingSummary {
@@ -547,10 +555,86 @@ fn is_bsd_disk_slice_of(candidate_leaf: &str, base_leaf: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn resolve_linux_optical_block_path(device_path: &str) -> String {
+    let Some(leaf) = Path::new(device_path).file_name().and_then(|os| os.to_str()) else {
+        return device_path.to_owned();
+    };
+    if !leaf
+        .strip_prefix("sg")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return device_path.to_owned();
+    }
+    let block_dir = Path::new("/sys/class/scsi_generic")
+        .join(leaf)
+        .join("device")
+        .join("block");
+    if let Ok(entries) = std::fs::read_dir(block_dir) {
+        for entry in entries.flatten() {
+            if let Some(sr_name) = entry.file_name().to_str()
+                && sr_name
+                    .strip_prefix("sr")
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let sr_path = Path::new("/dev").join(sr_name);
+                if sr_path.exists() {
+                    return sr_path.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    device_path.to_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn find_paired_linux_sg_path(block_path: &str) -> Option<String> {
+    let leaf = Path::new(block_path).file_name()?.to_str()?;
+    let sg_dir = Path::new("/sys/block")
+        .join(leaf)
+        .join("device")
+        .join("scsi_generic");
+    let entries = std::fs::read_dir(sg_dir).ok()?;
+    for entry in entries.flatten() {
+        if let Some(sg_name) = entry.file_name().to_str()
+            && sg_name
+                .strip_prefix("sg")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let sg_path = Path::new("/dev").join(sg_name);
+            if sg_path.exists() {
+                return Some(sg_path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn raw_block_has_iso9660_pvd(block_path: &Path) -> Option<bool> {
+    let mut file = std::fs::File::open(block_path).ok()?;
+    let mut probe_buf = [0u8; 8];
+    let last_lba = query_raw_disc_last_session_lba(&file);
+    for base_lba in [0u64, last_lba] {
+        let offset = (base_lba + ISO_FIRST_DESCRIPTOR_SECTOR) * ISO_SECTOR_BYTES as u64;
+        if file.seek(SeekFrom::Start(offset)).is_ok()
+            && file.read_exact(&mut probe_buf).is_ok()
+            && &probe_buf[1..6] == ISO_STANDARD_ID
+        {
+            return Some(true);
+        }
+        if last_lba == 0 {
+            break;
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "linux")]
 fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummary> {
+    let resolved_block = resolve_linux_optical_block_path(device_path);
     let proc_mounts = std::fs::read_to_string("/proc/mounts").ok()?;
-    let target_canonical = std::fs::canonicalize(device_path).ok();
-    let target_path = Path::new(device_path);
+    let target_canonical = std::fs::canonicalize(&resolved_block).ok();
+    let target_path = Path::new(&resolved_block);
 
     let mut mount_roots: Vec<PathBuf> = Vec::new();
     let mut filesystem = String::new();
@@ -582,6 +666,11 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
         .unwrap_or("")
         .to_owned();
 
+    // 若内核以 `udf` 挂载的是 ISO9660+UDF 混合桥接盘（扇区 16 存在 `CD001`），区分标记为 `ISO9660+UDF`
+    if filesystem == "UDF" && raw_block_has_iso9660_pvd(target_path) == Some(true) {
+        filesystem = "ISO9660+UDF".to_owned();
+    }
+
     let (entries, total_count, visible_files_bytes) = collect_mounted_root_entries(&mount_roots)?;
     Some(DiscExistingSummary {
         has_content: total_count > 0,
@@ -610,12 +699,21 @@ fn run_linux_xorriso_readonly(device_path: &str, tail_args: &[&str]) -> Option<S
     use std::process::{Command, Stdio};
 
     let xorriso_bin = find_program_on_path("xorriso")?;
+    let paired_sg = find_paired_linux_sg_path(device_path);
     let modes = [(false, false), (false, true), (true, false), (true, true)];
 
     for (use_sudo, use_sg) in modes {
         if use_sudo && find_program_on_path("sudo").is_none() {
             continue;
         }
+        let target_node = if use_sg {
+            let Some(ref sg_node) = paired_sg else {
+                continue;
+            };
+            sg_node.as_str()
+        } else {
+            device_path
+        };
         let mut cmd = if use_sudo {
             let mut c = Command::new("sudo");
             c.args(["-n", "--", &xorriso_bin.to_string_lossy()]);
@@ -626,7 +724,7 @@ fn run_linux_xorriso_readonly(device_path: &str, tail_args: &[&str]) -> Option<S
         if use_sg {
             cmd.args(["-scsi_dev_family", "sg"]);
         }
-        cmd.args(["-abort_on", "NEVER", "-indev", device_path]);
+        cmd.args(["-abort_on", "NEVER", "-indev", target_node]);
         cmd.args(tail_args);
         cmd.stdin(Stdio::null());
 
@@ -643,6 +741,7 @@ fn run_linux_xorriso_readonly(device_path: &str, tail_args: &[&str]) -> Option<S
         if combined.contains("Drive current: -indev")
             && !combined.contains("Failed to open device")
             && !combined.contains("Permission denied")
+            && !combined.contains("Device or resource busy")
         {
             return Some(combined);
         }
@@ -650,13 +749,7 @@ fn run_linux_xorriso_readonly(device_path: &str, tail_args: &[&str]) -> Option<S
     None
 }
 
-#[cfg(target_os = "linux")]
-fn probe_linux_session_count(device_path: &str) -> Option<u32> {
-    let combined = run_linux_xorriso_readonly(device_path, &["-toc"])?;
-    parse_xorriso_session_count(&combined)
-}
-
-/// Linux 未挂载光盘通过 `xorriso -indev`（支持普通权限、`sg` 与 `sudo -n` 免密回退）读取最新多区段完整目录树
+/// Linux 未挂载光盘通过 `xorriso -indev`（支持普通权限、配对 `sg` 与 `sudo -n` 免密回退）读取最新多区段完整目录树
 #[cfg(target_os = "linux")]
 fn inspect_linux_xorriso_disc(device_path: &str) -> Option<DiscExistingSummary> {
     let combined = run_linux_xorriso_readonly(
@@ -804,6 +897,18 @@ fn parse_xorriso_disc_summary(combined: &str) -> Option<DiscExistingSummary> {
         }
     }
 
+    let no_iso9660 = combined.contains("No ISO 9660 image");
+    if no_iso9660 && tree_root.children.is_empty() {
+        return Some(DiscExistingSummary {
+            has_content: true,
+            volume_label: String::new(),
+            filesystem: "UDF".to_owned(),
+            entries: Vec::new(),
+            total_count: 0,
+            session_count,
+            visible_files_bytes: None,
+        });
+    }
     if !saw_lsdl && volume_label.is_empty() && session_count.is_none() {
         return None;
     }
@@ -942,6 +1047,27 @@ fn query_raw_disc_last_session_lba(file: &std::fs::File) -> u64 {
 
 fn inspect_iso9660_reader(reader: &mut (impl Read + Seek)) -> Option<DiscExistingSummary> {
     inspect_iso9660_reader_at(reader, 0)
+}
+
+/// 纯 Rust 识别未挂载的纯 UDF 光盘（扇区 16..24 存在 ECMA-167 `BEA01` / `NSR02` / `NSR03` 且无 `CD001`）
+fn detect_raw_pure_udf_reader(reader: &mut (impl Read + Seek)) -> bool {
+    let mut saw_udf_vrs = false;
+    let mut head = [0u8; 8];
+    for offset_idx in 0..8u64 {
+        let byte_pos = (ISO_FIRST_DESCRIPTOR_SECTOR + offset_idx) * ISO_SECTOR_BYTES as u64;
+        if reader.seek(SeekFrom::Start(byte_pos)).is_err() || reader.read_exact(&mut head).is_err()
+        {
+            break;
+        }
+        let ident = &head[1..6];
+        if ident == ISO_STANDARD_ID {
+            return false;
+        }
+        if matches!(ident, b"BEA01" | b"NSR02" | b"NSR03" | b"TEA01") {
+            saw_udf_vrs = true;
+        }
+    }
+    saw_udf_vrs
 }
 
 fn inspect_iso9660_reader_at(
@@ -1385,6 +1511,22 @@ R:1: -rw-r--r--    1 0        0            2048 Dec 27 13:47 '/财务报表/2026
         assert_eq!(summary.entries[0].size, Some(2048));
         assert_eq!(summary.entries[0].children.len(), 1);
         assert_eq!(summary.entries[0].children[0].name, "2026汇总.xlsx");
+
+        let pure_udf_sample = "\
+M:1: libisoburn: WARNING : No ISO 9660 image at LBA 0. Creating blank image.\n\
+I:1: Media summary: 1 session, 65264 data blocks, 127m data, 4305m free\n\
+I:1: Volume id    : 'ISOIMAGE'\n\
+R:1: drwxr-xr-x    1 0        0               0 Dec 27 22:30 '/'\n";
+        let udf_summary = parse_xorriso_disc_summary(pure_udf_sample).expect("纯 UDF 摘要");
+        assert!(udf_summary.has_content);
+        assert_eq!(udf_summary.filesystem, "UDF");
+        assert!(udf_summary.entries.is_empty());
+
+        let mut udf_img = vec![0u8; 20 * ISO_SECTOR_BYTES];
+        udf_img[16 * ISO_SECTOR_BYTES + 1..16 * ISO_SECTOR_BYTES + 6].copy_from_slice(b"BEA01");
+        udf_img[17 * ISO_SECTOR_BYTES + 1..17 * ISO_SECTOR_BYTES + 6].copy_from_slice(b"NSR03");
+        let mut udf_cursor = Cursor::new(udf_img);
+        assert!(detect_raw_pure_udf_reader(&mut udf_cursor));
     }
 
     #[test]

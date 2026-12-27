@@ -1,4 +1,4 @@
-import { atomWithStorage } from "jotai/utils";
+import { atomWithStorage, createJSONStorage } from "jotai/utils";
 import type {
   ContentAlign,
   DonePolicy,
@@ -102,7 +102,7 @@ const legacyDefaults = readLegacyDefaults();
 export const themeAtom = atomWithStorage<ThemeMode>(
   THEME_STORAGE_KEY,
   legacyDefaults.theme,
-  undefined,
+  createJSONStorage<ThemeMode>(),
   { getOnInit: true },
 );
 
@@ -110,7 +110,7 @@ export const themeAtom = atomWithStorage<ThemeMode>(
 export const scaleAtom = atomWithStorage<UiScaleKey | null>(
   SCALE_STORAGE_KEY,
   legacyDefaults.scale,
-  undefined,
+  createJSONStorage<UiScaleKey | null>(),
   { getOnInit: true },
 );
 
@@ -118,7 +118,7 @@ export const scaleAtom = atomWithStorage<UiScaleKey | null>(
 export const donePolicyAtom = atomWithStorage<DonePolicy>(
   DONE_POLICY_STORAGE_KEY,
   legacyDefaults.donePolicy,
-  undefined,
+  createJSONStorage<DonePolicy>(),
   { getOnInit: true },
 );
 
@@ -126,7 +126,7 @@ export const donePolicyAtom = atomWithStorage<DonePolicy>(
 export const contentAlignAtom = atomWithStorage<ContentAlign>(
   CONTENT_ALIGN_STORAGE_KEY,
   "center",
-  undefined,
+  createJSONStorage<ContentAlign>(),
   { getOnInit: true },
 );
 
@@ -134,7 +134,7 @@ export const contentAlignAtom = atomWithStorage<ContentAlign>(
 export const imagePreviewSizeAtom = atomWithStorage<StoredImagePreviewSize>(
   IMAGE_PREVIEW_SIZE_STORAGE_KEY,
   { width: null, height: DEFAULT_IMAGE_PREVIEW_HEIGHT },
-  undefined,
+  createJSONStorage<StoredImagePreviewSize>(),
   { getOnInit: true },
 );
 
@@ -142,7 +142,7 @@ export const imagePreviewSizeAtom = atomWithStorage<StoredImagePreviewSize>(
 export const videoPreviewHeightAtom = atomWithStorage<number>(
   VIDEO_PREVIEW_HEIGHT_STORAGE_KEY,
   DEFAULT_VIDEO_PREVIEW_HEIGHT,
-  undefined,
+  createJSONStorage<number>(),
   { getOnInit: true },
 );
 
@@ -150,7 +150,7 @@ export const videoPreviewHeightAtom = atomWithStorage<number>(
 export const audioPreviewHeightAtom = atomWithStorage<number>(
   AUDIO_PREVIEW_HEIGHT_STORAGE_KEY,
   DEFAULT_AUDIO_PREVIEW_HEIGHT,
-  undefined,
+  createJSONStorage<number>(),
   { getOnInit: true },
 );
 
@@ -158,7 +158,7 @@ export const audioPreviewHeightAtom = atomWithStorage<number>(
 export const maxConcurrentTasksAtom = atomWithStorage<MaxConcurrentTasks>(
   MAX_CONCURRENT_TASKS_STORAGE_KEY,
   2,
-  undefined,
+  createJSONStorage<MaxConcurrentTasks>(),
   { getOnInit: true },
 );
 
@@ -166,6 +166,6 @@ export const maxConcurrentTasksAtom = atomWithStorage<MaxConcurrentTasks>(
 export const sidebarCollapsedGroupsAtom = atomWithStorage<string[]>(
   SIDEBAR_COLLAPSED_GROUPS_STORAGE_KEY,
   [],
-  undefined,
+  createJSONStorage<string[]>(),
   { getOnInit: true },
 );

@@ -517,6 +517,21 @@ export async function cleanupClipboardImageTemp(path: string): Promise<void> {
   }
 }
 
+export async function cleanupTransientDropPaths(paths: string[]): Promise<void> {
+  if (!isKylinBridgeRuntime() || paths.length === 0) {
+    return;
+  }
+  const dropPaths = paths.filter((item) => item.includes(".zpack-drop-cache"));
+  if (dropPaths.length === 0) {
+    return;
+  }
+  try {
+    await invoke("cleanup_drop_cache_paths", { paths: dropPaths });
+  } catch {
+    // 忽略清理异常
+  }
+}
+
 export async function readOsClipboardImageTemp(): Promise<ClipboardImageResult | null> {
   if (!isTauriRuntime()) {
     return null;
