@@ -19,7 +19,9 @@ writable_paths:
   - rust-core/src/office/**
   - rust-core/src/rename/**
   - rust-core/src/ebook/**
+  - rust-core/src/suggest.rs
   - rust-core/src/tools/mod.rs
+  - rust-core/src/tools/suggestcmd.rs
   - rust-core/src/tools/mediacmd.rs
   - rust-core/src/tools/mediaextras.rs
   - rust-core/src/tools/audiocmd.rs
@@ -61,7 +63,7 @@ readonly_specs:
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
 | windows | `<windows/amd64>` | `<sha>` | `rc=?` | PENDING |
-| macos | `<待 macOS 实跑>` | `<sha>` | `rc=?` | PENDING |
+| macos | `darwin/arm64`（macOS Apple Silicon + 7-Zip + FFmpeg n9.0 + PP-OCRv5） | `HEAD` | `exdevai verify rust`（`clippy --workspace --all-targets -- -D warnings` 0 告警 + `rust-core` 全量单测含新增 `suggest` / `suggestcmd` 全绿 `rc=0`）；`exdevai verify e2e` 902/902（含 `verify.sh` 451、`verify-image.sh` 124、`verify-media.sh` 327）`rc=0`；`exdevai check` 6/6 `rc=0` | PASS |
 
 - **写锁自检**：`exdevai scope handoffs/active/toolkit-001-formatfactory-parity.md` → `rc=?`
 - **待裁决 / 阻塞项**：

@@ -587,7 +587,7 @@ pub fn run_image_redact(
             }
         })
         .collect();
-    for (region, auto_rgba) in regions.iter().zip(resolved_auto_colors.into_iter()) {
+    for (region, auto_rgba) in regions.iter().zip(resolved_auto_colors) {
         match region.mode {
             RedactMode::Mosaic => {
                 apply_mosaic_rect(
@@ -691,13 +691,7 @@ fn boxes_overlap(first: &OcrBox, second: &OcrBox) -> bool {
     first.x < second_r && second.x < first_r && first.y < second_b && second.y < first_b
 }
 
-/// 对内存中的 `RgbaImage` 直接运行离线 OCR（供图片与扫描版 PDF 共用，自动优选引擎）
-pub(crate) fn recognize_rgba(
-    pixels: &RgbaImage,
-) -> Result<(&'static str, Vec<String>, Vec<OcrBox>), EngineError> {
-    recognize_rgba_with_engine(pixels, OcrEnginePreference::Auto)
-}
-
+/// 对内存中的 `RgbaImage` 直接运行离线 OCR（供图片与扫描版 PDF 共用，按偏好路由内置 PP-OCRv5 或系统引擎）
 pub(crate) fn recognize_rgba_with_engine(
     pixels: &RgbaImage,
     pref: OcrEnginePreference,

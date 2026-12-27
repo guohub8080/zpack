@@ -291,6 +291,10 @@ fn find_silk_decoder() -> Option<String> {
 // ── 1. 视频转 GIF（双遍调色板高质量动图） ──
 
 /// 视频转动图 GIF：`palettegen=stats_mode=diff` + `paletteuse` 单次滤镜图两阶段合成
+#[expect(
+    clippy::too_many_arguments,
+    reason = "公开媒体转换签名保持稳定，参数含 runner/input/output/log"
+)]
 pub fn video_to_gif(
     runner: &ToolRunner,
     input: &str,
@@ -396,6 +400,10 @@ pub fn clip_copy(
 
 // ── 3. 视频画面裁切（Crop） ──
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "公开视频裁切签名保持稳定，参数含 runner/input/output/坐标尺寸/log"
+)]
 pub fn crop_video(
     runner: &ToolRunner,
     input: &str,

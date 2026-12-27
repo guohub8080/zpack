@@ -361,6 +361,23 @@ pub static EXTRA_COMMANDS: &[CommandSpec] = &[
         usage_line: r#"zpack subtitle <输入> <输出> [--offset-ms ±毫秒] [flags]"#,
         flag_lines: &[r#"  -h, --help   help for subtitle"#],
     },
+    CommandSpec {
+        path: r#"suggest"#,
+        short: r#"按选中文件/文件夹推荐可用操作（万能入口与系统右键菜单共享规则引擎）"#,
+        long: Some(
+            r#"根据选中文件/文件夹的类型、数量与文件头魔数，返回主推荐、更多工具与通用操作（含右键直跑 CLI 参数模板与桌面端 page_id）。
+
+示例:
+  zpack suggest demo.zip                       # 返回解压/浏览/哈希/加密等推荐动作
+  zpack suggest a.pdf b.pdf                    # 返回 PDF 合并与批量操作建议
+  zpack suggest --no-probe -- -odd.png         # 跳过磁盘探测并接收连字符开头路径"#,
+        ),
+        usage_line: r#"zpack suggest <路径...> [--no-probe] [flags]"#,
+        flag_lines: &[
+            r#"  -h, --help       help for suggest"#,
+            r#"      --no-probe   仅按文件名与扩展名分类，不探测磁盘目录与文件头魔数"#,
+        ],
+    },
 ];
 
 /// 在扩展命令表中按路径查找

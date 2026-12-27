@@ -798,12 +798,13 @@ pub fn split_font_web(
     let naming = options.naming;
     let total_chunk_count = planned_chunks.len();
 
-    let built_chunks: Vec<(usize, String, String, Vec<u32>, Vec<u8>)> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for worker_idx in 0..worker_count {
-                let chunks_ref = &planned_chunks;
-                handles.push(scope.spawn(move || -> Result<Vec<(usize, String, String, Vec<u32>, Vec<u8>)>, String> {
+    type BuiltFontChunk = (usize, String, String, Vec<u32>, Vec<u8>);
+
+    let built_chunks: Vec<BuiltFontChunk> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for worker_idx in 0..worker_count {
+            let chunks_ref = &planned_chunks;
+            handles.push(scope.spawn(move || -> Result<Vec<BuiltFontChunk>, String> {
                     let local_font = FontRef::new(sfnt_slice)
                         .map_err(|err| format!("线程内解析字体失败: {err}"))?;
                     let mut local_results = Vec::new();

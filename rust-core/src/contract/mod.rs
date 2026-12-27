@@ -149,7 +149,7 @@ impl Hooks {
 const QUIET_FLAG: &str = "--quiet";
 
 /// 默认不发「开始执行」日志的纯管道子命令
-const SILENT_START_COMMANDS: &[&str] = &["json"];
+const SILENT_START_COMMANDS: &[&str] = &["json", "suggest"];
 
 /// 命令入口：`argv` 不含程序名
 pub fn run(argv: &[String], hooks: &mut Hooks) -> Outcome {

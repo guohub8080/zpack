@@ -495,15 +495,14 @@ fn extract_pdf_stream_original(
 
     // 1. 纯 JPEG 原字节直出（若无 SMask，零重编零损耗；若有 SMask，合成带透明通道 PNG）
     if filters.len() == 1 && filters[0].as_slice() == b"DCTDecode" {
-        if let Some(alpha) = smask_alpha {
-            if let Ok(decoded) =
+        if let Some(alpha) = smask_alpha
+            && let Ok(decoded) =
                 image::load_from_memory_with_format(&stream.content, image::ImageFormat::Jpeg)
-            {
-                let mut rgba = decoded.into_rgba8();
-                apply_alpha_plane(&mut rgba, &alpha);
-                if let Some(png) = encode_rgba_png(&rgba) {
-                    return Some(("png", png, width, height));
-                }
+        {
+            let mut rgba = decoded.into_rgba8();
+            apply_alpha_plane(&mut rgba, &alpha);
+            if let Some(png) = encode_rgba_png(&rgba) {
+                return Some(("png", png, width, height));
             }
         }
         return Some(("jpg", stream.content.clone(), width, height));
@@ -522,15 +521,14 @@ fn extract_pdf_stream_original(
             ),
         );
         if let Ok(inner_jpeg) = cloned.decompressed_content() {
-            if let Some(alpha) = smask_alpha {
-                if let Ok(decoded) =
+            if let Some(alpha) = smask_alpha
+                && let Ok(decoded) =
                     image::load_from_memory_with_format(&inner_jpeg, image::ImageFormat::Jpeg)
-                {
-                    let mut rgba = decoded.into_rgba8();
-                    apply_alpha_plane(&mut rgba, &alpha);
-                    if let Some(png) = encode_rgba_png(&rgba) {
-                        return Some(("png", png, width, height));
-                    }
+            {
+                let mut rgba = decoded.into_rgba8();
+                apply_alpha_plane(&mut rgba, &alpha);
+                if let Some(png) = encode_rgba_png(&rgba) {
+                    return Some(("png", png, width, height));
                 }
             }
             return Some(("jpg", inner_jpeg, width, height));
