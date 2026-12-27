@@ -1,5 +1,5 @@
 import { Upload } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Sidebar } from "@/components/Sidebar";
 import { BrandLogo } from "@/components/ui/BrandLogo";
 import { ToastHost } from "@/components/ui/ToastHost";
@@ -74,18 +74,35 @@ import {
 import { FontConvertPage, FontSplitPage, FontSubsetPage } from "@/pages/FontPages";
 import { OfficeToPdfPage, OfficeUpgradePage } from "@/pages/OfficeConvertPage";
 import { OfficeDataPage } from "@/pages/OfficeDataPage";
-import { PdfEditPage } from "@/pages/PdfEditPage";
-import { PdfMergePage } from "@/pages/PdfMergePage";
-import {
-  PdfCompressPage,
-  PdfDecryptPage,
-  PdfEncryptPage,
-  PdfFromImagesPage,
-  PdfSplitPage,
-  PdfToImagesPage,
-  PdfToTextPage,
-} from "@/pages/PdfToolsPage";
 import { QrCodePage } from "@/pages/QrCodePage";
+
+const PdfEditPage = lazy(() =>
+  import("@/pages/PdfEditPage").then((mod) => ({ default: mod.PdfEditPage })),
+);
+const PdfMergePage = lazy(() =>
+  import("@/pages/PdfMergePage").then((mod) => ({ default: mod.PdfMergePage })),
+);
+const PdfSplitPage = lazy(() =>
+  import("@/pages/PdfToolsPage").then((mod) => ({ default: mod.PdfSplitPage })),
+);
+const PdfFromImagesPage = lazy(() =>
+  import("@/pages/PdfToolsPage").then((mod) => ({ default: mod.PdfFromImagesPage })),
+);
+const PdfToImagesPage = lazy(() =>
+  import("@/pages/PdfToolsPage").then((mod) => ({ default: mod.PdfToImagesPage })),
+);
+const PdfCompressPage = lazy(() =>
+  import("@/pages/PdfToolsPage").then((mod) => ({ default: mod.PdfCompressPage })),
+);
+const PdfEncryptPage = lazy(() =>
+  import("@/pages/PdfToolsPage").then((mod) => ({ default: mod.PdfEncryptPage })),
+);
+const PdfDecryptPage = lazy(() =>
+  import("@/pages/PdfToolsPage").then((mod) => ({ default: mod.PdfDecryptPage })),
+);
+const PdfToTextPage = lazy(() =>
+  import("@/pages/PdfToolsPage").then((mod) => ({ default: mod.PdfToTextPage })),
+);
 import { RenamePage } from "@/pages/RenamePage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { SubtitleConvertPage } from "@/pages/SubtitleConvertPage";
@@ -720,7 +737,15 @@ function AppShell() {
               : "relative z-10 flex-1 overflow-y-auto px-4 pt-4 sm:px-7"
           }
         >
-          {renderPage()}
+          <Suspense
+            fallback={
+              <div className="flex h-40 items-center justify-center text-[13px] text-[var(--muted-foreground)]">
+                正在载入工作台…
+              </div>
+            }
+          >
+            {renderPage()}
+          </Suspense>
         </div>
 
         {/* 拖放浮层反馈 */}

@@ -7,13 +7,15 @@
 //! - 文件/目录/保存对话框调用同级 `kylin_dialog.py`（Python 3.8 + 系统预装 PyQt5，搜狗/fcitx 中文与 GVFS SMB 零障碍）；
 //! - 浏览器窗口全部关闭且无运行中任务后，8 秒优雅自退不留僵尸进程。
 
+use std::backtrace::Backtrace;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::panic::{self, PanicHookInfo};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -62,6 +64,36 @@ const AUTO_EXIT_GRACE_SECS: u64 = 5;
 
 /// SSE 保活心跳周期（秒）：及时感知浏览器应用窗关闭断连
 const SSE_KEEPALIVE_SECS: u64 = 3;
+
+/// `--app=` 模式打开后若超过该秒数仍未收到任何 `/` 请求，自动回退普通窗口模式再打开一次
+const APP_WINDOW_FALLBACK_SECS: u64 = 6;
+
+/// `--open` 启动后若超过该秒数仍未建立 SSE 连接，自动向 `Debug/` 写出启动诊断报告
+const STARTUP_SSE_TIMEOUT_SECS: u64 = 15;
+
+/// 显式指定 Debug 报告目录的环境变量
+const DEBUG_DIR_ENV: &str = "ZPACK_DEBUG_DIR";
+
+/// 关闭 Debug 自动落盘的环境变量
+const DISABLE_DEBUG_LOG_ENV: &str = "ZPACK_NO_DEBUG_LOG";
+
+/// 默认 Debug 目录名
+const DEBUG_DIR_NAME: &str = "Debug";
+
+/// Debug 目录最多保留的报告份数
+const MAX_KEPT_DEBUG_REPORTS: usize = 50;
+
+/// 单次桥接会话最多自动落盘的非 panic 错误报告数（防止前端死循环刷盘）
+const MAX_SESSION_DEBUG_REPORTS: usize = 24;
+
+/// 启动期记录的最近 HTTP 请求轨迹上限
+const MAX_RECORDED_BOOT_REQUESTS: usize = 32;
+
+/// 读取浏览器子进程 stderr 的字节上限
+const MAX_BROWSER_STDERR_BYTES: usize = 8192;
+
+/// 强制 Chromium / 奇安信浏览器对本地回环地址绕过政企内网 HTTP 代理
+const LOCAL_PROXY_BYPASS_ARG: &str = "--proxy-bypass-list=127.0.0.1;localhost;<local>";
 
 /// 内嵌前端二进制资源包魔数头（与 `rust-gui-engine/build.rs` 保持一致）
 const EMBEDDED_DIST_MAGIC: &[u8; 8] = b"ZPDIST01";
@@ -179,6 +211,21 @@ struct MediaStreamInfo {
     size: u64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientErrorPayload {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    user_agent: String,
+}
+
 #[derive(Debug, Clone)]
 struct SseMessage {
     event_name: &'static str,
@@ -196,6 +243,8 @@ struct BridgeState {
     active_task_count: AtomicUsize,
     sse_client_count: AtomicUsize,
     ever_had_sse_client: AtomicBool,
+    index_serve_count: AtomicUsize,
+    debug_report_count: AtomicUsize,
     last_sse_disconnect: Mutex<Option<Instant>>,
     sse_subscribers: Mutex<Vec<Sender<SseMessage>>>,
     pdf_streams: Mutex<HashMap<String, (u64, PathBuf)>>,
@@ -204,6 +253,9 @@ struct BridgeState {
     gif_sessions: Mutex<HashMap<String, Arc<Mutex<Option<GifEncodeSession>>>>>,
     clipboard_temp_files: Mutex<Vec<PathBuf>>,
     pending_launch_intent: Mutex<Option<LaunchIntent>>,
+    last_user_agent: Mutex<Option<String>>,
+    boot_request_trace: Mutex<Vec<String>>,
+    launched_browser: Mutex<Option<String>>,
     shutdown: AtomicBool,
 }
 
@@ -227,6 +279,8 @@ impl BridgeState {
             active_task_count: AtomicUsize::new(0),
             sse_client_count: AtomicUsize::new(0),
             ever_had_sse_client: AtomicBool::new(false),
+            index_serve_count: AtomicUsize::new(0),
+            debug_report_count: AtomicUsize::new(0),
             last_sse_disconnect: Mutex::new(None),
             sse_subscribers: Mutex::new(Vec::new()),
             pdf_streams: Mutex::new(HashMap::new()),
@@ -235,8 +289,38 @@ impl BridgeState {
             gif_sessions: Mutex::new(HashMap::new()),
             clipboard_temp_files: Mutex::new(Vec::new()),
             pending_launch_intent: Mutex::new(initial_intent),
+            last_user_agent: Mutex::new(None),
+            boot_request_trace: Mutex::new(Vec::new()),
+            launched_browser: Mutex::new(None),
             shutdown: AtomicBool::new(false),
         }
+    }
+
+    fn record_http_trace(&self, method: &str, path: &str, user_agent: Option<&str>) {
+        if let Some(ua_text) = user_agent.filter(|val| !val.trim().is_empty()) {
+            let mut ua_slot = self
+                .last_user_agent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if ua_slot.is_none() {
+                *ua_slot = Some(ua_text.trim().to_owned());
+            }
+        }
+        let mut trace = self
+            .boot_request_trace
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if trace.len() < MAX_RECORDED_BOOT_REQUESTS {
+            trace.push(format!("{method} {path}"));
+        }
+    }
+
+    fn record_session_bug(&self, slug: &str, summary: &str, sections: &[(&str, &str)]) {
+        let prev = self.debug_report_count.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_SESSION_DEBUG_REPORTS {
+            return;
+        }
+        let _ = write_kylin_debug_report(&self.exe_dir, false, slug, summary, sections);
     }
 
     fn alloc_id(&self, prefix: &str) -> String {
@@ -526,37 +610,144 @@ fn resolve_dist_dir(override_dir: Option<&Path>, exe_dir: &Path) -> PathBuf {
     beside
 }
 
-fn launch_kylin_browser(url: &str) {
+const CHROMIUM_BROWSER_CANDIDATES: &[&str] = &[
+    "qaxbrowser-safe",
+    "qaxbrowser",
+    "chromium-browser",
+    "chromium",
+    "google-chrome",
+    "microsoft-edge",
+];
+
+fn spawn_monitored_browser_command(
+    program: &str,
+    args: &[String],
+    state: &Arc<BridgeState>,
+    mode_label: &str,
+) -> bool {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(spawned) => spawned,
+        Err(_) => return false,
+    };
+
+    *state
+        .launched_browser
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some(format!("{program} ({mode_label})"));
+
+    let monitor_state = Arc::clone(state);
+    let program_name = program.to_owned();
+    let mode_text = mode_label.to_owned();
+    thread::spawn(move || {
+        let mut stderr_buf = Vec::new();
+        if let Some(stderr_pipe) = child.stderr.take() {
+            let _ = stderr_pipe
+                .take(MAX_BROWSER_STDERR_BYTES as u64)
+                .read_to_end(&mut stderr_buf);
+        }
+        if let Ok(exit_status) = child.wait()
+            && !exit_status.success()
+        {
+            let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
+            let status_desc = format!(
+                "浏览器进程 `{program_name}`（{mode_text}）异常退出：{exit_status}"
+            );
+            monitor_state.record_session_bug(
+                "browser",
+                &status_desc,
+                &[("浏览器 stderr", &stderr_text)],
+            );
+        }
+    });
+    true
+}
+
+fn launch_kylin_browser(url: &str, state: &Arc<BridgeState>) {
     // 优先麒麟预装奇安信可信浏览器独立应用窗口模式（无地址栏、原生 UKUI 标题栏、100% 搜狗/fcitx 中文输入）
-    let app_arg = format!("--app={url}");
-    let chromium_candidates = [
-        "qaxbrowser-safe",
-        "qaxbrowser",
-        "chromium-browser",
-        "chromium",
-        "google-chrome",
-        "microsoft-edge",
+    let app_args = vec![
+        LOCAL_PROXY_BYPASS_ARG.to_owned(),
+        format!("--app={url}"),
     ];
-    for candidate in chromium_candidates {
-        if Command::new(candidate)
-            .arg(&app_arg)
+    for candidate in CHROMIUM_BROWSER_CANDIDATES {
+        if spawn_monitored_browser_command(candidate, &app_args, state, "--app 独立窗") {
+            return;
+        }
+    }
+    if launch_kylin_browser_standard_window(url, state) {
+        return;
+    }
+    state.record_session_bug(
+        "browser",
+        "未能启动任何本地浏览器（qaxbrowser-safe / chromium / xdg-open 均不可用）",
+        &[],
+    );
+}
+
+fn launch_kylin_browser_standard_window(url: &str, state: &Arc<BridgeState>) -> bool {
+    let normal_args = vec![
+        LOCAL_PROXY_BYPASS_ARG.to_owned(),
+        "--new-window".to_owned(),
+        url.to_owned(),
+    ];
+    for candidate in CHROMIUM_BROWSER_CANDIDATES {
+        if spawn_monitored_browser_command(candidate, &normal_args, state, "标准窗口回退") {
+            return true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("/usr/bin/open").arg(url).spawn().is_ok() {
+            return true;
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if Command::new("xdg-open")
+            .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .is_ok()
         {
-            return;
+            return true;
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = Command::new("xdg-open").arg(url).spawn();
-    }
+    false
+}
+
+fn install_kylin_panic_hook(exe_dir: PathBuf) {
+    let previous_hook = panic::take_hook();
+    panic::set_hook(Box::new(move |info: &PanicHookInfo<'_>| {
+        let message = if let Some(str_payload) = info.payload().downcast_ref::<&str>() {
+            (*str_payload).to_owned()
+        } else if let Some(string_payload) = info.payload().downcast_ref::<String>() {
+            string_payload.clone()
+        } else {
+            "unknown panic payload".to_owned()
+        };
+        let location_text = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown location>".to_owned());
+        let backtrace = Backtrace::force_capture();
+        let detail = format!("panic at {location_text}: {message}\n\nstack backtrace:\n{backtrace}");
+        let _ = write_kylin_debug_report(
+            &exe_dir,
+            true,
+            "bridge-panic",
+            "zpack-kylin 发生未捕获 Panic",
+            &[("Panic 与调用栈", &detail)],
+        );
+        previous_hook(info);
+    }));
 }
 
 fn main() {
@@ -576,6 +767,8 @@ fn main() {
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
+    install_kylin_panic_hook(exe_dir.clone());
+
     let dist_dir = resolve_dist_dir(config.dist_override.as_deref(), &exe_dir);
     let prefer_disk_dist = config
         .dist_override
@@ -587,7 +780,9 @@ fn main() {
     let listener = match TcpListener::bind(("127.0.0.1", config.port)) {
         Ok(bound) => bound,
         Err(err) => {
-            eprintln!("✗ zpack-kylin 无法监听 127.0.0.1:{}: {err}", config.port);
+            let bind_msg = format!("zpack-kylin 无法监听 127.0.0.1:{}: {err}", config.port);
+            let _ = write_kylin_debug_report(&exe_dir, false, "bind", &bind_msg, &[]);
+            eprintln!("✗ {bind_msg}");
             std::process::exit(1);
         }
     };
@@ -607,7 +802,59 @@ fn main() {
     let _ = std::io::stdout().flush();
 
     if config.open_browser {
-        launch_kylin_browser(&url);
+        launch_kylin_browser(&url, &state);
+        let watchdog_state = Arc::clone(&state);
+        let fallback_url = url.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(APP_WINDOW_FALLBACK_SECS));
+            if watchdog_state.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            // 若 `--app=` 模式因信创安全浏览器策略打开空壳未请求 `/`，自动回退标准窗口打开一次
+            let mut triggered_fallback = false;
+            if watchdog_state.index_serve_count.load(Ordering::SeqCst) == 0 {
+                triggered_fallback =
+                    launch_kylin_browser_standard_window(&fallback_url, &watchdog_state);
+            }
+
+            let remaining_secs = STARTUP_SSE_TIMEOUT_SECS.saturating_sub(APP_WINDOW_FALLBACK_SECS);
+            thread::sleep(Duration::from_secs(remaining_secs));
+            if watchdog_state.shutdown.load(Ordering::SeqCst)
+                || watchdog_state.ever_had_sse_client.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            let browser_info = watchdog_state
+                .launched_browser
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .unwrap_or_else(|| "<未记录>".to_owned());
+            let ua_info = watchdog_state
+                .last_user_agent
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+                .unwrap_or_else(|| "<未收到任何浏览器请求>".to_owned());
+            let requests_joined = watchdog_state
+                .boot_request_trace
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .join("\n");
+            let index_hits = watchdog_state.index_serve_count.load(Ordering::SeqCst);
+            let diag_summary = format!(
+                "启动 {STARTUP_SSE_TIMEOUT_SECS} 秒后前端仍未建立 `/api/events` 连接（首页访问次数={index_hits}，标准窗口回退={triggered_fallback}）"
+            );
+            let meta_block = format!("浏览器进程: {browser_info}\nUser-Agent: {ua_info}");
+            watchdog_state.record_session_bug(
+                "startup",
+                &diag_summary,
+                &[
+                    ("浏览器与环境信息", &meta_block),
+                    ("已收到的 HTTP 请求轨迹", &requests_joined),
+                ],
+            );
+        });
     }
 
     if config.auto_exit {
@@ -828,9 +1075,23 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<BridgeState>) {
         Err(_) => return,
     };
     let _ = stream.set_read_timeout(None);
+    state.record_http_trace(
+        &req.method,
+        &req.path,
+        req.headers.get("user-agent").map(String::as_str),
+    );
 
     if req.method == "OPTIONS" {
         write_http_response(&mut stream, "204 No Content", "text/plain", &[], &[]);
+        return;
+    }
+
+    if req.path == "/api/client-error" {
+        if !is_authorized(&req, &state.token) {
+            write_json_error(&mut stream, "403 Forbidden", "会话令牌无效");
+            return;
+        }
+        handle_client_error(&mut stream, &req, state);
         return;
     }
 
@@ -920,26 +1181,132 @@ fn load_dist_asset(state: &BridgeState, web_path: &str) -> Option<Vec<u8>> {
         .map(|embedded| (*embedded).to_vec())
 }
 
+fn handle_client_error(stream: &mut TcpStream, req: &HttpRequest, state: &BridgeState) {
+    let parsed: ClientErrorPayload = serde_json::from_slice(&req.body).unwrap_or(ClientErrorPayload {
+        kind: "client-raw".to_owned(),
+        message: String::from_utf8_lossy(&req.body).into_owned(),
+        detail: String::new(),
+        url: String::new(),
+        user_agent: String::new(),
+    });
+    let ua_header = req
+        .headers
+        .get("user-agent")
+        .cloned()
+        .unwrap_or_default();
+    let effective_ua = if !parsed.user_agent.trim().is_empty() {
+        parsed.user_agent.trim().to_owned()
+    } else {
+        ua_header
+    };
+    let redacted_url = redact_token_in_text(&parsed.url, &state.token);
+    let redacted_msg = redact_token_in_text(&parsed.message, &state.token);
+    let redacted_detail = redact_token_in_text(&parsed.detail, &state.token);
+    let kind_label = if parsed.kind.trim().is_empty() {
+        "frontend-error"
+    } else {
+        parsed.kind.trim()
+    };
+    let summary = format!("前端异常 [{kind_label}]: {redacted_msg}");
+    let env_section = format!("URL: {redacted_url}\nUser-Agent: {effective_ua}");
+    state.record_session_bug(
+        "ui",
+        &summary,
+        &[
+            ("浏览器环境", &env_section),
+            ("异常详情与堆栈", &redacted_detail),
+        ],
+    );
+    write_json_ok(stream, &json!({ "recorded": true }));
+}
+
+/// 生成纯 ES5 首屏异常兜底与白屏自检脚本：
+/// - 捕获模块语法错误（`SyntaxError`）、静态资源 404/加载失败、未处理 Promise 异常并即时回传 `Debug/`；
+/// - 若 5 秒后 `#root` 仍未挂载任何节点，直接在窗口内渲染原生 HTML 排障提示卡，彻底杜绝无提示白屏。
+fn build_kylin_boot_guard_script(token: &str) -> String {
+    let token_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_owned());
+    format!(
+        concat!(
+            "<script>(function(){{",
+            "window.__ZPACK_KYLIN_TOKEN__={token_json};",
+            "if(!window.globalThis){{window.globalThis=window;}}",
+            "var sentCount=0,captured=[];",
+            "function postErr(kind,msg,detail){{",
+            "captured.push('['+kind+'] '+msg+(detail?'\\n'+detail:''));",
+            "if(sentCount>=8){{return;}}sentCount+=1;",
+            "try{{",
+            "var xhr=new XMLHttpRequest();",
+            "xhr.open('POST','/api/client-error?token='+encodeURIComponent(window.__ZPACK_KYLIN_TOKEN__),true);",
+            "xhr.setRequestHeader('Content-Type','application/json');",
+            "xhr.setRequestHeader('X-Zpack-Token',window.__ZPACK_KYLIN_TOKEN__);",
+            "xhr.send(JSON.stringify({{kind:String(kind||'error'),message:String(msg||''),detail:String(detail||''),url:String(location.href||''),userAgent:String(navigator.userAgent||'')}}));",
+            "}}catch(_ignore){{}}",
+            "}}",
+            "window.addEventListener('error',function(ev){{",
+            "var target=ev&&(ev.target||ev.srcElement);",
+            "if(target&&target!==window&&(target.src||target.href)){{",
+            "postErr('resource-load-error','静态资源加载失败: '+(target.src||target.href),target.tagName||'');",
+            "return;",
+            "}}",
+            "var msg=(ev&&ev.message)||'未捕获脚本错误';",
+            "var loc=(ev&&ev.filename)?(ev.filename+':'+(ev.lineno||0)+':'+(ev.colno||0)):'';",
+            "var stack=(ev&&ev.error&&ev.error.stack)?String(ev.error.stack):loc;",
+            "postErr('window-onerror',msg,stack);",
+            "}},true);",
+            "window.addEventListener('unhandledrejection',function(ev){{",
+            "var reason=ev?ev.reason:null;",
+            "var msg=reason?(reason.message||String(reason)):'Promise 未捕获拒绝';",
+            "var stack=(reason&&reason.stack)?String(reason.stack):'';",
+            "postErr('unhandled-rejection',msg,stack);",
+            "}});",
+            "setTimeout(function(){{",
+            "var root=document.getElementById('root');",
+            "if(!root||root.children.length>0){{return;}}",
+            "if(captured.length===0){{postErr('boot-watchdog-timeout','首屏 5 秒内未完成挂载',navigator.userAgent||'');}}",
+            "var box=document.createElement('div');",
+            "box.style.cssText='padding:32px;font-family:sans-serif;color:#27272a;background:#fafbfc;min-height:100vh;box-sizing:border-box;';",
+            "var title=document.createElement('h2');",
+            "title.style.cssText='margin:0 0 12px;font-size:17px;';",
+            "title.textContent='zpack (Kylin版) 界面初始化遇到兼容性异常';",
+            "var tip=document.createElement('p');",
+            "tip.style.cssText='margin:0 0 14px;font-size:13px;color:#52525b;line-height:1.6;';",
+            "tip.textContent='详细排障报告已自动写入软件安装目录下的 Debug 文件夹（bug-*.md），请将该文件复制反馈以完成适配。';",
+            "var pre=document.createElement('pre');",
+            "pre.style.cssText='padding:14px;background:#fff;border:1px solid #e4e4e7;border-radius:8px;font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:320px;overflow:auto;';",
+            "pre.textContent='User-Agent: '+(navigator.userAgent||'')+'\\n\\n'+(captured.join('\\n\\n')||'前端模块未能执行');",
+            "var btn=document.createElement('button');",
+            "btn.type='button';",
+            "btn.textContent='重新加载';",
+            "btn.style.cssText='margin-top:14px;padding:7px 16px;border:0;border-radius:6px;background:#376db5;color:#fff;font-size:13px;cursor:pointer;';",
+            "btn.onclick=function(){{location.reload();}};",
+            "box.appendChild(title);box.appendChild(tip);box.appendChild(pre);box.appendChild(btn);",
+            "root.appendChild(box);",
+            "}},5000);",
+            "}})();</script>"
+        ),
+        token_json = token_json
+    )
+}
+
 fn serve_index_html(stream: &mut TcpStream, state: &BridgeState) {
+    state.index_serve_count.fetch_add(1, Ordering::SeqCst);
     let Some(raw_bytes) = load_dist_asset(state, "index.html") else {
+        let missing_msg = format!(
+            "未找到前端构建产物（内嵌资源未启用且磁盘目录 {} 不存在 index.html）",
+            state.dist_dir.display()
+        );
+        state.record_session_bug("missing-dist", &missing_msg, &[]);
         write_http_response(
             stream,
             "404 Not Found",
             "text/plain; charset=utf-8",
             &[],
-            format!(
-                "未找到前端构建产物（内嵌资源未启用且磁盘目录 {} 不存在 index.html）",
-                state.dist_dir.display()
-            )
-            .as_bytes(),
+            missing_msg.as_bytes(),
         );
         return;
     };
     let html = String::from_utf8_lossy(&raw_bytes);
-    let inject = format!(
-        "<script>window.__ZPACK_KYLIN_TOKEN__={};</script>",
-        serde_json::to_string(&state.token).unwrap_or_else(|_| "\"\"".to_owned())
-    );
+    let inject = build_kylin_boot_guard_script(&state.token);
     let patched = if let Some(pos) = html.find("<head>") {
         let mut out = String::with_capacity(html.len() + inject.len());
         out.push_str(&html[..pos + "<head>".len()]);
@@ -1204,11 +1571,9 @@ fn handle_native_dialog(stream: &mut TcpStream, req: &HttpRequest, state: &Bridg
     };
     let helper = resolve_dialog_helper(&state.exe_dir);
     let Some(script_path) = helper else {
-        write_json_error(
-            stream,
-            "500 Internal Server Error",
-            "未找到 kylin_dialog.py 原生文件对话框脚本",
-        );
+        let msg = "未找到 kylin_dialog.py 原生文件对话框脚本";
+        state.record_session_bug("dialog", msg, &[]);
+        write_json_error(stream, "500 Internal Server Error", msg);
         return;
     };
 
@@ -1222,11 +1587,9 @@ fn handle_native_dialog(stream: &mut TcpStream, req: &HttpRequest, state: &Bridg
     {
         Ok(proc_child) => proc_child,
         Err(err) => {
-            write_json_error(
-                stream,
-                "500 Internal Server Error",
-                &format!("启动原生文件框失败：{err}"),
-            );
+            let msg = format!("启动原生文件框失败：{err}");
+            state.record_session_bug("dialog", &msg, &[]);
+            write_json_error(stream, "500 Internal Server Error", &msg);
             return;
         }
     };
@@ -1237,25 +1600,21 @@ fn handle_native_dialog(stream: &mut TcpStream, req: &HttpRequest, state: &Bridg
     let output = match child.wait_with_output() {
         Ok(out) => out,
         Err(err) => {
-            write_json_error(
-                stream,
-                "500 Internal Server Error",
-                &format!("等待文件框返回失败：{err}"),
-            );
+            let msg = format!("等待文件框返回失败：{err}");
+            state.record_session_bug("dialog", &msg, &[]);
+            write_json_error(stream, "500 Internal Server Error", &msg);
             return;
         }
     };
     if !output.status.success() {
         let stderr_text = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        write_json_error(
-            stream,
-            "500 Internal Server Error",
-            if stderr_text.is_empty() {
-                "文件框进程异常退出"
-            } else {
-                &stderr_text
-            },
-        );
+        let err_msg = if stderr_text.is_empty() {
+            "文件框进程异常退出"
+        } else {
+            &stderr_text
+        };
+        state.record_session_bug("dialog", "kylin_dialog.py 返回非零退出码", &[("stderr", err_msg)]);
+        write_json_error(stream, "500 Internal Server Error", err_msg);
         return;
     }
     write_http_response(
@@ -1354,7 +1713,11 @@ fn handle_invoke(
 
     match dispatch_json_command(state, command_name, &args) {
         Ok(value) => write_json_ok(stream, &value),
-        Err(err) => write_json_error(stream, "500 Internal Server Error", &err),
+        Err(err) => {
+            let summary = format!("桥接命令 `{command_name}` 执行失败：{err}");
+            state.record_session_bug("api", &summary, &[]);
+            write_json_error(stream, "500 Internal Server Error", &err);
+        }
     }
 }
 
@@ -2628,6 +2991,237 @@ fn remove_transient_file(path: &Path) {
     }
 }
 
+// ── `Debug/` 自动排障报告落盘（与 `rust-cli/src/debuglog.rs` 目录策略一致）──
+
+fn redact_token_in_text(raw: &str, token: &str) -> String {
+    if token.is_empty() || !raw.contains(token) {
+        return raw.to_owned();
+    }
+    raw.replace(token, "***")
+}
+
+fn is_debug_log_disabled() -> bool {
+    let Ok(val) = env::var(DISABLE_DEBUG_LOG_ENV) else {
+        return false;
+    };
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn is_inside_macos_app_bundle(dir: &Path) -> bool {
+    let components: Vec<String> = dir
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    for pair in components.windows(2) {
+        if pair[0].ends_with(".app") && pair[1] == "Contents" {
+            return true;
+        }
+    }
+    false
+}
+
+fn ensure_writable_debug_dir(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".zpack-kylin-probe-{}", std::process::id()));
+    match File::create(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn fallback_user_debug_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Logs")
+                .join("zpack")
+                .join(DEBUG_DIR_NAME),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = env::var_os("LOCALAPPDATA").or_else(|| env::var_os("APPDATA"))?;
+        Some(PathBuf::from(base).join("zpack").join(DEBUG_DIR_NAME))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(state_home) = env::var_os("XDG_STATE_HOME").filter(|val| !val.is_empty()) {
+            return Some(PathBuf::from(state_home).join("zpack").join(DEBUG_DIR_NAME));
+        }
+        let home = env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("zpack")
+                .join(DEBUG_DIR_NAME),
+        )
+    }
+}
+
+fn resolve_kylin_debug_dir(exe_dir: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = env::var(DEBUG_DIR_ENV) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            return ensure_writable_debug_dir(&candidate).then_some(candidate);
+        }
+    }
+    if !is_inside_macos_app_bundle(exe_dir) {
+        let beside = exe_dir.join(DEBUG_DIR_NAME);
+        if ensure_writable_debug_dir(&beside) {
+            return Some(beside);
+        }
+    }
+    let fallback = fallback_user_debug_dir()?;
+    ensure_writable_debug_dir(&fallback).then_some(fallback)
+}
+
+fn prune_old_debug_reports(debug_dir: &Path) {
+    let Ok(entries) = fs::read_dir(debug_dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    (name.starts_with("bug-") || name.starts_with("panic-"))
+                        && name.ends_with(".md")
+                })
+        })
+        .collect();
+    if paths.len() <= MAX_KEPT_DEBUG_REPORTS {
+        return;
+    }
+    paths.sort();
+    let remove_count = paths.len().saturating_sub(MAX_KEPT_DEBUG_REPORTS);
+    for stale in paths.into_iter().take(remove_count) {
+        let _ = fs::remove_file(stale);
+    }
+}
+
+fn utc_timestamp_compact() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| dur.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 { shifted } else { shifted - 146_096 } / 146_097;
+    let day_of_era = (shifted - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = (year_of_era as i64) + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let march_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * march_month + 2) / 5 + 1;
+    let month = if march_month < 10 {
+        march_month + 3
+    } else {
+        march_month - 9
+    };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+}
+
+fn write_kylin_debug_report_to_dir(
+    debug_dir: &Path,
+    is_panic: bool,
+    slug: &str,
+    summary: &str,
+    sections: &[(&str, &str)],
+) -> Option<PathBuf> {
+    let timestamp = utc_timestamp_compact();
+    let nanos_suffix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| dur.subsec_millis())
+        .unwrap_or(0);
+    let cleaned_slug: String = slug
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(24)
+        .collect();
+    let effective_slug = if cleaned_slug.is_empty() {
+        "kylin"
+    } else {
+        &cleaned_slug
+    };
+    let prefix = if is_panic { "panic" } else { "bug" };
+    let file_name = format!(
+        "{prefix}-{timestamp}-{nanos_suffix:03}-kylin-{effective_slug}-{}.md",
+        std::process::id()
+    );
+    let report_path = debug_dir.join(file_name);
+
+    let exe_text = env::current_exe()
+        .map(|exe| exe.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".to_owned());
+    let mut markdown = String::with_capacity(1536);
+    markdown.push_str("# zpack (Kylin版) 自动排障报告（可直接整份粘贴反馈）\n\n");
+    markdown.push_str(&format!("- **时间 (UTC)**: `{timestamp}`\n"));
+    markdown.push_str(&format!(
+        "- **平台**: `{}/{}`\n",
+        env::consts::OS,
+        env::consts::ARCH
+    ));
+    markdown.push_str(&format!(
+        "- **组件**: `zpack-kylin ({effective_slug})`\n"
+    ));
+    markdown.push_str(&format!("- **可执行文件**: `{exe_text}`\n"));
+    markdown.push_str(&format!("- **摘要**: {}\n", summary.trim()));
+
+    for (heading, content) in sections {
+        if content.trim().is_empty() {
+            continue;
+        }
+        markdown.push_str(&format!("\n## {heading}\n\n```text\n{}\n```\n", content.trim()));
+    }
+
+    let mut file = File::create(&report_path).ok()?;
+    file.write_all(markdown.as_bytes()).ok()?;
+    let _ = file.flush();
+    prune_old_debug_reports(debug_dir);
+    Some(report_path)
+}
+
+fn write_kylin_debug_report(
+    exe_dir: &Path,
+    is_panic: bool,
+    slug: &str,
+    summary: &str,
+    sections: &[(&str, &str)],
+) -> Option<PathBuf> {
+    if is_debug_log_disabled() {
+        return None;
+    }
+    let debug_dir = resolve_kylin_debug_dir(exe_dir)?;
+    write_kylin_debug_report_to_dir(&debug_dir, is_panic, slug, summary, sections)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2700,5 +3294,39 @@ mod tests {
         assert_eq!(parsed.get("index.html").copied(), Some(&body_a[..]));
         assert_eq!(parsed.get("assets/app.js").copied(), Some(&body_b[..]));
         assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn boot_guard_and_debug_report_writer_redact_token_and_persist() {
+        let token = "secret-session-token-987654";
+        let guard = build_kylin_boot_guard_script(token);
+        assert!(guard.contains(token));
+        assert!(guard.contains("/api/client-error"));
+        assert!(!guard.contains("=>"));
+
+        let redacted = redact_token_in_text(
+            "http://127.0.0.1:18080/?token=secret-session-token-987654",
+            token,
+        );
+        assert!(!redacted.contains(token));
+        assert!(redacted.contains("token=***"));
+
+        let scratch = env::temp_dir().join(format!("zpack-kylin-debug-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch).expect("创建临时测试目录");
+
+        let report_path = write_kylin_debug_report_to_dir(
+            &scratch,
+            false,
+            "ui",
+            "前端异常 [window-onerror]: Unexpected token",
+            &[("浏览器环境", "User-Agent: Chrome/86.0 Qaxbrowser")],
+        )
+        .expect("应成功写出 Debug 报告");
+        let text = fs::read_to_string(&report_path).expect("读取 Debug 报告");
+        assert!(text.contains("Unexpected token"));
+        assert!(text.contains("Qaxbrowser"));
+
+        let _ = fs::remove_dir_all(&scratch);
     }
 }

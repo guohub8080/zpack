@@ -1664,8 +1664,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       document.documentElement.classList.toggle("dark", useDark);
     };
     syncTheme();
-    mediaQuery.addEventListener("change", syncTheme);
-    return () => mediaQuery.removeEventListener("change", syncTheme);
+    if (typeof mediaQuery.addEventListener === "function") {
+      mediaQuery.addEventListener("change", syncTheme);
+      return () => mediaQuery.removeEventListener("change", syncTheme);
+    }
+    mediaQuery.addListener(syncTheme);
+    return () => mediaQuery.removeListener(syncTheme);
   }, [settings.theme]);
 
   const effectiveScaleKey: UiScaleKey =

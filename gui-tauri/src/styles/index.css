@@ -27,7 +27,7 @@
   --primary-hover: #2b568c;
   --primary-pressed: #24486f;
   --primary-foreground: #ffffff;
-  --ring: color-mix(in srgb, var(--primary) 22%, transparent);
+  --ring: rgba(55, 109, 181, 0.22);
   --pill: #376db5;
   --pill-hover: #497cc0;
   --brand-green: #72c3a0;
@@ -59,7 +59,7 @@
   --primary-hover: #73ace0;
   --primary-pressed: #4a88bd;
   --primary-foreground: #ffffff;
-  --ring: color-mix(in srgb, var(--primary) 28%, transparent);
+  --ring: rgba(91, 155, 213, 0.28);
   --pill: #2b568c;
   --pill-hover: #3d6ca6;
   --brand-green: #72c3a0;
@@ -134,12 +134,20 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--foreground) 18%, transparent);
+  background: rgba(63, 63, 70, 0.2);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--foreground) 32%, transparent);
+  background: rgba(63, 63, 70, 0.34);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(228, 228, 231, 0.2);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(228, 228, 231, 0.34);
 }
 
 @keyframes zpack-indeterminate {

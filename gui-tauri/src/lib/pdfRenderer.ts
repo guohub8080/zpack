@@ -2,11 +2,13 @@ import {
   getDocument,
   GlobalWorkerOptions,
   PDFDataRangeTransport,
+  PDFWorker,
   VerbosityLevel,
   type PDFDocumentProxy,
   type RenderTask,
 } from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import PdfClassicWorker from "@/lib/pdfWorkerEntry?worker";
+import pdfWorkerUrl from "@/lib/pdfWorkerEntry?worker&url";
 import { closePdfStream, isTauriRuntime, openPdfStream, readPdfRange } from "@/lib/bridge";
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -123,10 +125,23 @@ export async function openPdfPreviewSession(
     return null;
   }
   const transport = new TauriPdfRangeTransport(streamInfo.handle, streamInfo.size);
+  let rawWorker: Worker | null = null;
+  let dedicatedPdfWorker: PDFWorker | null = null;
+  if (typeof Worker === "function") {
+    try {
+      rawWorker = new PdfClassicWorker();
+      dedicatedPdfWorker = PDFWorker.create({ port: rawWorker });
+    } catch {
+      rawWorker?.terminate();
+      rawWorker = null;
+      dedicatedPdfWorker = null;
+    }
+  }
   const loadingTask = getDocument({
     range: transport,
     rangeChunkSize: RANGE_CHUNK_BYTES,
     password: password || undefined,
+    worker: dedicatedPdfWorker ?? undefined,
     disableAutoFetch: true,
     disableStream: true,
     disableWorkerRendering: true,
@@ -150,6 +165,12 @@ export async function openPdfPreviewSession(
     } catch {
       // 忽略销毁期竞态
     }
+    try {
+      dedicatedPdfWorker?.destroy();
+    } catch {
+      // 忽略 Worker 销毁异常
+    }
+    rawWorker?.terminate();
     await closePdfStream(streamInfo.handle);
   };
 
