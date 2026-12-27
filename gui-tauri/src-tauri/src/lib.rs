@@ -41,6 +41,9 @@ const TASK_EVENT_NAME: &str = "zpack://task-event";
 /// 右键菜单 / 命令行 `--page` / 系统“打开方式”唤起主窗口的事件通道名
 const LAUNCH_INTENT_EVENT_NAME: &str = "zpack://launch-intent";
 
+/// 右键菜单跨进程冷/热移交意图的收件箱文件名（落在应用数据目录 `app_data_dir()` 下，绝不写 `/tmp/`）
+const LAUNCH_INTENT_INBOX_FILE: &str = "pending-launch-intent.json";
+
 /// 问引擎版本时使用的旗标
 const VERSION_FLAG: &str = "--version";
 
@@ -230,12 +233,58 @@ fn resolve_reveal_target(raw_path: &str) -> Result<PathBuf, String> {
 }
 
 /// 右键菜单 / CLI `--page <id> -- <路径...>` / 系统打开文件传入的启动意图
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LaunchIntent {
+    #[serde(default)]
     page_id: Option<String>,
+    #[serde(default)]
     hash_mode: Option<String>,
+    #[serde(default)]
     paths: Vec<String>,
+}
+
+/// 从应用数据目录原子认领并删除右键宿主写入的 `pending-launch-intent.json`（冷启动与热唤起统一入口）
+fn consume_inbox_launch_intent(app_data_dir: &Path) -> Option<LaunchIntent> {
+    let inbox_path = app_data_dir.join(LAUNCH_INTENT_INBOX_FILE);
+    if !inbox_path.is_file() {
+        return None;
+    }
+    let claim_path = app_data_dir.join(format!(
+        ".{LAUNCH_INTENT_INBOX_FILE}.{}.claim",
+        std::process::id()
+    ));
+    if std::fs::rename(&inbox_path, &claim_path).is_err() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&claim_path).ok();
+    let _ = std::fs::remove_file(&claim_path);
+    let parsed: LaunchIntent = serde_json::from_str(&raw?).ok()?;
+    let page_id = parsed
+        .page_id
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let hash_mode = parsed
+        .hash_mode
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let paths: Vec<String> = parsed
+        .paths
+        .into_iter()
+        .map(|raw_path| {
+            normalize_input_path(&raw_path)
+                .unwrap_or_else(|_| trim_trailing_separator(&raw_path).to_owned())
+        })
+        .filter(|item| !item.is_empty())
+        .collect();
+    if page_id.is_none() && paths.is_empty() {
+        return None;
+    }
+    Some(LaunchIntent {
+        page_id,
+        hash_mode,
+        paths,
+    })
 }
 
 /// 解析进程启动参数（不含 argv[0]）：支持 `--page <id>`、`--page=<id>`、`--hash-mode <mode>`、
@@ -2077,16 +2126,25 @@ async fn export_qr_sheet_pdf(
 
 /// 取出并清空冷启动时由右键菜单 / CLI `--page` / 系统打开方式带入的启动意图（避免前端挂载前丢失事件）
 #[tauri::command]
-fn take_pending_launch_intent(state: State<'_, EngineState>) -> Option<LaunchIntent> {
-    state
+fn take_pending_launch_intent(
+    app: AppHandle,
+    state: State<'_, EngineState>,
+) -> Option<LaunchIntent> {
+    let queued = state
         .pending_launch_intent
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take()
+        .take();
+    if queued.is_some() {
+        return queued;
+    }
+    app.path()
+        .app_data_dir()
+        .ok()
+        .and_then(|dir| consume_inbox_launch_intent(&dir))
 }
 
-/// 推入或实时推送启动意图到主窗口并前置窗口（供 macOS `RunEvent::Opened` 等热唤起场景复用）
-#[cfg(target_os = "macos")]
+/// 推入或实时推送启动意图到主窗口并前置窗口（供右键菜单收件箱热唤起与 macOS `RunEvent::Opened` 复用）
 fn dispatch_live_launch_intent(app_handle: &tauri::AppHandle, intent: LaunchIntent) {
     if let Some(state) = app_handle.try_state::<EngineState>() {
         *state
@@ -2099,6 +2157,16 @@ fn dispatch_live_launch_intent(app_handle: &tauri::AppHandle, intent: LaunchInte
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
+    }
+}
+
+/// 检查右键宿主写入的收件箱意图文件，若有新任务则即时派发给前端
+fn poll_inbox_launch_intent(app_handle: &tauri::AppHandle) {
+    let Ok(app_data_dir) = app_handle.path().app_data_dir() else {
+        return;
+    };
+    if let Some(intent) = consume_inbox_launch_intent(&app_data_dir) {
+        dispatch_live_launch_intent(app_handle, intent);
     }
 }
 
@@ -3014,13 +3082,24 @@ pub fn run() {
                 }
             });
         })
-        .setup(|_app| {
+        .setup(|app| {
+            if let Ok(app_data_dir) = app.path().app_data_dir()
+                && let Some(state) = app.try_state::<EngineState>()
+            {
+                let mut slot = state
+                    .pending_launch_intent
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if slot.is_none() {
+                    *slot = consume_inbox_launch_intent(&app_data_dir);
+                }
+            }
             #[cfg(target_os = "macos")]
             {
-                _app.set_activation_policy(tauri::ActivationPolicy::Regular);
+                app.set_activation_policy(tauri::ActivationPolicy::Regular);
                 #[cfg(debug_assertions)]
                 apply_macos_dev_dock_icon();
-                if let Some(window) = _app.get_webview_window("main") {
+                if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_decorations(true);
                     let _ = window.set_title_bar_style(tauri::TitleBarStyle::Overlay);
                     // 触发 tao 立即重算并应用 `trafficLightPosition`（`decorations: false -> true` 切换不会自动触发重算）
@@ -3091,6 +3170,28 @@ pub fn run() {
             #[cfg(all(debug_assertions, target_os = "macos"))]
             let dock_icon_refreshed = std::sync::atomic::AtomicBool::new(false);
             move |app_handle, event| {
+                if let tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Focused(true),
+                    ..
+                } = &event
+                {
+                    poll_inbox_launch_intent(app_handle);
+                }
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } = &event
+                {
+                    if !has_visible_windows
+                        && let Some(window) = app_handle.get_webview_window("main")
+                    {
+                        let _ = window.unminimize();
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                    poll_inbox_launch_intent(app_handle);
+                }
                 #[cfg(target_os = "macos")]
                 if let tauri::RunEvent::Opened { urls } = &event {
                     let opened_paths: Vec<String> = urls
@@ -3464,5 +3565,24 @@ mod tests {
         .expect("裸路径应进万能入口");
         assert_eq!(bare_files.page_id, None);
         assert_eq!(bare_files.paths, vec!["demo.zip".to_owned()]);
+
+        let scratch = std::env::temp_dir().join(format!(
+            "zpack-tauri-inbox-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).expect("建收件箱测试目录");
+        let inbox = scratch.join(LAUNCH_INTENT_INBOX_FILE);
+        std::fs::write(
+            &inbox,
+            r#"{"pageId":"pdf-edit","hashMode":null,"paths":["/Users/test/a.pdf"]}"#,
+        )
+        .expect("写收件箱意图");
+        let consumed = consume_inbox_launch_intent(&scratch).expect("首次应消费成功");
+        assert_eq!(consumed.page_id.as_deref(), Some("pdf-edit"));
+        assert_eq!(consumed.paths, vec!["/Users/test/a.pdf".to_owned()]);
+        assert!(!inbox.exists(), "消费后收件箱文件应立即清理");
+        assert_eq!(consume_inbox_launch_intent(&scratch), None, "二次消费必须为空");
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
