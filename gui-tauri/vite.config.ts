@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, normalizePath, type Alias, type Plugin } from "vite";
-import { isString } from "es-toolkit/predicate";
+import { isNotNil, isNull, isString } from "es-toolkit/predicate";
 import { defaultTo } from "es-toolkit/compat";
 
 const currentDir = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
@@ -20,21 +20,40 @@ const LIGHTNINGCSS_CHROME78_VERSION = 78 << 16;
 /** 选择器伪类展开最大迭代轮次（防止极端嵌套死循环） */
 const MAX_PSEUDO_EXPAND_PASSES = 12;
 
+/** CSS 自定义属性解析最大嵌套层级 */
+const MAX_CSS_VAR_DEPTH = 6;
+
 /** Kylin 降级产物独立输出目录（放在已忽略的 `dev_temp/` 下，绝不覆盖现代端 `gui-tauri/dist/`） */
 const KYLIN_DIST_OUT_DIR = path.resolve(repoRoot, "dev_temp", "gui-kylin-dist");
+
+/** 复合 `transform` 统一模板（移除独立 `translate`/`scale`/`rotate` 防 Chrome 104+ 双倍位移） */
+const LEGACY_COMPOSITE_TRANSFORM =
+  "translate(var(--tw-translate-x, 0px), var(--tw-translate-y, 0px)) rotate(var(--tw-rotate-z, 0deg)) scale(var(--tw-scale-x, 1), var(--tw-scale-y, 1))";
+
+interface RgbaColor {
+  red: number;
+  green: number;
+  blue: number;
+  alpha: number;
+}
 
 interface PostcssDeclNode {
   prop: string;
   value: string;
+  remove: () => void;
 }
 
 interface PostcssRuleNode {
   selector: string;
   walkDecls: (visitor: (decl: PostcssDeclNode) => void) => void;
   prepend: (decl: { prop: string; value: string }) => void;
+  append: (decl: { prop: string; value: string }) => void;
+  after: (node: unknown) => void;
+  cloneAfter: (overrides?: { selector?: string; nodes?: unknown[] }) => PostcssRuleNode;
 }
 
 interface PostcssAtRuleNode {
+  params: string;
   nodes?: unknown[];
   replaceWith: (nodes: unknown[]) => void;
   remove: () => void;
@@ -48,6 +67,7 @@ interface PostcssRootNode {
 
 interface PostcssModule {
   parse: (cssText: string) => PostcssRootNode;
+  rule: (props: { selector: string }) => PostcssRuleNode;
 }
 
 interface LightningCssModule {
@@ -99,16 +119,16 @@ function mimeForAsset(fileName: string): string {
   return "application/octet-stream";
 }
 
-/** 按顶层逗号切分选择器列表（忽略圆括号、方括号与引号内的逗号） */
-function splitTopLevelSelectorCommas(selectorText: string): string[] {
+/** 按顶层逗号切分选择器或函数参数列表（忽略圆括号、方括号与引号内的逗号） */
+function splitTopLevelCommas(rawText: string): string[] {
   const parts: string[] = [];
   let parenDepth = 0;
   let bracketDepth = 0;
   let activeQuote = "";
   let segmentStart = 0;
 
-  for (let idx = 0; idx < selectorText.length; idx += 1) {
-    const ch = selectorText[idx];
+  for (let idx = 0; idx < rawText.length; idx += 1) {
+    const ch = rawText[idx];
     if (ch === "\\") {
       idx += 1;
       continue;
@@ -132,32 +152,34 @@ function splitTopLevelSelectorCommas(selectorText: string): string[] {
     } else if (ch === ")") {
       parenDepth = Math.max(0, parenDepth - 1);
     } else if (ch === "," && parenDepth === 0 && bracketDepth === 0) {
-      const sliced = selectorText.slice(segmentStart, idx).trim();
+      const sliced = rawText.slice(segmentStart, idx).trim();
       if (sliced) {
         parts.push(sliced);
       }
       segmentStart = idx + 1;
     }
   }
-  const trailing = selectorText.slice(segmentStart).trim();
+  const trailing = rawText.slice(segmentStart).trim();
   if (trailing) {
     parts.push(trailing);
   }
   return parts;
 }
 
-/** 查找单个选择器内首个未转义的 `:where(...)` 或 `:is(...)` */
-function findFirstWhereOrIsCall(
-  selector: string,
+/** 查找首个未转义的带括号调用（例如 `:where(...)`、`:is(...)`、`color-mix(...)`） */
+function findBalancedFunctionCall(
+  inputText: string,
+  prefixes: string[],
+  startAt = 0,
 ): { start: number; end: number; inner: string } | null {
-  for (const tag of [":where(", ":is("]) {
-    let searchFrom = 0;
-    while (searchFrom < selector.length) {
-      const foundPos = selector.indexOf(tag, searchFrom);
+  for (const tag of prefixes) {
+    let searchFrom = startAt;
+    while (searchFrom < inputText.length) {
+      const foundPos = inputText.indexOf(tag, searchFrom);
       if (foundPos < 0) {
         break;
       }
-      if (foundPos > 0 && selector[foundPos - 1] === "\\") {
+      if (foundPos > 0 && inputText[foundPos - 1] === "\\") {
         searchFrom = foundPos + tag.length;
         continue;
       }
@@ -165,8 +187,8 @@ function findFirstWhereOrIsCall(
       let parenDepth = 1;
       let bracketDepth = 0;
       let activeQuote = "";
-      for (let idx = openParenIdx + 1; idx < selector.length; idx += 1) {
-        const ch = selector[idx];
+      for (let idx = openParenIdx + 1; idx < inputText.length; idx += 1) {
+        const ch = inputText[idx];
         if (ch === "\\") {
           idx += 1;
           continue;
@@ -193,7 +215,7 @@ function findFirstWhereOrIsCall(
             return {
               start: foundPos,
               end: idx + 1,
-              inner: selector.slice(openParenIdx + 1, idx),
+              inner: inputText.slice(openParenIdx + 1, idx),
             };
           }
         }
@@ -206,22 +228,27 @@ function findFirstWhereOrIsCall(
 
 /** 将 `:where(A, B)` / `:is(A, B)` 降级展开为标准 CSS3 逗号选择器（兼容 Chrome < 88） */
 function lowerWhereAndIsSelectors(selectorList: string): string {
-  let queue = splitTopLevelSelectorCommas(selectorList);
+  let queue = splitTopLevelCommas(selectorList);
   for (let pass = 0; pass < MAX_PSEUDO_EXPAND_PASSES; pass += 1) {
     let changed = false;
     const expanded: string[] = [];
     for (const current of queue) {
-      const match = findFirstWhereOrIsCall(current);
-      if (!match) {
+      const match = findBalancedFunctionCall(current, [":where(", ":is("]);
+      if (isNull(match)) {
         expanded.push(current);
         continue;
       }
       changed = true;
       const prefix = current.slice(0, match.start);
       const suffix = current.slice(match.end);
-      const alternatives = splitTopLevelSelectorCommas(match.inner);
+      const alternatives = splitTopLevelCommas(match.inner);
       for (const alt of alternatives) {
-        expanded.push(`${prefix}${alt}${suffix}`.trim());
+        if (alt.endsWith(" *") && prefix.trim().length > 0 && !prefix.trimEnd().endsWith(":not(")) {
+          const ancestorPrefix = alt.slice(0, -2).trim();
+          expanded.push(`${ancestorPrefix} ${prefix.trim()}${suffix}`.trim());
+        } else {
+          expanded.push(`${prefix}${alt}${suffix}`.trim());
+        }
       }
     }
     queue = expanded;
@@ -232,9 +259,212 @@ function lowerWhereAndIsSelectors(selectorList: string): string {
   return Array.from(new Set(queue)).join(", ");
 }
 
+/** 解析常见 CSS 颜色字面量（hex / rgb / rgba / transparent / black / white）为 sRGBA */
+function parseStaticColor(rawColor: string): RgbaColor | null {
+  const trimmed = rawColor.trim().toLowerCase();
+  if (trimmed === "transparent") {
+    return { red: 0, green: 0, blue: 0, alpha: 0 };
+  }
+  if (trimmed === "black") {
+    return { red: 0, green: 0, blue: 0, alpha: 1 };
+  }
+  if (trimmed === "white") {
+    return { red: 255, green: 255, blue: 255, alpha: 1 };
+  }
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3 || hex.length === 4) {
+      const red = parseInt(hex[0] + hex[0], 16);
+      const green = parseInt(hex[1] + hex[1], 16);
+      const blue = parseInt(hex[2] + hex[2], 16);
+      const alpha = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
+      return { red, green, blue, alpha };
+    }
+    if (hex.length === 6 || hex.length === 8) {
+      const red = parseInt(hex.slice(0, 2), 16);
+      const green = parseInt(hex.slice(2, 4), 16);
+      const blue = parseInt(hex.slice(4, 6), 16);
+      const alpha = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+      return { red, green, blue, alpha };
+    }
+    return null;
+  }
+  const rgbMatch = trimmed.match(/^rgba?\(([^)]+)\)$/);
+  if (isNotNil(rgbMatch)) {
+    const inner = rgbMatch[1].trim();
+    const parts = inner.includes("/")
+      ? inner
+          .split("/")
+          .flatMap((side) => side.trim().split(/[\s,]+/))
+          .filter(Boolean)
+      : inner.split(/[\s,]+/).filter(Boolean);
+    if (parts.length < 3) {
+      return null;
+    }
+    const parseChannel = (token: string): number =>
+      token.endsWith("%") ? Math.round((parseFloat(token) / 100) * 255) : parseFloat(token);
+    const red = parseChannel(parts[0]);
+    const green = parseChannel(parts[1]);
+    const blue = parseChannel(parts[2]);
+    let alpha = 1;
+    if (parts.length >= 4) {
+      alpha = parts[3].endsWith("%") ? parseFloat(parts[3]) / 100 : parseFloat(parts[3]);
+    }
+    if (
+      Number.isFinite(red) &&
+      Number.isFinite(green) &&
+      Number.isFinite(blue) &&
+      Number.isFinite(alpha)
+    ) {
+      return { red, green, blue, alpha: Math.max(0, Math.min(1, alpha)) };
+    }
+  }
+  return null;
+}
+
+function formatRgba(color: RgbaColor): string {
+  const red = Math.max(0, Math.min(255, Math.round(color.red)));
+  const green = Math.max(0, Math.min(255, Math.round(color.green)));
+  const blue = Math.max(0, Math.min(255, Math.round(color.blue)));
+  const alpha = Math.max(0, Math.min(1, color.alpha));
+  if (alpha >= 0.999) {
+    return `rgb(${red}, ${green}, ${blue})`;
+  }
+  const alphaText = Number(alpha.toFixed(4)).toString();
+  return `rgba(${red}, ${green}, ${blue}, ${alphaText})`;
+}
+
+/** 解析单个主题表（`:root` 或 `.dark`）中的颜色令牌（支持 `var(--other)` 引用） */
+function resolveColorExpr(
+  rawExpr: string,
+  tokens: Map<string, string>,
+  depth = 0,
+): RgbaColor | null {
+  if (depth > MAX_CSS_VAR_DEPTH) {
+    return null;
+  }
+  const trimmed = rawExpr.trim();
+  if (trimmed.toLowerCase() === "currentcolor") {
+    const fgToken = tokens.get("--foreground");
+    return isString(fgToken) ? resolveColorExpr(fgToken, tokens, depth + 1) : null;
+  }
+  const varMatch = trimmed.match(/^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*(.+))?\)$/);
+  if (isNotNil(varMatch)) {
+    const resolvedRaw = tokens.get(varMatch[1]);
+    if (isString(resolvedRaw)) {
+      return resolveColorExpr(resolvedRaw, tokens, depth + 1);
+    }
+    if (isString(varMatch[2])) {
+      return resolveColorExpr(varMatch[2], tokens, depth + 1);
+    }
+    return null;
+  }
+  return parseStaticColor(trimmed);
+}
+
+function parseColorMixComponent(
+  rawComponent: string,
+  tokens: Map<string, string>,
+): { color: RgbaColor; pct: number | null } | null {
+  const trimmed = rawComponent.trim();
+  const trailingPct = trimmed.match(/^(.*)\s+(\d+(?:\.\d+)?)%$/);
+  if (isNotNil(trailingPct)) {
+    const color = resolveColorExpr(trailingPct[1], tokens);
+    return isNull(color) ? null : { color, pct: parseFloat(trailingPct[2]) };
+  }
+  const leadingPct = trimmed.match(/^(\d+(?:\.\d+)?)%\s+(.*)$/);
+  if (isNotNil(leadingPct)) {
+    const color = resolveColorExpr(leadingPct[2], tokens);
+    return isNull(color) ? null : { color, pct: parseFloat(leadingPct[1]) };
+  }
+  const color = resolveColorExpr(trimmed, tokens);
+  return isNull(color) ? null : { color, pct: null };
+}
+
+/** 按 CSS Color 5 预乘 sRGB 规则在构建期静态求解 `color-mix(...)`（兼容 Chrome < 111） */
+function evaluateSingleColorMix(inner: string, tokens: Map<string, string>): string | null {
+  const args = splitTopLevelCommas(inner);
+  if (args.length !== 3) {
+    return null;
+  }
+  const first = parseColorMixComponent(args[1], tokens);
+  const second = parseColorMixComponent(args[2], tokens);
+  if (isNull(first) || isNull(second)) {
+    return null;
+  }
+  let p1 = first.pct;
+  let p2 = second.pct;
+  if (isNull(p1) && isNull(p2)) {
+    p1 = 50;
+    p2 = 50;
+  } else if (isNull(p1) && isNotNil(p2)) {
+    p1 = Math.max(0, 100 - p2);
+  } else if (isNotNil(p1) && isNull(p2)) {
+    p2 = Math.max(0, 100 - p1);
+  }
+  const pct1 = defaultTo(p1, 50);
+  const pct2 = defaultTo(p2, 50);
+  const sum = pct1 + pct2;
+  if (sum <= 0) {
+    return "transparent";
+  }
+  const alphaMultiplier = sum < 100 ? sum / 100 : 1;
+  const w1 = pct1 / sum;
+  const w2 = pct2 / sum;
+  const premultAlpha = w1 * first.color.alpha + w2 * second.color.alpha;
+  const finalAlpha = premultAlpha * alphaMultiplier;
+  if (premultAlpha <= 0) {
+    return "transparent";
+  }
+  const red = (w1 * first.color.alpha * first.color.red + w2 * second.color.alpha * second.color.red) / premultAlpha;
+  const green =
+    (w1 * first.color.alpha * first.color.green + w2 * second.color.alpha * second.color.green) / premultAlpha;
+  const blue =
+    (w1 * first.color.alpha * first.color.blue + w2 * second.color.alpha * second.color.blue) / premultAlpha;
+  return formatRgba({ red, green, blue, alpha: finalAlpha });
+}
+
+function replaceAllColorMix(rawValue: string, tokens: Map<string, string>): string | null {
+  let cursor = rawValue;
+  let replacedAny = false;
+  for (let pass = 0; pass < MAX_PSEUDO_EXPAND_PASSES; pass += 1) {
+    const found = findBalancedFunctionCall(cursor, ["color-mix("]);
+    if (isNull(found)) {
+      break;
+    }
+    const evaluated = evaluateSingleColorMix(found.inner, tokens);
+    if (isNull(evaluated)) {
+      return null;
+    }
+    cursor = `${cursor.slice(0, found.start)}${evaluated}${cursor.slice(found.end)}`;
+    replacedAny = true;
+  }
+  return replacedAny ? cursor : null;
+}
+
+function isDarkScopedSelector(selectorList: string): boolean {
+  const parts = splitTopLevelCommas(selectorList);
+  return parts.length > 0 && parts.every((part) => /(?:^|\s)\.dark(?:[\s.:>+~[\]]|$)/.test(part));
+}
+
+function scopeSelectorUnderDark(selectorList: string): string {
+  return splitTopLevelCommas(selectorList)
+    .map((part) => {
+      if (part.startsWith(":root") || part.startsWith("html")) {
+        return part.replace(/^(:root|html)/, "$1.dark");
+      }
+      if (part.startsWith("::")) {
+        return `.dark ${part}`;
+      }
+      return `.dark ${part}`;
+    })
+    .join(", ");
+}
+
 /**
- * 仅在 Kylin 构建模式下将 Tailwind CSS v4 产出的现代 CSS（`@layer`、`oklch`/`oklab`、`:where`/`:is`、独立 `translate`/`scale`/`rotate`、`inset`）
- * 无损降级到 Chrome 78 基线；macOS / Windows 现代构建完全不执行本转换。
+ * 仅在 Kylin 构建模式下将 Tailwind CSS v4 产出的现代 CSS（`@layer`、`oklch`/`oklab`、`color-mix`、
+ * `:where`/`:is`、独立 `translate`/`scale`/`rotate`、`inset`）无损降级到 Chrome 78 基线；
+ * macOS / Windows 现代构建完全不执行本转换。
  */
 function lowerCssForLegacyChromium(rawCssBytes: Uint8Array, fileName: string): string {
   const firstPass = lightningCssLib.transform({
@@ -259,52 +489,133 @@ function lowerCssForLegacyChromium(rawCssBytes: Uint8Array, fileName: string): s
     });
   }
 
-  // 2. 展开 `:where()` / `:is()`（Chrome < 88）并为独立 `translate`/`scale`/`rotate`（Chrome < 104）补 `transform` 回退
+  // 2. 展开 `@supports (color: color-mix(...))`（Chrome < 111 会跳过该块并回落成不透明纯色）
+  astRoot.walkAtRules("supports", (atRule) => {
+    if (atRule.params.includes("color-mix(")) {
+      if (atRule.nodes && atRule.nodes.length > 0) {
+        atRule.replaceWith(atRule.nodes);
+      } else {
+        atRule.remove();
+      }
+    }
+  });
+
+  // 3. 收集 `:root`（浅色）与 `.dark`（深色）静态颜色变量表，用于编译期静态求解 500+ 处 `color-mix()`
+  const lightTokens = new Map<string, string>();
+  const darkTokens = new Map<string, string>();
+  astRoot.walkRules((rule) => {
+    const selectors = splitTopLevelCommas(rule.selector);
+    const isRootRule = selectors.some((sel) => sel === ":root" || sel === ":host");
+    const isDarkRoot = selectors.some((sel) => sel === ".dark");
+    if (!isRootRule && !isDarkRoot) {
+      return;
+    }
+    rule.walkDecls((decl) => {
+      if (!decl.prop.startsWith("--")) {
+        return;
+      }
+      const trimmedVal = decl.value.trim();
+      // 跳过 LightningCSS 附加的 `lab(...)` / `oklab(...)` 现代颜色覆写，避免冲掉同属性前面的 `#rrggbb` 回退值
+      const isUsableToken =
+        isNotNil(parseStaticColor(trimmedVal)) || trimmedVal.startsWith("var(");
+      if (!isUsableToken) {
+        return;
+      }
+      if (isRootRule) {
+        lightTokens.set(decl.prop, trimmedVal);
+      }
+      if (isDarkRoot) {
+        darkTokens.set(decl.prop, trimmedVal);
+      }
+    });
+  });
+  const mergedDarkTokens = new Map<string, string>(lightTokens);
+  for (const [tokenKey, tokenVal] of darkTokens.entries()) {
+    mergedDarkTokens.set(tokenKey, tokenVal);
+  }
+
+  // 4. 展开 `:where()`/`:is()`、替换独立 `translate`/`scale`/`rotate` 为单一 `transform`（防 Chrome 104+ 双倍偏移）、
+  //    并将所有 `color-mix()` 静态展开为浅色/深色 `rgba(...)`
+  const deferredDarkRules: Array<{ anchor: PostcssRuleNode; selector: string; decls: Array<{ prop: string; value: string }> }> = [];
+
   astRoot.walkRules((rule) => {
     if (rule.selector.includes(":where(") || rule.selector.includes(":is(")) {
       rule.selector = lowerWhereAndIsSelectors(rule.selector);
     }
+
+    // 4a. 将百分比 `--tw-scale-x`/`--tw-scale-y`（如 `108%`）转为 `transform: scale()` 可识别的无单位小数 `1.08`
     let hasTransformDecl = false;
-    let translateValue: string | null = null;
-    let scaleValue: string | null = null;
-    let rotateValue: string | null = null;
+    const standaloneTransformDecls: PostcssDeclNode[] = [];
+    let rotateAngleValue: string | null = null;
     rule.walkDecls((decl) => {
-      if (decl.prop === "transform") {
+      if (decl.prop === "--tw-scale-x" || decl.prop === "--tw-scale-y") {
+        const pctMatch = decl.value.trim().match(/^(-?\d+(?:\.\d+)?)%$/);
+        if (isNotNil(pctMatch)) {
+          decl.value = String(parseFloat(pctMatch[1]) / 100);
+        }
+      } else if (decl.prop === "transform") {
         hasTransformDecl = true;
-      } else if (decl.prop === "translate") {
-        translateValue = decl.value;
-      } else if (decl.prop === "scale") {
-        scaleValue = decl.value;
-      } else if (decl.prop === "rotate") {
-        rotateValue = decl.value;
+      } else if (decl.prop === "translate" || decl.prop === "scale" || decl.prop === "rotate") {
+        standaloneTransformDecls.push(decl);
+        if (decl.prop === "rotate" && decl.value.trim() !== "none") {
+          rotateAngleValue = decl.value.trim();
+        }
+      } else if (decl.prop === "transition-property" && decl.value.includes("translate")) {
+        decl.value = decl.value.replace(/\btranslate\b/g, "transform");
       }
     });
-    if (!hasTransformDecl && (translateValue || scaleValue || rotateValue)) {
-      const transformSegments: string[] = [];
-      if (translateValue && translateValue !== "none") {
-        const tokens = String(translateValue).trim().split(/\s+/);
-        if (tokens.length === 1) {
-          transformSegments.push(`translateX(${tokens[0]})`);
-        } else {
-          transformSegments.push(`translate(${tokens[0]}, ${tokens[1]})`);
+    if (!hasTransformDecl && standaloneTransformDecls.length > 0) {
+      const isNoneOnly = standaloneTransformDecls.every((decl) => decl.value.trim() === "none");
+      for (const decl of standaloneTransformDecls) {
+        decl.remove();
+      }
+      if (isNotNil(rotateAngleValue)) {
+        rule.prepend({ prop: "--tw-rotate-z", value: rotateAngleValue });
+      }
+      rule.append({
+        prop: "transform",
+        value: isNoneOnly ? "none" : LEGACY_COMPOSITE_TRANSFORM,
+      });
+    }
+
+    // 4b. 静态替换 `color-mix(...)`（浅色直写原规则；若深色值不同且当前规则非 `.dark` 限定，则补一条 `.dark` 覆写规则）
+    const alreadyDark = isDarkScopedSelector(rule.selector);
+    const darkOverrides: Array<{ prop: string; value: string }> = [];
+    rule.walkDecls((decl) => {
+      if (!decl.value.includes("color-mix(")) {
+        return;
+      }
+      const lightResolved = replaceAllColorMix(decl.value, lightTokens);
+      const darkResolved = replaceAllColorMix(decl.value, mergedDarkTokens);
+      if (alreadyDark) {
+        if (isString(darkResolved)) {
+          decl.value = darkResolved;
+        }
+        return;
+      }
+      if (isString(lightResolved)) {
+        decl.value = lightResolved;
+        if (isString(darkResolved) && darkResolved !== lightResolved) {
+          darkOverrides.push({ prop: decl.prop, value: darkResolved });
         }
       }
-      if (rotateValue && rotateValue !== "none") {
-        transformSegments.push(`rotate(${String(rotateValue).trim()})`);
-      }
-      if (scaleValue && scaleValue !== "none") {
-        const tokens = String(scaleValue).trim().split(/\s+/);
-        if (tokens.length === 1) {
-          transformSegments.push(`scale(${tokens[0]})`);
-        } else {
-          transformSegments.push(`scale(${tokens[0]}, ${tokens[1]})`);
-        }
-      }
-      if (transformSegments.length > 0) {
-        rule.prepend({ prop: "transform", value: transformSegments.join(" ") });
-      }
+    });
+    if (darkOverrides.length > 0) {
+      deferredDarkRules.push({
+        anchor: rule,
+        selector: scopeSelectorUnderDark(rule.selector),
+        decls: darkOverrides,
+      });
     }
   });
+
+  for (const pending of deferredDarkRules) {
+    const darkRule = postcssLib.rule({ selector: pending.selector });
+    for (const decl of pending.decls) {
+      darkRule.append(decl);
+    }
+    pending.anchor.after(darkRule);
+  }
 
   const secondPass = lightningCssLib.transform({
     filename: fileName,
