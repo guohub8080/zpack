@@ -249,8 +249,22 @@ pub fn resolve_beside(path: &str, base: &str) -> String {
     Path::new(base).join(candidate).to_string_lossy().into_owned()
 }
 
-/// 桌面目录在系统里的名字（三个平台都是它）
+/// 桌面目录在英文/macOS/Windows 系统里的缺省名字
 const DESKTOP_DIR_NAME: &str = "Desktop";
+
+/// 中文 Linux（如银河麒麟 / Ubuntu 中文版）的 XDG 桌面目录名字
+#[cfg(target_os = "linux")]
+const ZH_LINUX_DESKTOP_DIR_NAME: &str = "桌面";
+
+/// Kylin 浏览器沙盒拖放临时暂存目录名（位于该目录下的输入在推导默认输出目录时自动回退至本机桌面）
+pub const DROP_CACHE_DIR_NAME: &str = ".zpack-drop-cache";
+
+/// 判断路径是否位于 Kylin 浏览器拖放的临时暂存目录内
+pub fn is_transient_drop_cache_path(path: &str) -> bool {
+    Path::new(path.trim()).components().any(|comp| {
+        matches!(comp, Component::Normal(name) if name == DROP_CACHE_DIR_NAME)
+    })
+}
 
 /// 家目录（跨平台标准库 `std::env::home_dir`，找不到回落当前目录）
 pub fn home_dir() -> PathBuf {
@@ -311,9 +325,57 @@ fn is_volume_of(name: &std::ffi::OsStr, stem: &std::ffi::OsStr) -> bool {
     })
 }
 
-/// 桌面目录：家目录下的 Desktop。没有输入文件的页（新建图片）产物缺省落在这儿
+/// 桌面目录：Linux 优先解析 XDG `user-dirs.dirs` 与已存在的 `~/桌面`，其余平台用 `~/Desktop`
 pub fn desktop_dir() -> PathBuf {
-    home_dir().join(DESKTOP_DIR_NAME)
+    let home = home_dir();
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg_desktop) = resolve_linux_xdg_desktop_dir(&home)
+            && xdg_desktop.is_dir()
+        {
+            return xdg_desktop;
+        }
+        let zh_desktop = home.join(ZH_LINUX_DESKTOP_DIR_NAME);
+        if zh_desktop.is_dir() {
+            return zh_desktop;
+        }
+        let en_desktop = home.join(DESKTOP_DIR_NAME);
+        if en_desktop.is_dir() {
+            return en_desktop;
+        }
+        return zh_desktop;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        home.join(DESKTOP_DIR_NAME)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_xdg_desktop_dir(home: &Path) -> Option<PathBuf> {
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let text = std::fs::read_to_string(config_root.join("user-dirs.dirs")).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("XDG_DESKTOP_DIR=") else {
+            continue;
+        };
+        let unquoted = rest.trim().trim_matches('"');
+        if let Some(rel) = unquoted.strip_prefix("$HOME") {
+            let mut out = home.to_path_buf();
+            for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        if unquoted.starts_with('/') {
+            return Some(PathBuf::from(unquoted));
+        }
+    }
+    None
 }
 
 // ── 跨平台 `smb://` / `cifs://` 路径解析与网络共享存储位置探测 ──
@@ -473,7 +535,8 @@ pub fn parse_smb_uri(raw: &str) -> Result<Option<ParsedSmbUri>, String> {
     }))
 }
 
-/// 在挂载表中匹配 `(host, share)` 并用 `PathBuf::push` 拼接子路径
+/// 在挂载表中匹配 `(host, share)` 并用 `PathBuf::push` 拼接子路径；
+/// 若主机名因 IP / NetBIOS 名称差异未命中且系统当前仅挂载了唯一同名 `share`，则回退至该唯一共享。
 pub fn resolve_smb_against_mounts(
     parsed: &ParsedSmbUri,
     mounts: &[(String, String, PathBuf)],
@@ -488,6 +551,22 @@ pub fn resolve_smb_against_mounts(
             }
             return Some(full);
         }
+    }
+    let mut unique_share_root: Option<&PathBuf> = None;
+    for (_, mounted_share, mount_root) in mounts {
+        if mounted_share.eq_ignore_ascii_case(&parsed.share) {
+            if unique_share_root.is_some() {
+                return None;
+            }
+            unique_share_root = Some(mount_root);
+        }
+    }
+    if let Some(mount_root) = unique_share_root {
+        let mut full = mount_root.clone();
+        for segment in &parsed.segments {
+            full.push(segment);
+        }
+        return Some(full);
     }
     None
 }
@@ -626,6 +705,17 @@ pub fn resolve_smb_uri(raw: &str) -> Result<Option<String>, String> {
     {
         let mounts = collect_linux_smb_mounts();
         if let Some(resolved) = resolve_smb_against_mounts(&parsed, &mounts) {
+            return Ok(Some(resolved.to_string_lossy().into_owned()));
+        }
+        let share_uri = format!("smb://{}/{}", parsed.host, parsed.share);
+        let _ = std::process::Command::new("gio")
+            .args(["mount", &share_uri])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let refreshed = collect_linux_smb_mounts();
+        if let Some(resolved) = resolve_smb_against_mounts(&parsed, &refreshed) {
             return Ok(Some(resolved.to_string_lossy().into_owned()));
         }
         Err(format!(
@@ -886,23 +976,33 @@ fn is_macos_network_path(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn is_gvfs_or_kio_network_str(text: &str) -> bool {
+    text.contains("/gvfs/smb-share:")
+        || text.contains("/gvfs/dav:")
+        || text.contains("/gvfs/davs:")
+        || text.contains("/gvfs/sftp:")
+        || text.contains("/gvfs/ftp:")
+        || text.contains("/gvfs/afp-volume:")
+        || text.contains("/gvfs/nfs:")
+        || (text.contains("/kio-fuse-") && text.contains("/smb/"))
+}
+
+#[cfg(target_os = "linux")]
 fn is_linux_network_path(path: &Path, raw: &str) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    if raw.contains("/gvfs/smb-share:")
-        || raw.contains("/gvfs/dav:")
-        || raw.contains("/gvfs/sftp:")
-        || raw.contains("/gvfs/ftp:")
-        || raw.contains("/gvfs/afp-volume:")
-        || raw.contains("/gvfs/nfs:")
-        || (raw.contains("/kio-fuse-") && raw.contains("/smb/"))
-    {
+    if is_gvfs_or_kio_network_str(raw) {
         return true;
     }
     let Some(existing) = nearest_existing_ancestor(path) else {
         return false;
     };
+    if let Ok(canon) = std::fs::canonicalize(&existing)
+        && is_gvfs_or_kio_network_str(&canon.to_string_lossy())
+    {
+        return true;
+    }
     let Ok(c_path) = CString::new(existing.as_os_str().as_bytes()) else {
         return false;
     };
@@ -939,7 +1039,7 @@ pub fn inspect_storage_location(paths: &[String]) -> StorageLocationInfo {
             desktop_dir: desktop,
         };
     };
-    let root_fallback = is_volume_root(first);
+    let root_fallback = is_volume_root(first) || is_transient_drop_cache_path(first);
     let default_out_dir = if root_fallback {
         desktop.clone()
     } else {

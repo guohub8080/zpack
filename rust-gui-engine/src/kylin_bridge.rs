@@ -32,14 +32,21 @@ use zpack_gui_engine::filemeta::{self, FileMetaApplyPlan, FileMetaUndoSnapshot};
 use zpack_gui_engine::fonts;
 use zpack_gui_engine::gifpipe::{GifEncodeFinishReport, GifEncodeSession};
 use zpack_gui_engine::paths::{
-    self, PathInfo, desktop_dir, file_name, is_volume_root, normalize_input_path, numbered_path,
-    parent_dir, remove_partial_task_outputs, trim_trailing_separator,
+    self, DROP_CACHE_DIR_NAME, PathInfo, desktop_dir, file_name, is_transient_drop_cache_path,
+    is_volume_root, normalize_input_path, numbered_path, parent_dir, remove_partial_task_outputs,
+    trim_trailing_separator,
 };
 use zpack_gui_engine::validate;
 use zpack_gui_engine::waveform;
 
-/// 单次 HTTP 请求体上限（64 MiB，满足 GIF 帧块与二维码高清 PNG 导出）
+/// 单次常规 JSON HTTP 请求体上限（64 MiB，满足 GIF 帧块与二维码高清 PNG 导出）
 const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// 浏览器窗口文件拖放流式落盘单文件上限（16 GiB，全流式写盘零大内存驻留，覆盖双层 DVD / BD 大文件）
+const MAX_DROP_STREAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// 流式拖放读写缓冲区字节数（256 KiB）
+const DROP_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 /// 浏览器原生图片预览字节上限（24 MiB）
 const IMAGE_PREVIEW_MAX_BYTES: u64 = 24 * 1024 * 1024;
@@ -373,6 +380,7 @@ impl BridgeState {
         for clip_path in clip_files {
             let _ = fs::remove_file(clip_path);
         }
+        cleanup_own_drop_cache_dirs(&self.exe_dir, std::process::id());
         let cancels: Vec<Arc<AtomicBool>> = {
             let table = self
                 .pipeline_cancels
@@ -768,6 +776,7 @@ fn main() {
         .and_then(|exe| exe.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     install_kylin_panic_hook(exe_dir.clone());
+    sweep_stale_drop_cache_dirs(&exe_dir);
 
     let dist_dir = resolve_dist_dir(config.dist_override.as_deref(), &exe_dir);
     let prefer_disk_dist = config
@@ -905,6 +914,14 @@ fn main() {
 
 // ── 轻量纯标准库 HTTP/1.1 解析与路由 ──
 
+struct HttpRequestHead {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    content_length: u64,
+}
+
 struct HttpRequest {
     method: String,
     path: String,
@@ -913,8 +930,7 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &TcpStream) -> Result<HttpRequest, String> {
-    let mut reader = BufReader::new(stream);
+fn read_http_head(reader: &mut BufReader<&TcpStream>) -> Result<HttpRequestHead, String> {
     let mut request_line = String::new();
     let line_bytes = reader
         .read_line(&mut request_line)
@@ -952,23 +968,34 @@ fn read_http_request(stream: &TcpStream) -> Result<HttpRequest, String> {
 
     let content_length = headers
         .get("content-length")
-        .and_then(|val| val.parse::<usize>().ok())
+        .and_then(|val| val.parse::<u64>().ok())
         .unwrap_or(0);
-    if content_length > MAX_REQUEST_BODY_BYTES {
-        return Err("请求体超过 64 MiB 上限".to_owned());
-    }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader
-            .read_exact(&mut body)
-            .map_err(|err| format!("读取请求体失败：{err}"))?;
-    }
 
-    Ok(HttpRequest {
+    Ok(HttpRequestHead {
         method,
         path,
         query,
         headers,
+        content_length,
+    })
+}
+
+fn read_http_body(head: HttpRequestHead, reader: &mut BufReader<&TcpStream>) -> Result<HttpRequest, String> {
+    if head.content_length > MAX_REQUEST_BODY_BYTES as u64 {
+        return Err("请求体超过 64 MiB 上限".to_owned());
+    }
+    let len = head.content_length as usize;
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        reader
+            .read_exact(&mut body)
+            .map_err(|err| format!("读取请求体失败：{err}"))?;
+    }
+    Ok(HttpRequest {
+        method: head.method,
+        path: head.path,
+        query: head.query,
+        headers: head.headers,
         body,
     })
 }
@@ -1023,15 +1050,23 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
-fn is_authorized(req: &HttpRequest, expected_token: &str) -> bool {
-    if let Some(header_token) = req.headers.get("x-zpack-token")
+fn is_head_authorized(
+    headers: &HashMap<String, String>,
+    query: &HashMap<String, String>,
+    expected_token: &str,
+) -> bool {
+    if let Some(header_token) = headers.get("x-zpack-token")
         && header_token == expected_token
     {
         return true;
     }
-    req.query
+    query
         .get("token")
         .is_some_and(|query_token| query_token == expected_token)
+}
+
+fn is_authorized(req: &HttpRequest, expected_token: &str) -> bool {
+    is_head_authorized(&req.headers, &req.query, expected_token)
 }
 
 fn write_http_response(
@@ -1070,9 +1105,39 @@ fn write_json_error(stream: &mut TcpStream, status: &str, message: &str) {
 
 fn handle_connection(mut stream: TcpStream, state: &Arc<BridgeState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let req = match read_http_request(&stream) {
-        Ok(parsed) => parsed,
-        Err(_) => return,
+    let req_opt = {
+        let mut reader = BufReader::new(&stream);
+        let Ok(parsed_head) = read_http_head(&mut reader) else {
+            return;
+        };
+        if parsed_head.path == "/api/drop/stage" {
+            let _ = stream.set_read_timeout(None);
+            state.record_http_trace(
+                &parsed_head.method,
+                &parsed_head.path,
+                parsed_head.headers.get("user-agent").map(String::as_str),
+            );
+            let outcome = if !is_head_authorized(&parsed_head.headers, &parsed_head.query, &state.token) {
+                Err(("403 Forbidden", "会话令牌无效".to_owned()))
+            } else {
+                stream_drop_stage_to_disk(&parsed_head, &mut reader, state)
+                    .map_err(|msg| ("400 Bad Request", msg))
+            };
+            drop(reader);
+            match outcome {
+                Ok(staged_top_path) => {
+                    write_json_ok(&mut stream, &json!({ "topPath": staged_top_path }));
+                }
+                Err((status, err_msg)) => {
+                    write_json_error(&mut stream, status, &err_msg);
+                }
+            }
+            return;
+        }
+        read_http_body(parsed_head, &mut reader).ok()
+    };
+    let Some(req) = req_opt else {
+        return;
     };
     let _ = stream.set_read_timeout(None);
     state.record_http_trace(
@@ -1083,6 +1148,15 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<BridgeState>) {
 
     if req.method == "OPTIONS" {
         write_http_response(&mut stream, "204 No Content", "text/plain", &[], &[]);
+        return;
+    }
+
+    if req.path == "/api/drop/resolve" {
+        if !is_authorized(&req, &state.token) {
+            write_json_error(&mut stream, "403 Forbidden", "会话令牌无效");
+            return;
+        }
+        handle_drop_resolve(&mut stream, &req);
         return;
     }
 
@@ -1617,13 +1691,265 @@ fn handle_native_dialog(stream: &mut TcpStream, req: &HttpRequest, state: &Bridg
         write_json_error(stream, "500 Internal Server Error", err_msg);
         return;
     }
+    let normalized_body = normalize_dialog_response_json(&output.stdout);
     write_http_response(
         stream,
         "200 OK",
         "application/json; charset=utf-8",
         &[],
-        &output.stdout,
+        &normalized_body,
     );
+}
+
+/// 将文件对话框返回的 `smb://` / `cifs://` URI 或本地路径统一规范化为宿主可直接读写的路径
+fn normalize_dialog_response_json(raw_stdout: &[u8]) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<Value>(raw_stdout) else {
+        return raw_stdout.to_vec();
+    };
+    if let Some(paths_arr) = val.get_mut("paths").and_then(Value::as_array_mut) {
+        let mut cleaned = Vec::with_capacity(paths_arr.len());
+        for entry in paths_arr.iter() {
+            if let Some(raw_str) = entry.as_str() {
+                let mapped = normalize_input_path(raw_str)
+                    .unwrap_or_else(|_| trim_trailing_separator(raw_str).to_owned());
+                if !mapped.is_empty() {
+                    cleaned.push(Value::String(mapped));
+                }
+            }
+        }
+        *paths_arr = cleaned;
+    } else if let Some(single_str) = val.get("path").and_then(Value::as_str).map(str::to_owned) {
+        let mapped = normalize_input_path(&single_str)
+            .unwrap_or_else(|_| trim_trailing_separator(&single_str).to_owned());
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "path".to_owned(),
+                if mapped.is_empty() {
+                    Value::Null
+                } else {
+                    Value::String(mapped)
+                },
+            );
+        }
+    }
+    serde_json::to_vec(&val).unwrap_or_else(|_| raw_stdout.to_vec())
+}
+
+// ── 麒麟浏览器窗口文件与文件夹拖放（URI 直解 + 大文件流式零内存暂存）──
+
+fn resolve_drop_cache_base_dir(exe_dir: &Path) -> PathBuf {
+    let beside = exe_dir.join(DROP_CACHE_DIR_NAME);
+    if ensure_writable_debug_dir(&beside) {
+        return beside;
+    }
+    env::temp_dir().join(format!("zpack-{DROP_CACHE_DIR_NAME}"))
+}
+
+fn cleanup_own_drop_cache_dirs(exe_dir: &Path, pid: u32) {
+    let prefix = format!("{pid}-");
+    for root in [
+        exe_dir.join(DROP_CACHE_DIR_NAME),
+        env::temp_dir().join(format!("zpack-{DROP_CACHE_DIR_NAME}")),
+    ] {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        let _ = fs::remove_dir(&root);
+    }
+}
+
+fn sweep_stale_drop_cache_dirs(exe_dir: &Path) {
+    let current_pid = std::process::id();
+    for root in [
+        exe_dir.join(DROP_CACHE_DIR_NAME),
+        env::temp_dir().join(format!("zpack-{DROP_CACHE_DIR_NAME}")),
+    ] {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some((pid_str, _)) = name.split_once('-') else {
+                continue;
+            };
+            let Ok(owner_pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if owner_pid != current_pid && !is_pid_alive(owner_pid) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        let _ = fs::remove_dir(&root);
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // SAFETY: `kill(pid, 0)` 只探测进程是否存在，不发送实际信号
+        unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn handle_drop_resolve(stream: &mut TcpStream, req: &HttpRequest) {
+    let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
+    let candidates = str_vec_arg(&parsed, "candidates");
+    let mut resolved_paths: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for raw in candidates {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mapped) = normalize_input_path(trimmed) else {
+            continue;
+        };
+        if !mapped.is_empty() && Path::new(&mapped).exists() && seen.insert(mapped.clone()) {
+            resolved_paths.push(mapped);
+        }
+    }
+    write_json_ok(stream, &json!({ "paths": resolved_paths }));
+}
+
+fn stream_drop_stage_to_disk(
+    head: &HttpRequestHead,
+    reader: &mut BufReader<&TcpStream>,
+    state: &BridgeState,
+) -> Result<String, String> {
+    if head.content_length > MAX_DROP_STREAM_BYTES {
+        return Err("拖放单文件超过 16 GiB 上限".to_owned());
+    }
+    let raw_batch = head
+        .headers
+        .get("x-zpack-drop-batch")
+        .map(String::as_str)
+        .unwrap_or("default");
+    let safe_batch: String = raw_batch
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+        .take(36)
+        .collect();
+    if safe_batch.is_empty() {
+        return Err("缺少有效的拖放批次标识".to_owned());
+    }
+
+    let encoded_rel = head
+        .headers
+        .get("x-zpack-drop-relpath")
+        .ok_or_else(|| "缺少 X-Zpack-Drop-Relpath 请求头".to_owned())?;
+    let decoded_rel = percent_decode_raw(encoded_rel);
+    let mut clean_segments: Vec<String> = Vec::new();
+    for seg in decoded_rel.split(['/', '\\']) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            continue;
+        }
+        if trimmed == ".." || trimmed.contains('\0') {
+            return Err("非法的拖放相对路径".to_owned());
+        }
+        clean_segments.push(trimmed.to_owned());
+    }
+    if clean_segments.is_empty() {
+        return Err("拖放相对路径为空".to_owned());
+    }
+
+    let cache_base = resolve_drop_cache_base_dir(&state.exe_dir);
+    let batch_dir = cache_base.join(format!("{}-{safe_batch}", std::process::id()));
+    let top_entry_path = batch_dir.join(&clean_segments[0]);
+
+    let mut target_path = batch_dir;
+    for seg in &clean_segments {
+        target_path.push(seg);
+    }
+
+    let is_dir_only = head
+        .headers
+        .get("x-zpack-drop-dir")
+        .is_some_and(|val| val == "1" || val.eq_ignore_ascii_case("true"));
+
+    if is_dir_only {
+        fs::create_dir_all(&target_path)
+            .map_err(|err| format!("创建拖放目录失败：{err}"))?;
+        if head.content_length > 0 {
+            let _ = std::io::copy(&mut reader.take(head.content_length), &mut std::io::sink());
+        }
+        return Ok(top_entry_path.to_string_lossy().into_owned());
+    }
+
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("创建拖放父目录失败：{err}"))?;
+    }
+
+    let mut out_file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&target_path)
+        .map_err(|err| format!("创建拖放暂存文件失败：{err}"))?;
+
+    let mut remaining = head.content_length;
+    let mut chunk = vec![0u8; DROP_STREAM_CHUNK_BYTES];
+    while remaining > 0 {
+        let to_read = (remaining as usize).min(chunk.len());
+        let read_n = reader
+            .read(&mut chunk[..to_read])
+            .map_err(|err| format!("读取拖放文件流失败：{err}"))?;
+        if read_n == 0 {
+            let _ = fs::remove_file(&target_path);
+            return Err("拖放上传流提前中断".to_owned());
+        }
+        out_file
+            .write_all(&chunk[..read_n])
+            .map_err(|err| format!("写入拖放暂存文件失败：{err}"))?;
+        remaining -= read_n as u64;
+    }
+    out_file
+        .flush()
+        .map_err(|err| format!("刷新拖放暂存文件失败：{err}"))?;
+
+    Ok(top_entry_path.to_string_lossy().into_owned())
+}
+
+/// 纯标准百分号解码（不将 `+` 替换为空格，确保文件名中的 `+` 号如 `DVD+RW.txt` 原样保留）
+fn percent_decode_raw(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+        {
+            out.push((high << 4) | low);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn resolve_dialog_helper(exe_dir: &Path) -> Option<PathBuf> {
@@ -2596,7 +2922,7 @@ fn choose_output_dir(out_dir_override: &str, fallback: &Path) -> PathBuf {
 fn default_dir_beside(anchor_path: &str, out_dir_override: &str) -> PathBuf {
     let normalized = normalize_input_path(anchor_path)
         .unwrap_or_else(|_| trim_trailing_separator(anchor_path).to_owned());
-    let fallback = if is_volume_root(&normalized) {
+    let fallback = if is_volume_root(&normalized) || is_transient_drop_cache_path(&normalized) {
         desktop_dir()
     } else {
         PathBuf::from(parent_dir(&normalized))

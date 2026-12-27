@@ -1222,6 +1222,8 @@ echo "$burn_dev_json" | "$NEW_CLI" json get data.devices >/dev/null 2>&1; assert
 "$NEW_CLI" burn /nonexistent-path.iso >/dev/null 2>&1; assert_equal "burn 输入不存在 exit" 1 "$?"
 echo "$("$NEW_CLI" burn /nonexistent-path.iso 2>/dev/null)" | grep -q "输入不存在" && report_pass || report_fail "burn 输入不存在 error_info" "输入不存在" "缺失"
 "$NEW_CLI" burn /tmp --mode live >/dev/null 2>&1; assert_equal "burn live 非 Windows 拒绝 exit" 1 "$?"
+"$NEW_CLI" burn /tmp --on-conflict bad_policy >/dev/null 2>&1; assert_equal "burn 非法 --on-conflict 拒绝 exit" 1 "$?"
+echo "$("$NEW_CLI" burn /tmp --on-conflict bad_policy 2>/dev/null)" | grep -q "rename / skip / overwrite / fail" && report_pass || report_fail "burn 非法 --on-conflict error_info" "rename / skip / overwrite / fail" "缺失"
 "$NEW_CLI" burn --help >/dev/null 2>&1; assert_equal "burn --help exit" 0 "$?"
 
 # ── burn 多输入（2026-11-22 用户定案：任意数量文件/文件夹）──

@@ -16,6 +16,12 @@ use std::time::{Duration, Instant};
 /// 前端单次最多返回的根目录已有条目数（超出部分通过 `total_count` 提示「另有 N 项」）
 const MAX_RETURNED_DISC_ENTRIES: usize = 200;
 
+/// 子目录可展开预览的最大树深度（1 = 根目录，3 = 根目录 + 两层子目录）
+const MAX_DISC_TREE_DEPTH: usize = 3;
+
+/// 每个子目录最多返回的子项数量（超出后体积仍继续统计在预算内，仅截断 UI 展示列表）
+const MAX_CHILDREN_PER_DIR: usize = 120;
+
 /// 统计光盘已有文件夹体积时的最大累计访问条目预算（防止含数万小文件的光盘拖慢界面切换）
 const DISC_SCAN_MAX_ENTRIES: usize = 4_000;
 
@@ -41,19 +47,22 @@ const ISO_MAX_ROOT_EXTENT_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(windows)]
 const WIN32_SEM_FAILCRITICALERRORS: u32 = 0x0001;
 
-/// 光盘中已存在的只读顶层条目（刻录页灰色分区展示，不可移除或重排）
+/// 光盘中已存在的只读条目（支持多层级文件夹展开浏览，刻录页灰色只读分区展示）
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscExistingEntry {
-    /// 光盘根目录下的文件或文件夹名
+    /// 文件或文件夹名
     pub name: String,
     /// 是否为文件夹
     pub is_dir: bool,
     /// 字节大小（文件夹在扫描预算内递归求和，超出预算或未挂载目录项为 `None`）
     pub size: Option<u64>,
+    /// 文件夹内的子项预览（最多展开至 `MAX_DISC_TREE_DEPTH` 层）
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<DiscExistingEntry>,
 }
 
-/// 指定刻录机当前光盘中的已有内容快照（顶层目录清单、卷标与文件系统；物理容量由 `burn devices` 统一提供）
+/// 指定刻录机当前光盘中的已有内容快照（目录树清单、卷标、文件系统、区段数与可见文件总字节）
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscExistingSummary {
@@ -63,10 +72,16 @@ pub struct DiscExistingSummary {
     pub volume_label: String,
     /// 文件系统名称（如 `UDF`、`CDFS`、`ISO9660`，未知为空串）
     pub filesystem: String,
-    /// 顶层已有文件与文件夹（文件夹优先、按名称排序）
+    /// 顶层已有文件与文件夹（文件夹优先、按名称排序，文件夹可展开 `children`）
     pub entries: Vec<DiscExistingEntry>,
     /// 根目录已有总项数（大于 `entries.len()` 时说明已截断展示）
     pub total_count: usize,
+    /// 光盘已刻录的历史区段（Session）总数（可探测到时返回）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_count: Option<u32>,
+    /// 当前最新目录树中可见文件的累计字节数（小于物理 `used_bytes` 的差值即为多区段导轨开销与被覆盖旧版占用的扇区）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_files_bytes: Option<u64>,
 }
 
 /// 只读探测指定刻录机（`device_path` + `media_status`）当前光盘的已有内容。
@@ -92,18 +107,38 @@ pub fn inspect_disc_existing_content(device_path: &str, media_status: &str) -> D
         if status_implies_content {
             mounted_summary.has_content = true;
         }
+        #[cfg(target_os = "linux")]
+        if mounted_summary.session_count.is_none() {
+            mounted_summary.session_count = probe_linux_session_count(trimmed_path);
+        }
         return mounted_summary;
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(mut xorriso_summary) = inspect_linux_xorriso_disc(trimmed_path) {
+        if status_implies_content {
+            xorriso_summary.has_content = true;
+        }
+        return xorriso_summary;
     }
 
     let raw_candidate = Path::new(trimmed_path);
     if !raw_candidate.is_dir()
         && let Ok(mut raw_file) = std::fs::File::open(raw_candidate)
-        && let Some(mut iso_summary) = inspect_iso9660_reader(&mut raw_file)
     {
-        if status_implies_content {
-            iso_summary.has_content = true;
+        let session_base_lba = query_raw_disc_last_session_lba(&raw_file);
+        if let Some(mut iso_summary) = inspect_iso9660_reader_at(&mut raw_file, session_base_lba)
+            .or_else(|| {
+                (session_base_lba > 0)
+                    .then(|| inspect_iso9660_reader(&mut raw_file))
+                    .flatten()
+            })
+        {
+            if status_implies_content {
+                iso_summary.has_content = true;
+            }
+            return iso_summary;
         }
-        return iso_summary;
     }
 
     DiscExistingSummary {
@@ -112,8 +147,10 @@ pub fn inspect_disc_existing_content(device_path: &str, media_status: &str) -> D
     }
 }
 
-/// 读取一个已挂载光盘根目录下的顶层条目，并在共享耗时/条目预算内统计文件夹体积
-fn collect_mounted_root_entries(mount_roots: &[PathBuf]) -> Option<(Vec<DiscExistingEntry>, usize)> {
+/// 读取一个已挂载光盘根目录下的目录树（最多展开 `MAX_DISC_TREE_DEPTH` 层），并在共享耗时/条目预算内统计文件夹体积
+fn collect_mounted_root_entries(
+    mount_roots: &[PathBuf],
+) -> Option<(Vec<DiscExistingEntry>, usize, Option<u64>)> {
     let started_at = Instant::now();
     let mut visited_entries: usize = 0;
     let mut merged: BTreeMap<String, DiscExistingEntry> = BTreeMap::new();
@@ -133,10 +170,10 @@ fn collect_mounted_root_entries(mount_roots: &[PathBuf]) -> Option<(Vec<DiscExis
                 continue;
             };
             let is_dir = metadata.is_dir();
-            let size = if is_dir {
-                bounded_tree_bytes(&item.path(), &started_at, &mut visited_entries)
+            let (size, children) = if is_dir {
+                collect_mounted_subtree(&item.path(), 2, &started_at, &mut visited_entries)
             } else {
-                Some(metadata.len())
+                (Some(metadata.len()), Vec::new())
             };
             let key = name.to_lowercase();
             merged
@@ -145,8 +182,16 @@ fn collect_mounted_root_entries(mount_roots: &[PathBuf]) -> Option<(Vec<DiscExis
                     if existing.size.is_none() && size.is_some() {
                         existing.size = size;
                     }
+                    if existing.children.is_empty() && !children.is_empty() {
+                        existing.children = children.clone();
+                    }
                 })
-                .or_insert(DiscExistingEntry { name, is_dir, size });
+                .or_insert(DiscExistingEntry {
+                    name,
+                    is_dir,
+                    size,
+                    children,
+                });
         }
     }
 
@@ -156,11 +201,88 @@ fn collect_mounted_root_entries(mount_roots: &[PathBuf]) -> Option<(Vec<DiscExis
 
     let mut entries: Vec<DiscExistingEntry> = merged.into_values().collect();
     sort_disc_entries(&mut entries);
+    let visible_bytes = sum_visible_entries_bytes(&entries);
     let total_count = entries.len();
     if entries.len() > MAX_RETURNED_DISC_ENTRIES {
         entries.truncate(MAX_RETURNED_DISC_ENTRIES);
     }
-    Some((entries, total_count))
+    Some((entries, total_count, visible_bytes))
+}
+
+fn sum_visible_entries_bytes(entries: &[DiscExistingEntry]) -> Option<u64> {
+    let mut sum = 0u64;
+    for entry in entries {
+        sum = sum.saturating_add(entry.size?);
+    }
+    Some(sum)
+}
+
+fn collect_mounted_subtree(
+    folder: &Path,
+    depth: usize,
+    started_at: &Instant,
+    visited_entries: &mut usize,
+) -> (Option<u64>, Vec<DiscExistingEntry>) {
+    if *visited_entries >= DISC_SCAN_MAX_ENTRIES || started_at.elapsed() >= DISC_SCAN_TIMEOUT {
+        return (None, Vec::new());
+    }
+    let Ok(read_dir) = std::fs::read_dir(folder) else {
+        return (Some(0), Vec::new());
+    };
+    let mut total_bytes: Option<u64> = Some(0);
+    let mut children = Vec::new();
+
+    for item in read_dir.flatten() {
+        *visited_entries += 1;
+        if *visited_entries >= DISC_SCAN_MAX_ENTRIES || started_at.elapsed() >= DISC_SCAN_TIMEOUT {
+            return (None, Vec::new());
+        }
+        let name = item.file_name().to_string_lossy().trim().to_owned();
+        if name.is_empty() || is_system_hidden_disc_entry(&name) {
+            continue;
+        }
+        let Ok(metadata) = item.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            let (sub_size, sub_children) = if depth < MAX_DISC_TREE_DEPTH {
+                collect_mounted_subtree(&item.path(), depth + 1, started_at, visited_entries)
+            } else {
+                (
+                    bounded_tree_bytes(&item.path(), started_at, visited_entries),
+                    Vec::new(),
+                )
+            };
+            total_bytes = match (total_bytes, sub_size) {
+                (Some(acc), Some(val)) => Some(acc.saturating_add(val)),
+                _ => None,
+            };
+            if children.len() < MAX_CHILDREN_PER_DIR {
+                children.push(DiscExistingEntry {
+                    name,
+                    is_dir: true,
+                    size: sub_size,
+                    children: sub_children,
+                });
+            }
+        } else if metadata.is_file() {
+            let len = metadata.len();
+            if let Some(acc) = total_bytes {
+                total_bytes = Some(acc.saturating_add(len));
+            }
+            if children.len() < MAX_CHILDREN_PER_DIR {
+                children.push(DiscExistingEntry {
+                    name,
+                    is_dir: false,
+                    size: Some(len),
+                    children: Vec::new(),
+                });
+            }
+        }
+    }
+
+    sort_disc_entries(&mut children);
+    (total_bytes, children)
 }
 
 /// 过滤访达 / 系统自动生成的无意义隐藏元数据项，避免污染光盘已有内容展示
@@ -318,13 +440,16 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
         String::new()
     };
 
-    let (entries, total_count) = collect_mounted_root_entries(std::slice::from_ref(&root_path))?;
+    let (entries, total_count, visible_files_bytes) =
+        collect_mounted_root_entries(std::slice::from_ref(&root_path))?;
     Some(DiscExistingSummary {
         has_content: total_count > 0,
         volume_label,
         filesystem,
         entries,
         total_count,
+        session_count: None,
+        visible_files_bytes,
     })
 }
 
@@ -386,13 +511,15 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
     if mount_roots.is_empty() {
         return None;
     }
-    let (entries, total_count) = collect_mounted_root_entries(&mount_roots)?;
+    let (entries, total_count, visible_files_bytes) = collect_mounted_root_entries(&mount_roots)?;
     Some(DiscExistingSummary {
         has_content: total_count > 0,
         volume_label,
         filesystem,
         entries,
         total_count,
+        session_count: None,
+        visible_files_bytes,
     })
 }
 
@@ -455,14 +582,284 @@ fn inspect_platform_mounted_disc(device_path: &str) -> Option<DiscExistingSummar
         .unwrap_or("")
         .to_owned();
 
-    let (entries, total_count) = collect_mounted_root_entries(&mount_roots)?;
+    let (entries, total_count, visible_files_bytes) = collect_mounted_root_entries(&mount_roots)?;
     Some(DiscExistingSummary {
         has_content: total_count > 0,
         volume_label,
         filesystem,
         entries,
         total_count,
+        session_count: None,
+        visible_files_bytes,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn find_program_on_path(name: &str) -> Option<PathBuf> {
+    let search_path = std::env::var_os("PATH")?;
+    std::env::split_paths(&search_path).find_map(|dir| {
+        let candidate = dir.join(name);
+        std::fs::metadata(&candidate)
+            .is_ok_and(|meta| meta.is_file())
+            .then_some(candidate)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_xorriso_readonly(device_path: &str, tail_args: &[&str]) -> Option<String> {
+    use std::process::{Command, Stdio};
+
+    let xorriso_bin = find_program_on_path("xorriso")?;
+    let modes = [(false, false), (false, true), (true, false), (true, true)];
+
+    for (use_sudo, use_sg) in modes {
+        if use_sudo && find_program_on_path("sudo").is_none() {
+            continue;
+        }
+        let mut cmd = if use_sudo {
+            let mut c = Command::new("sudo");
+            c.args(["-n", "--", &xorriso_bin.to_string_lossy()]);
+            c
+        } else {
+            Command::new(&xorriso_bin)
+        };
+        if use_sg {
+            cmd.args(["-scsi_dev_family", "sg"]);
+        }
+        cmd.args(["-abort_on", "NEVER", "-indev", device_path]);
+        cmd.args(tail_args);
+        cmd.stdin(Stdio::null());
+
+        let Ok(output) = cmd.output() else {
+            continue;
+        };
+        let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !output.stderr.is_empty() {
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+        }
+        if combined.contains("Drive current: -indev")
+            && !combined.contains("Failed to open device")
+            && !combined.contains("Permission denied")
+        {
+            return Some(combined);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_session_count(device_path: &str) -> Option<u32> {
+    let combined = run_linux_xorriso_readonly(device_path, &["-toc"])?;
+    parse_xorriso_session_count(&combined)
+}
+
+/// Linux 未挂载光盘通过 `xorriso -indev`（支持普通权限、`sg` 与 `sudo -n` 免密回退）读取最新多区段完整目录树
+#[cfg(target_os = "linux")]
+fn inspect_linux_xorriso_disc(device_path: &str) -> Option<DiscExistingSummary> {
+    let combined = run_linux_xorriso_readonly(
+        device_path,
+        &["-toc", "-pkt_output", "on", "-find", "/", "-exec", "lsdl"],
+    )?;
+    parse_xorriso_disc_summary(&combined)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn strip_pkt_prefix(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 4
+        && matches!(bytes[0], b'R' | b'I' | b'M')
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'0' | b'1')
+        && bytes[3] == b':'
+    {
+        return line[4..].strip_prefix(' ').unwrap_or(&line[4..]);
+    }
+    line
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xorriso_session_count(combined: &str) -> Option<u32> {
+    for raw_line in combined.lines() {
+        let line = strip_pkt_prefix(raw_line).trim_start();
+        let Some(rest) = line.strip_prefix("Media summary:") else {
+            continue;
+        };
+        let first_seg = rest.split(',').next()?.trim();
+        let count_str = first_seg.split_whitespace().next()?;
+        if let Ok(parsed) = count_str.parse::<u32>()
+            && parsed > 0
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xorriso_disc_summary(combined: &str) -> Option<DiscExistingSummary> {
+    #[derive(Default)]
+    struct TempTreeNode {
+        name: String,
+        is_dir: bool,
+        file_size: u64,
+        children: BTreeMap<String, TempTreeNode>,
+    }
+
+    fn insert_iso_node(root: &mut TempTreeNode, iso_path: &str, is_dir: bool, size_bytes: u64) {
+        let segments: Vec<&str> = iso_path
+            .split('/')
+            .map(str::trim)
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if segments.is_empty() {
+            return;
+        }
+        let mut cursor = root;
+        for (idx, seg) in segments.iter().enumerate() {
+            if is_system_hidden_disc_entry(seg) {
+                return;
+            }
+            let is_last = idx + 1 == segments.len();
+            let key = seg.to_lowercase();
+            cursor = cursor.children.entry(key).or_insert_with(|| TempTreeNode {
+                name: (*seg).to_owned(),
+                is_dir: if is_last { is_dir } else { true },
+                file_size: 0,
+                children: BTreeMap::new(),
+            });
+            if is_last {
+                cursor.is_dir = is_dir;
+                if !is_dir {
+                    cursor.file_size = size_bytes;
+                }
+            } else {
+                cursor.is_dir = true;
+            }
+        }
+    }
+
+    fn materialize_node(node: TempTreeNode, depth: usize) -> (DiscExistingEntry, u64) {
+        if !node.is_dir {
+            return (
+                DiscExistingEntry {
+                    name: node.name,
+                    is_dir: false,
+                    size: Some(node.file_size),
+                    children: Vec::new(),
+                },
+                node.file_size,
+            );
+        }
+        let mut dir_total = 0u64;
+        let mut child_entries = Vec::new();
+        for (_, child_node) in node.children {
+            let (entry, sub_bytes) = materialize_node(child_node, depth + 1);
+            dir_total = dir_total.saturating_add(sub_bytes);
+            if depth < MAX_DISC_TREE_DEPTH && child_entries.len() < MAX_CHILDREN_PER_DIR {
+                child_entries.push(entry);
+            }
+        }
+        sort_disc_entries(&mut child_entries);
+        (
+            DiscExistingEntry {
+                name: node.name,
+                is_dir: true,
+                size: Some(dir_total),
+                children: child_entries,
+            },
+            dir_total,
+        )
+    }
+
+    let mut volume_label = String::new();
+    let session_count = parse_xorriso_session_count(combined);
+    let mut tree_root = TempTreeNode {
+        is_dir: true,
+        ..TempTreeNode::default()
+    };
+    let mut saw_lsdl = false;
+
+    for raw_line in combined.lines() {
+        if raw_line.starts_with("R:")
+            && let Some((iso_path, is_dir, size_bytes)) = parse_xorriso_pkt_lsdl(raw_line)
+        {
+            saw_lsdl = true;
+            if iso_path != "/" {
+                insert_iso_node(&mut tree_root, &iso_path, is_dir, size_bytes);
+            }
+            continue;
+        }
+        let stripped = strip_pkt_prefix(raw_line).trim_start();
+        if volume_label.is_empty()
+            && let Some(after_vol) = stripped.strip_prefix("Volume id")
+            && let Some((_, right)) = after_vol.split_once(':')
+        {
+            let trimmed = right.trim().trim_matches('\'').trim();
+            if !trimmed.is_empty() {
+                volume_label = trimmed.to_owned();
+            }
+        }
+    }
+
+    if !saw_lsdl && volume_label.is_empty() && session_count.is_none() {
+        return None;
+    }
+
+    let mut top_entries = Vec::new();
+    let mut visible_total = 0u64;
+    for (_, child) in tree_root.children {
+        let (entry, sub_bytes) = materialize_node(child, 1);
+        visible_total = visible_total.saturating_add(sub_bytes);
+        top_entries.push(entry);
+    }
+    sort_disc_entries(&mut top_entries);
+    let total_count = top_entries.len();
+    if top_entries.len() > MAX_RETURNED_DISC_ENTRIES {
+        top_entries.truncate(MAX_RETURNED_DISC_ENTRIES);
+    }
+
+    Some(DiscExistingSummary {
+        has_content: total_count > 0 || session_count.is_some_and(|c| c > 0),
+        volume_label,
+        filesystem: "ISO9660".to_owned(),
+        entries: top_entries,
+        total_count,
+        session_count,
+        visible_files_bytes: Some(visible_total),
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_xorriso_pkt_lsdl(raw_line: &str) -> Option<(String, bool, u64)> {
+    let payload = strip_pkt_prefix(raw_line).trim_start();
+    let mut fields = payload.split_whitespace();
+    let perms = fields.next()?;
+    let first_ch = perms.bytes().next()?;
+    if !matches!(first_ch, b'd' | b'-' | b'l') {
+        return None;
+    }
+    let is_dir = first_ch == b'd';
+    let _links = fields.next()?;
+    let _uid = fields.next()?;
+    let _gid = fields.next()?;
+    let size_bytes = fields.next()?.parse::<u64>().ok()?;
+    let _month = fields.next()?;
+    let _day = fields.next()?;
+    let _time_or_year = fields.next()?;
+
+    let quote_start = payload.find('\'')?;
+    let quote_end = payload.rfind('\'')?;
+    if quote_end <= quote_start {
+        return None;
+    }
+    let raw_path = &payload[quote_start + 1..quote_end].replace("'\\''", "'");
+    if !raw_path.starts_with('/') {
+        return None;
+    }
+    Some((raw_path.clone(), is_dir, size_bytes))
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
@@ -507,13 +904,56 @@ struct IsoRootDescriptor {
     is_joliet: bool,
 }
 
+/// Linux 光驱设备经 `CDROMMULTISESSION` ioctl 查询最新区段起始 LBA（非光驱或不支持时回退 0）
+fn query_raw_disc_last_session_lba(file: &std::fs::File) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+
+        /// `<linux/cdrom.h>`: `CDROMMULTISESSION = 0x5310`, `CDROM_LBA = 0x01`
+        const LINUX_CDROMMULTISESSION: libc::c_ulong = 0x5310;
+        const LINUX_CDROM_LBA: u8 = 0x01;
+
+        #[repr(C)]
+        struct CdromMultisession {
+            lba: libc::c_int,
+            xa_flag: u8,
+            addr_format: u8,
+        }
+
+        let mut ms = CdromMultisession {
+            lba: 0,
+            xa_flag: 0,
+            addr_format: LINUX_CDROM_LBA,
+        };
+        // SAFETY: `file` 是已打开的有效描述符，`CdromMultisession` 与内核 `struct cdrom_multisession` 布局一致
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), LINUX_CDROMMULTISESSION, &mut ms) };
+        if rc == 0 && ms.xa_flag != 0 && ms.lba > 0 {
+            return ms.lba as u64;
+        }
+        0
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        0
+    }
+}
+
 fn inspect_iso9660_reader(reader: &mut (impl Read + Seek)) -> Option<DiscExistingSummary> {
+    inspect_iso9660_reader_at(reader, 0)
+}
+
+fn inspect_iso9660_reader_at(
+    reader: &mut (impl Read + Seek),
+    session_base_lba: u64,
+) -> Option<DiscExistingSummary> {
     let mut primary: Option<IsoRootDescriptor> = None;
     let mut joliet: Option<IsoRootDescriptor> = None;
     let mut sector = [0u8; ISO_SECTOR_BYTES];
 
     for offset_idx in 0..ISO_MAX_DESCRIPTOR_SECTORS {
-        let sector_num = ISO_FIRST_DESCRIPTOR_SECTOR + offset_idx;
+        let sector_num = session_base_lba + ISO_FIRST_DESCRIPTOR_SECTOR + offset_idx;
         reader
             .seek(SeekFrom::Start(sector_num * ISO_SECTOR_BYTES as u64))
             .ok()?;
@@ -636,11 +1076,13 @@ fn inspect_iso9660_reader(reader: &mut (impl Read + Seek)) -> Option<DiscExistin
                 name: cleaned_name,
                 is_dir,
                 size: if is_dir { None } else { Some(data_len) },
+                children: Vec::new(),
             });
     }
 
     let mut entries: Vec<DiscExistingEntry> = entries_map.into_values().collect();
     sort_disc_entries(&mut entries);
+    let visible_files_bytes = sum_visible_entries_bytes(&entries);
     let total_count = entries.len();
     if entries.len() > MAX_RETURNED_DISC_ENTRIES {
         entries.truncate(MAX_RETURNED_DISC_ENTRIES);
@@ -652,6 +1094,8 @@ fn inspect_iso9660_reader(reader: &mut (impl Read + Seek)) -> Option<DiscExistin
         filesystem: "ISO9660".to_owned(),
         entries,
         total_count,
+        session_count: None,
+        visible_files_bytes,
     })
 }
 
@@ -788,9 +1232,10 @@ mod tests {
         std::fs::write(scratch.join("readme.txt"), b"hello disc").expect("写根文件");
         std::fs::write(scratch.join(".DS_Store"), b"junk").expect("写隐藏文件");
 
-        let (entries, total) =
+        let (entries, total, visible_bytes) =
             collect_mounted_root_entries(std::slice::from_ref(&scratch)).expect("可读取目录");
         assert_eq!(total, 2);
+        assert_eq!(visible_bytes, Some(130));
         assert_eq!(entries.len(), 2);
         assert_eq!(
             entries[0],
@@ -798,6 +1243,12 @@ mod tests {
                 name: "照片备份".to_owned(),
                 is_dir: true,
                 size: Some(120),
+                children: vec![DiscExistingEntry {
+                    name: "a.jpg".to_owned(),
+                    is_dir: false,
+                    size: Some(120),
+                    children: Vec::new(),
+                }],
             }
         );
         assert_eq!(
@@ -806,6 +1257,7 @@ mod tests {
                 name: "readme.txt".to_owned(),
                 is_dir: false,
                 size: Some(10),
+                children: Vec::new(),
             }
         );
 
@@ -902,14 +1354,37 @@ mod tests {
                     name: "历史照片".to_owned(),
                     is_dir: true,
                     size: None,
+                    children: Vec::new(),
                 },
                 DiscExistingEntry {
                     name: "报告.pdf".to_owned(),
                     is_dir: false,
                     size: Some(4096),
+                    children: Vec::new(),
                 },
             ]
         );
+    }
+
+    #[test]
+    fn xorriso_pkt_summary_parses_multisession_tree_and_sizes() {
+        let sample = "\
+I:1: Media summary: 2 sessions, 415 data blocks, 830k data, 4200m free\n\
+I:1: Volume id    : 'KYLIN_ARCHIVE'\n\
+R:1: drwxr-xr-x    1 0        0               0 Dec 27 13:47 '/'\n\
+R:1: -rw-r--r--    1 0        0             100 Dec 27 13:47 '/说明.txt'\n\
+R:1: drwxr-xr-x    1 0        0               0 Dec 27 13:47 '/财务报表'\n\
+R:1: -rw-r--r--    1 0        0            2048 Dec 27 13:47 '/财务报表/2026汇总.xlsx'\n";
+        let summary = parse_xorriso_disc_summary(sample).expect("解析 xorriso 输出成功");
+        assert!(summary.has_content);
+        assert_eq!(summary.volume_label, "KYLIN_ARCHIVE");
+        assert_eq!(summary.session_count, Some(2));
+        assert_eq!(summary.visible_files_bytes, Some(2148));
+        assert_eq!(summary.entries.len(), 2);
+        assert_eq!(summary.entries[0].name, "财务报表");
+        assert_eq!(summary.entries[0].size, Some(2048));
+        assert_eq!(summary.entries[0].children.len(), 1);
+        assert_eq!(summary.entries[0].children[0].name, "2026汇总.xlsx");
     }
 
     #[test]

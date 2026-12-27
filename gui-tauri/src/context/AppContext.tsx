@@ -91,6 +91,7 @@ import {
 import {
   UI_SCALES,
   type AppSettings,
+  type BurnConflictPolicy,
   type BurnDevice,
   type BurnWriteMode,
   type CompressFormat,
@@ -194,6 +195,7 @@ export interface BurnPageState {
   probeError: string;
   selectedDeviceIndex: number;
   writeMode: BurnWriteMode;
+  conflictPolicy: BurnConflictPolicy;
   speedStep: number;
   volumeId: string;
   blankBeforeBurn: boolean;
@@ -1279,6 +1281,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     probeError: "",
     selectedDeviceIndex: 0,
     writeMode: "multi",
+    conflictPolicy: "rename",
     speedStep: 0,
     volumeId: "",
     blankBeforeBurn: false,

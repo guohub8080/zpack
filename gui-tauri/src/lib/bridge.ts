@@ -13,7 +13,7 @@ import {
   type PageId,
   type PathInfo,
 } from "@/types/app";
-import { isBrowser, isFunction, isNil, isNull, isPlainObject, isString, isUndefined } from "es-toolkit/predicate";
+import { isBrowser, isFunction, isNil, isNotNil, isNull, isPlainObject, isString, isUndefined } from "es-toolkit/predicate";
 import { defaultTo } from "es-toolkit/compat";
 
 export interface StartTaskPayload {
@@ -1542,6 +1542,22 @@ function isValidSmbOrCifsUrl(candidate: string): boolean {
   }
 }
 
+function tryDecodeFileUrlToPosixPath(candidate: string): string | null {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "file:") {
+      return null;
+    }
+    if (parsed.hostname.length > 0 && parsed.hostname !== "localhost") {
+      return null;
+    }
+    const decoded = decodeURIComponent(parsed.pathname);
+    return decoded.startsWith("/") ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
 function extractDroppedSmbUris(transfer: DataTransfer | null): string[] {
   if (!transfer) {
     return [];
@@ -1556,10 +1572,284 @@ function extractDroppedSmbUris(transfer: DataTransfer | null): string[] {
     .filter((line) => line.length > 0 && !line.startsWith("#") && isValidSmbOrCifsUrl(line));
 }
 
+function extractKylinDropPathCandidates(transfer: DataTransfer | null): string[] {
+  if (!transfer) {
+    return [];
+  }
+  const combined = `${transfer.getData("text/uri-list") || ""}\n${transfer.getData("text/plain") || ""}`;
+  const out: string[] = [];
+  for (const rawLine of combined.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) {
+      continue;
+    }
+    if (isValidSmbOrCifsUrl(line) || line.startsWith("/")) {
+      out.push(line);
+      continue;
+    }
+    const posixFromFile = tryDecodeFileUrlToPosixPath(line);
+    if (isString(posixFromFile)) {
+      out.push(posixFromFile);
+    }
+  }
+  return out;
+}
+
+interface WebkitFileEntryLike {
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  readonly name: string;
+  file?: (success: (file: File) => void, error?: (err: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (
+      success: (entries: WebkitFileEntryLike[]) => void,
+      error?: (err: unknown) => void,
+    ) => void;
+  };
+}
+
+function getWebkitEntryFromItem(item: DataTransferItem): WebkitFileEntryLike | null {
+  const fn = (item as unknown as { webkitGetAsEntry?: () => WebkitFileEntryLike | null })
+    .webkitGetAsEntry;
+  return isFunction(fn) ? fn.call(item) : null;
+}
+
+async function resolveKylinBackendCandidates(
+  token: string,
+  candidates: string[],
+): Promise<string[]> {
+  if (candidates.length === 0) {
+    return [];
+  }
+  try {
+    const resp = await fetch("/api/drop/resolve", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Zpack-Token": token,
+      },
+      body: JSON.stringify({ candidates }),
+    });
+    if (!resp.ok) {
+      return [];
+    }
+    const parsed = (await resp.json()) as { paths?: unknown };
+    return Array.isArray(parsed.paths)
+      ? parsed.paths.filter((item): item is string => isString(item) && item.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+async function uploadSingleKylinDropNode(
+  token: string,
+  batchId: string,
+  relPath: string,
+  fileOrNullForDir: File | null,
+): Promise<string | null> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/octet-stream",
+    "X-Zpack-Token": token,
+    "X-Zpack-Drop-Batch": batchId,
+    "X-Zpack-Drop-Relpath": encodeURIComponent(relPath),
+  };
+  if (isNull(fileOrNullForDir)) {
+    headers["X-Zpack-Drop-Dir"] = "1";
+  }
+  const resp = await fetch("/api/drop/stage", {
+    method: "POST",
+    headers,
+    body: isNull(fileOrNullForDir) ? new Uint8Array(0) : fileOrNullForDir,
+  });
+  if (!resp.ok) {
+    return null;
+  }
+  const parsed = (await resp.json()) as { topPath?: unknown };
+  return isString(parsed.topPath) && parsed.topPath.length > 0 ? parsed.topPath : null;
+}
+
+async function readAllDirectoryEntries(entry: WebkitFileEntryLike): Promise<WebkitFileEntryLike[]> {
+  if (!isFunction(entry.createReader)) {
+    return [];
+  }
+  const reader = entry.createReader();
+  const collected: WebkitFileEntryLike[] = [];
+  for (;;) {
+    const batch = await new Promise<WebkitFileEntryLike[]>((resolve) => {
+      reader.readEntries(
+        (items) => resolve(Array.isArray(items) ? items : []),
+        () => resolve([]),
+      );
+    });
+    if (batch.length === 0) {
+      break;
+    }
+    collected.push(...batch);
+  }
+  return collected;
+}
+
+async function stageWebkitEntryRecursive(
+  token: string,
+  batchId: string,
+  entry: WebkitFileEntryLike,
+  relPrefix: string,
+  topPathsOut: string[],
+  seenTop: Set<string>,
+): Promise<void> {
+  const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+  if (entry.isFile && isFunction(entry.file)) {
+    const fileObj = await new Promise<File | null>((resolve) => {
+      entry.file?.(
+        (f) => resolve(f),
+        () => resolve(null),
+      );
+    });
+    if (isNotNil(fileObj)) {
+      const top = await uploadSingleKylinDropNode(token, batchId, relPath, fileObj);
+      if (isString(top) && !seenTop.has(top)) {
+        seenTop.add(top);
+        topPathsOut.push(top);
+      }
+    }
+    return;
+  }
+  if (entry.isDirectory) {
+    const children = await readAllDirectoryEntries(entry);
+    if (children.length === 0) {
+      const top = await uploadSingleKylinDropNode(token, batchId, relPath, null);
+      if (isString(top) && !seenTop.has(top)) {
+        seenTop.add(top);
+        topPathsOut.push(top);
+      }
+      return;
+    }
+    for (const child of children) {
+      await stageWebkitEntryRecursive(token, batchId, child, relPath, topPathsOut, seenTop);
+    }
+  }
+}
+
 export async function subscribeNativeDrop(
   handler: (event: NativeDropEvent) => void,
 ): Promise<UnlistenFn> {
-  // WebView HTML5 URI 拖放兜底：仅接管非本地 Files 的 `smb://` / `cifs://` 链接拖入（如 Linux 文件管理器地址栏/KDE/访达服务器链接），不干扰 Tauri 原生文件拖放与 @dnd-kit Pointer 排序
+  // Kylin 浏览器桥接窗：完整接管系统文件管理器（Peony）与桌面拖入的文件、文件夹及 SMB 链接
+  if (!isTauriWebview()) {
+    const isExternalKylinDrag = (transfer: DataTransfer | null): boolean => {
+      if (!transfer) {
+        return false;
+      }
+      const types = Array.from(transfer.types);
+      return types.includes("Files") || types.includes("text/uri-list");
+    };
+
+    const handleKylinDragEnterOrOver = (event: DragEvent) => {
+      if (!isExternalKylinDrag(event.dataTransfer)) {
+        return;
+      }
+      event.preventDefault();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "copy";
+      }
+      handler({
+        type: event.type === "dragenter" ? "enter" : "over",
+        paths: [],
+        position: { x: event.clientX, y: event.clientY },
+      });
+    };
+
+    const handleKylinDragLeave = (event: DragEvent) => {
+      const related = event.relatedTarget as Node | null;
+      if (isNull(related) || !document.documentElement.contains(related)) {
+        handler({ type: "leave", paths: [] });
+      }
+    };
+
+    const handleKylinDrop = (event: DragEvent) => {
+      const dt = event.dataTransfer;
+      if (!dt || (!isExternalKylinDrag(dt) && extractDroppedSmbUris(dt).length === 0)) {
+        return;
+      }
+      event.preventDefault();
+      const dropPos = { x: event.clientX, y: event.clientY };
+      handler({ type: "leave", paths: [] });
+
+      // 必须在同步 drop 帧内抓取 URI 列表、FileSystemEntry 与 File 快照（异步后浏览器会清空 DataTransfer）
+      const pathCandidates = extractKylinDropPathCandidates(dt);
+      const webkitEntries: WebkitFileEntryLike[] = [];
+      if (dt.items) {
+        for (let idx = 0; idx < dt.items.length; idx += 1) {
+          const item = dt.items[idx];
+          if (item.kind === "file") {
+            const entry = getWebkitEntryFromItem(item);
+            if (isNotNil(entry)) {
+              webkitEntries.push(entry);
+            }
+          }
+        }
+      }
+      const rawFiles = Array.from(dt.files);
+      const token = getKylinBridgeToken();
+
+      void (async () => {
+        if (!token) {
+          const smbOnly = extractDroppedSmbUris(dt);
+          if (smbOnly.length > 0) {
+            handler({ type: "drop", paths: smbOnly, position: dropPos });
+          }
+          return;
+        }
+        // 1. 若 X11 / Peony 暴露了本地 file:// 或 smb:// URI，优先走后端零拷贝直解
+        const directPaths = await resolveKylinBackendCandidates(token, pathCandidates);
+        if (directPaths.length > 0) {
+          handler({ type: "drop", paths: directPaths, position: dropPos });
+          return;
+        }
+
+        // 2. 标准 Chromium 沙盒拖放：流式递归落盘到本机 .zpack-drop-cache（支持文件夹嵌套与超大文件零内存驻留）
+        const batchId = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+        const topPaths: string[] = [];
+        const seenTop = new Set<string>();
+
+        if (webkitEntries.length > 0) {
+          for (const entry of webkitEntries) {
+            await stageWebkitEntryRecursive(token, batchId, entry, "", topPaths, seenTop);
+          }
+        } else {
+          for (const fileObj of rawFiles) {
+            const top = await uploadSingleKylinDropNode(token, batchId, fileObj.name, fileObj);
+            if (isString(top) && !seenTop.has(top)) {
+              seenTop.add(top);
+              topPaths.push(top);
+            }
+          }
+        }
+
+        if (topPaths.length > 0) {
+          handler({ type: "drop", paths: topPaths, position: dropPos });
+        }
+      })();
+    };
+
+    if (isBrowser()) {
+      window.addEventListener("dragenter", handleKylinDragEnterOrOver);
+      window.addEventListener("dragover", handleKylinDragEnterOrOver);
+      window.addEventListener("dragleave", handleKylinDragLeave);
+      window.addEventListener("drop", handleKylinDrop);
+    }
+
+    return () => {
+      if (isBrowser()) {
+        window.removeEventListener("dragenter", handleKylinDragEnterOrOver);
+        window.removeEventListener("dragover", handleKylinDragEnterOrOver);
+        window.removeEventListener("dragleave", handleKylinDragLeave);
+        window.removeEventListener("drop", handleKylinDrop);
+      }
+    };
+  }
+
+  // Tauri 原生桌面壳：仅用 HTML5 兜底非本地 Files 的 `smb://` / `cifs://` 链接拖入，不干扰 Tauri 原生文件拖放与 @dnd-kit Pointer 排序
   const isNonFileUriDrag = (transfer: DataTransfer | null): boolean => {
     if (!transfer) {
       return false;
@@ -1596,10 +1886,6 @@ export async function subscribeNativeDrop(
       window.removeEventListener("drop", handleWindowDrop);
     }
   };
-
-  if (!isTauriWebview()) {
-    return detachHtmlDrop;
-  }
 
   const unlistenTauri = await getCurrentWebview().onDragDropEvent((event) => {
     const payload = event.payload;

@@ -1,7 +1,7 @@
 import { Radio } from "@base-ui/react/radio";
 import { RadioGroup } from "@base-ui/react/radio-group";
-import { Disc3, Lock, Network, RefreshCw, TriangleAlert } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { ChevronRight, Disc3, Info, Lock, Network, RefreshCw, TriangleAlert } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ArtIcon } from "@/components/ui/ArtIcon";
 import { Button } from "@/components/ui/Button";
 import { FieldRow, SurfaceCard } from "@/components/ui/Card";
@@ -27,12 +27,13 @@ import {
 } from "@/lib/format";
 import {
   BURN_SPEEDS,
+  type BurnConflictPolicy,
   type BurnDevice,
   type BurnWriteMode,
   type DiscExistingEntry,
   type DiscExistingSummary,
 } from "@/types/app";
-import { isBrowser, isNull, isNumber, isString } from "es-toolkit/predicate";
+import { isBrowser, isNotNil, isNull, isNumber, isString } from "es-toolkit/predicate";
 import { defaultTo } from "es-toolkit/compat";
 
 /** 视为直接刻录镜像的扩展名（已内置文件系统与卷标，不支持重设卷标） */
@@ -179,13 +180,114 @@ function formatExistingEntrySize(entry: DiscExistingEntry): string {
     if (!isNull(entry.size) && entry.size > 0) {
       return humanSize(entry.size);
     }
-    return "文件夹";
+    const childCount = defaultTo(entry.children?.length, 0);
+    return childCount > 0 ? `${childCount} 项` : "文件夹";
   }
   return humanSize(defaultTo(entry.size, 0));
 }
 
+function conflictPolicyHint(policy: BurnConflictPolicy): string {
+  switch (policy) {
+    case "rename":
+      return "同名文件夹自动合并；同名文件自动改名为 文件-2.ext 并存，新旧版本均保留可见";
+    case "skip":
+      return "同名文件夹自动合并；光盘中已存在的同名文件自动跳过，仅写入新增文件";
+    case "overwrite":
+      return "同名文件夹自动合并；在新区段替换同名文件目录入口（原版占用的旧物理扇区不会释放）";
+    case "fail":
+      return "开刻前一旦检测到任何与原盘同路径的文件，立即报错中止，不动激光";
+  }
+}
+
+function ExistingDiscTreeNodes({
+  entries,
+  parentKey,
+  depth,
+  expandedKeys,
+  onToggleExpand,
+  willEraseExisting,
+}: {
+  entries: DiscExistingEntry[];
+  parentKey: string;
+  depth: number;
+  expandedKeys: Set<string>;
+  onToggleExpand: (key: string) => void;
+  willEraseExisting: boolean;
+}) {
+  return (
+    <>
+      {entries.map((entry) => {
+        const nodeKey = `${parentKey}/${entry.isDir ? "d" : "f"}:${entry.name}`;
+        const childList = defaultTo(entry.children, []);
+        const expandable = entry.isDir && childList.length > 0;
+        const isExpanded = expandable && expandedKeys.has(nodeKey);
+        const paddingLeftPx = 12 + depth * 18;
+        return (
+          <li key={nodeKey} className="select-none">
+            <div
+              onClick={expandable ? () => onToggleExpand(nodeKey) : void 0}
+              style={{ paddingLeft: `${paddingLeftPx}px` }}
+              className={cn(
+                "flex items-center gap-2 pr-3 py-2",
+                expandable
+                  ? "cursor-pointer transition-colors hover:bg-[var(--surface-hover)]/65"
+                  : "opacity-80",
+              )}
+            >
+              {entry.isDir ? (
+                <ChevronRight
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)] transition-transform duration-150",
+                    !expandable && "opacity-25",
+                    isExpanded && "rotate-90",
+                  )}
+                  aria-hidden="true"
+                />
+              ) : (
+                <span className="w-3.5 shrink-0" aria-hidden="true" />
+              )}
+              <ArtIcon
+                kind={entry.isDir ? "folder" : "file"}
+                className="h-[16px] w-[16px] shrink-0 opacity-80"
+              />
+              <div
+                className={cn(
+                  "min-w-0 flex-1 break-all font-mono text-[12px] leading-relaxed text-[var(--foreground)]/80",
+                  willEraseExisting && "line-through opacity-65",
+                )}
+              >
+                {entry.name}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <span className="font-mono text-[11.5px] tabular-nums text-[var(--muted-foreground)]">
+                  {formatExistingEntrySize(entry)}
+                </span>
+                <span className="rounded bg-[var(--border)]/80 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--muted-foreground)]">
+                  {willEraseExisting ? "待擦除" : "盘内只读"}
+                </span>
+              </div>
+            </div>
+            {isExpanded && (
+              <ul className="divide-y divide-[var(--border)]/50 border-t border-[var(--border)]/50 bg-[var(--bg)]/35">
+                <ExistingDiscTreeNodes
+                  entries={childList}
+                  parentKey={nodeKey}
+                  depth={depth + 1}
+                  expandedKeys={expandedKeys}
+                  onToggleExpand={onToggleExpand}
+                  willEraseExisting={willEraseExisting}
+                />
+              </ul>
+            )}
+          </li>
+        );
+      })}
+    </>
+  );
+}
+
 export function BurnPage() {
-  const { engineInfo, burnState, setBurnState, addBurnPaths, launchTask } = useApp();
+  const { engineInfo, burnState, setBurnState, addBurnPaths, launchTask, tasks } = useApp();
   const isMacHost =
     engineInfo?.os === "macos" ||
     (!engineInfo?.os &&
@@ -196,6 +298,8 @@ export function BurnPage() {
   const [probeGeneration, setProbeGeneration] = useState(0);
   const [discSummary, setDiscSummary] = useState<DiscExistingSummary>(EMPTY_DISC_SUMMARY);
   const [discLoading, setDiscLoading] = useState(false);
+  const [expandedDiscFolders, setExpandedDiscFolders] = useState<Set<string>>(() => new Set());
+  const seenFinishedBurnTasksRef = useRef<Set<string>>(new Set());
 
   const probeDevices = useCallback(async () => {
     setBurnState((prev) => ({
@@ -264,6 +368,25 @@ export function BurnPage() {
     }
   }, [burnState.probedOnce, probeDevices]);
 
+  // 刻录任务结束后自动刷新刻录机容量与盘内最新目录树，无需用户手工点「刷新」
+  useEffect(() => {
+    let shouldRefresh = false;
+    for (const task of tasks) {
+      if (task.summarizeKind !== "burn") {
+        continue;
+      }
+      if (task.status === "done" || task.status === "failed") {
+        if (!seenFinishedBurnTasksRef.current.has(task.id)) {
+          seenFinishedBurnTasksRef.current.add(task.id);
+          shouldRefresh = true;
+        }
+      }
+    }
+    if (shouldRefresh && burnState.probedOnce) {
+      void probeDevices();
+    }
+  }, [tasks, burnState.probedOnce, probeDevices]);
+
   const selectedDevice = useMemo(
     () =>
       defaultTo(burnState.devices.find((item) => item.index === burnState.selectedDeviceIndex), burnState.devices[0]),
@@ -293,6 +416,15 @@ export function BurnPage() {
       .then((summary) => {
         if (!cancelled) {
           setDiscSummary(summary);
+          const defaultOpen = new Set<string>();
+          if (summary.entries.length <= 4) {
+            for (const entry of summary.entries) {
+              if (entry.isDir && defaultTo(entry.children?.length, 0) > 0) {
+                defaultOpen.add(`/d:${entry.name}`);
+              }
+            }
+          }
+          setExpandedDiscFolders(defaultOpen);
           setDiscLoading(false);
         }
       })
@@ -386,23 +518,47 @@ export function BurnPage() {
     return summed > 0 ? summed : null;
   }, [discSummary.entries, discUsedBytes]);
 
-  // 检测本次新增顶层项是否与光盘已有条目同名（Windows 多区段续刻会自动合并文件夹、文件加 -2 避让，提前温和提示）
-  const overlappingExistingNames = useMemo(() => {
+  // 检测本次新增项是否与光盘已有条目同名（区分同名文件冲突与同名文件夹合并）
+  const overlappingExistingInfo = useMemo(() => {
     if (!appendingExistingDisc || discSummary.entries.length === 0 || burnState.entries.length === 0) {
-      return [];
+      return { fileConflicts: [] as string[], folderMerges: [] as string[] };
     }
-    const existingSet = new Set(
-      discSummary.entries.map((entry) => entry.name.toLowerCase()),
-    );
-    const hits: string[] = [];
+    const existingByLower = new Map<string, DiscExistingEntry>();
+    for (const entry of discSummary.entries) {
+      existingByLower.set(entry.name.toLowerCase(), entry);
+    }
+    const fileConflicts: string[] = [];
+    const folderMerges: string[] = [];
     for (const pending of burnState.entries) {
       const leaf = displayLeafName(pending.path);
-      if (leaf && existingSet.has(leaf.toLowerCase()) && !hits.includes(leaf)) {
-        hits.push(leaf);
+      if (!leaf) {
+        continue;
+      }
+      const hit = existingByLower.get(leaf.toLowerCase());
+      if (isNotNil(hit)) {
+        if (hit.isDir && pending.isDir) {
+          if (!folderMerges.includes(leaf)) {
+            folderMerges.push(leaf);
+          }
+        } else if (!fileConflicts.includes(leaf)) {
+          fileConflicts.push(leaf);
+        }
       }
     }
-    return hits;
+    return { fileConflicts, folderMerges };
   }, [appendingExistingDisc, burnState.entries, discSummary.entries]);
+
+  const handleToggleDiscFolder = useCallback((nodeKey: string) => {
+    setExpandedDiscFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(nodeKey)) {
+        next.delete(nodeKey);
+      } else {
+        next.add(nodeKey);
+      }
+      return next;
+    });
+  }, []);
 
   const burnEntryPaths = useMemo(
     () => burnState.entries.map((item) => item.path),
@@ -485,6 +641,13 @@ export function BurnPage() {
     if (exceedsDiscCapacity) {
       return "待刻内容超出光盘可用空间";
     }
+    if (
+      appendingExistingDisc &&
+      burnState.conflictPolicy === "fail" &&
+      overlappingExistingInfo.fileConflicts.length > 0
+    ) {
+      return "存在同名文件（已选遇同名报错）";
+    }
     return "";
   })();
 
@@ -506,6 +669,9 @@ export function BurnPage() {
         args.push("--speed", String(speed));
       }
       args.push("--mode", burnState.writeMode);
+      if (appendingExistingDisc) {
+        args.push("--on-conflict", burnState.conflictPolicy);
+      }
       if (willEraseExisting) {
         args.push("--blank");
       }
@@ -569,14 +735,19 @@ export function BurnPage() {
                   卷标 {discSummary.volumeLabel}
                 </span>
               )}
+              {isNumber(discSummary.sessionCount) && discSummary.sessionCount > 0 && (
+                <span className="tabular-nums">
+                  · 已刻 {discSummary.sessionCount} 个区段
+                </span>
+              )}
               {discSummary.totalCount > 0 && (
                 <span className="tabular-nums">
-                  · 共 {discSummary.totalCount} 项
+                  · 根目录 {discSummary.totalCount} 项
                 </span>
               )}
               {!isNull(existingEntriesBytes) && (
                 <span className="font-mono tabular-nums">
-                  · 已占 {humanSize(existingEntriesBytes)}
+                  · 物理已占 {humanSize(existingEntriesBytes)}
                 </span>
               )}
               {!isNull(discTotalBytes) && discTotalBytes > 0 && (
@@ -589,7 +760,7 @@ export function BurnPage() {
                 !isNull(discFreeBytes) &&
                 discFreeBytes > 0 && (
                   <span className="font-mono tabular-nums">
-                    · 剩余可用 {humanSize(discFreeBytes)}
+                    · 剩余可写 {humanSize(discFreeBytes)}
                   </span>
                 )}
             </div>
@@ -604,12 +775,12 @@ export function BurnPage() {
             >
               {willEraseExisting
                 ? "已勾选先擦空 · 开刻前将清空原有内容"
-                : "盘内已有 · 灰色只读不可操作"}
+                : "盘内已刻 · 只读不可删改（点击文件夹可展开查看）"}
             </span>
           </div>
 
           <div
-            aria-disabled="true"
+            aria-label="光盘已有目录清单"
             className="overflow-hidden rounded-xl border border-dashed border-[var(--border)] bg-[var(--surface-hover)]/45"
           >
             {discLoading ? (
@@ -618,50 +789,31 @@ export function BurnPage() {
                 <span>正在读取光盘已有内容…</span>
               </div>
             ) : discSummary.entries.length > 0 ? (
-              <ul className="max-h-48 divide-y divide-[var(--border)]/70 overflow-y-auto">
-                {discSummary.entries.map((entry) => (
-                  <li
-                    key={`${entry.isDir ? "d" : "f"}:${entry.name}`}
-                    className="flex cursor-not-allowed select-none items-center gap-2.5 px-3 py-2 opacity-65"
-                  >
-                    <ArtIcon
-                      kind={entry.isDir ? "folder" : "file"}
-                      className="h-[16px] w-[16px] shrink-0 opacity-70 grayscale"
-                    />
-                    <div
-                      className={cn(
-                        "min-w-0 flex-1 break-all font-mono text-[12px] leading-relaxed text-[var(--muted-foreground)]",
-                        willEraseExisting && "line-through",
-                      )}
-                    >
-                      {entry.name}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className="font-mono text-[11.5px] tabular-nums text-[var(--muted-foreground)]">
-                        {formatExistingEntrySize(entry)}
-                      </span>
-                      <span className="rounded bg-[var(--border)]/75 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--muted-foreground)]">
-                        {willEraseExisting ? "待擦除" : "已有"}
-                      </span>
-                    </div>
-                  </li>
-                ))}
+              <ul className="max-h-56 divide-y divide-[var(--border)]/70 overflow-y-auto">
+                <ExistingDiscTreeNodes
+                  entries={discSummary.entries}
+                  parentKey=""
+                  depth={0}
+                  expandedKeys={expandedDiscFolders}
+                  onToggleExpand={handleToggleDiscFolder}
+                  willEraseExisting={willEraseExisting}
+                />
                 {discSummary.totalCount > discSummary.entries.length && (
-                  <li className="cursor-not-allowed select-none px-3 py-2 text-[11.5px] text-[var(--muted-foreground)] opacity-65">
+                  <li className="select-none px-3 py-2 text-[11.5px] text-[var(--muted-foreground)] opacity-70">
                     …光盘根目录另有 {discSummary.totalCount - discSummary.entries.length} 项已有内容（只读）
                   </li>
                 )}
               </ul>
             ) : (
-              <div className="flex cursor-not-allowed select-none items-center justify-between gap-2.5 px-3 py-2.5 text-[12px] text-[var(--muted-foreground)] opacity-70">
+              <div className="flex select-none items-center justify-between gap-2.5 px-3 py-2.5 text-[12px] text-[var(--muted-foreground)] opacity-75">
                 <span className="inline-flex items-center gap-2">
                   <Disc3 className="h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
                   <span>
-                    这张{selectedDevice.media ? ` ${selectedDevice.media} ` : ""}光盘已存在历史刻录区段（只读，不可在此修改或移除）
+                    这张{selectedDevice.media ? ` ${selectedDevice.media} ` : ""}光盘已存在历史刻录区段（只读，不可在此删除；点击右侧「刷新」可重读目录）
                   </span>
                 </span>
                 <span className="shrink-0 rounded bg-[var(--border)]/75 px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--muted-foreground)]">
-                  {willEraseExisting ? "待擦除" : "已有"}
+                  {willEraseExisting ? "待擦除" : "盘内只读"}
                 </span>
               </div>
             )}
@@ -726,16 +878,49 @@ export function BurnPage() {
             </div>
             <FileListCard entries={burnState.entries} onRemove={handleRemove} />
 
-            {overlappingExistingNames.length > 0 && (
+            {overlappingExistingInfo.folderMerges.length > 0 && (
               <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/55 px-3 py-2 text-[12px] text-[var(--muted-foreground)]">
-                光盘中已存在同名项（
+                光盘已有同名文件夹（
                 <span className="font-mono text-[var(--foreground)]">
-                  {overlappingExistingNames.slice(0, 3).join("、")}
-                  {overlappingExistingNames.length > 3
-                    ? ` 等 ${overlappingExistingNames.length} 项`
+                  {overlappingExistingInfo.folderMerges.slice(0, 3).join("、")}
+                  {overlappingExistingInfo.folderMerges.length > 3
+                    ? ` 等 ${overlappingExistingInfo.folderMerges.length} 项`
                     : ""}
                 </span>
-                ）：续刻时同名文件夹会自动合并，同名文件自动加 <span className="font-mono">-2</span> 后缀避让，不覆盖原有数据
+                ）：续刻时将自动合并子目录，保留原盘已有子文件并写入新增子项
+              </div>
+            )}
+
+            {overlappingExistingInfo.fileConflicts.length > 0 && (
+              <div
+                className={cn(
+                  "rounded-lg border px-3 py-2 text-[12px]",
+                  burnState.conflictPolicy === "fail"
+                    ? "border-[color-mix(in_srgb,var(--danger)_35%,var(--border))] bg-[var(--danger-hover)] text-[var(--danger)]"
+                    : burnState.conflictPolicy === "overwrite"
+                      ? "border-[color-mix(in_srgb,var(--warning)_38%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_8%,var(--surface))] text-[var(--warning)]"
+                      : "border-[var(--border)] bg-[var(--surface-hover)]/55 text-[var(--muted-foreground)]",
+                )}
+              >
+                光盘中已存在同名文件（
+                <span className="font-mono font-medium">
+                  {overlappingExistingInfo.fileConflicts.slice(0, 3).join("、")}
+                  {overlappingExistingInfo.fileConflicts.length > 3
+                    ? ` 等 ${overlappingExistingInfo.fileConflicts.length} 项`
+                    : ""}
+                </span>
+                ）：
+                {burnState.conflictPolicy === "rename" && (
+                  <>
+                    当前按「自动改名并存」将新文件存为 <span className="font-mono">-2</span> 后缀，新旧两个版本均保留可见（可在下方「同名文件」切换策略）
+                  </>
+                )}
+                {burnState.conflictPolicy === "skip" &&
+                  "当前按「跳过同名」将保留光盘原有文件、跳过同名项（可在下方「同名文件」切换策略）"}
+                {burnState.conflictPolicy === "overwrite" &&
+                  "当前按「覆盖目录入口」将在新区段指向新文件；注意光盘不支持原地修改，被替换的旧版物理扇区仍会继续占用盘面空间"}
+                {burnState.conflictPolicy === "fail" &&
+                  "当前已选「遇同名报错」，请先移除同名文件，或在下方「同名文件」切换为改名并存 / 跳过 / 覆盖"}
               </div>
             )}
 
@@ -883,14 +1068,28 @@ export function BurnPage() {
                   Math.max(0, 100 - usedPct),
                   (totalBytes / discTotalBytes) * 100,
                 );
+                const visibleBytes = isNumber(discSummary.visibleFilesBytes)
+                  ? discSummary.visibleFilesBytes
+                  : null;
+                const sessionOverheadBytes =
+                  !willEraseExisting &&
+                  isNumber(visibleBytes) &&
+                  activeUsedBytes > visibleBytes
+                    ? activeUsedBytes - visibleBytes
+                    : null;
                 return (
-                  <div className="space-y-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/35 px-3 py-2">
+                  <div className="space-y-2 rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/35 px-3 py-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--muted-foreground)]">
                       <span className="font-mono tabular-nums">
                         {activeUsedBytes > 0 ? (
                           <>
-                            已占 <strong className="font-medium text-[var(--foreground)]">{humanSize(activeUsedBytes)}</strong>
+                            物理已占 <strong className="font-medium text-[var(--foreground)]">{humanSize(activeUsedBytes)}</strong>
                             {" / "}总容量 {humanSize(discTotalBytes)}
+                            {isNumber(visibleBytes) && visibleBytes > 0 && isNumber(sessionOverheadBytes) && sessionOverheadBytes > 0 && (
+                              <span className="text-[var(--muted-foreground)]">
+                                {" "}（可见文件 {humanSize(visibleBytes)} + 区段导轨/历史旧扇区 {humanSize(sessionOverheadBytes)}）
+                              </span>
+                            )}
                           </>
                         ) : (
                           <>
@@ -908,13 +1107,13 @@ export function BurnPage() {
                                 : "text-[var(--primary)]",
                             )}
                           >
-                            待刻 {humanSize(totalBytes)}
+                            本次待刻 {humanSize(totalBytes)}
                           </span>
                         )}
                         {!isNull(effectiveAvailableBytes) && (
                           <span>
                             {effectiveAvailableBytes > 0
-                              ? `可用 ${humanSize(effectiveAvailableBytes)}`
+                              ? `剩余可写 ${humanSize(effectiveAvailableBytes)}`
                               : "无剩余空间"}
                           </span>
                         )}
@@ -937,6 +1136,14 @@ export function BurnPage() {
                         />
                       )}
                     </div>
+                    {discHasExistingContent && !willEraseExisting && (
+                      <div className="flex items-start gap-1.5 pt-0.5 text-[11px] leading-relaxed text-[var(--muted-foreground)]">
+                        <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 opacity-75" aria-hidden="true" />
+                        <span>
+                          光盘按区段单向烧录，已烧录扇区不可删除或原地修改（即使覆盖或隐藏旧文件，旧扇区仍永久占用空间）；每次分批追加另需约 13～22 MB 区段导入/导出轨开销。仅可擦写光盘（RW/RE）勾选「先擦空再烧」整盘擦除后才能真正回收空间。
+                        </span>
+                      </div>
+                    )}
                   </div>
                 );
               })()}
@@ -967,24 +1174,55 @@ export function BurnPage() {
         </FieldRow>
 
         <FieldRow
-          label="写入模式"
+          label={appendingExistingDisc ? "追加后状态" : "封盘策略"}
           hint={
             burnState.writeMode === "multi"
-              ? isMacHost
-                ? "刻完不封盘（可在 Windows 端继续追加写入）"
-                : "之后仍可继续追加写入"
-              : "刻完封盘，老播放机和车机兼容最好"
+              ? appendingExistingDisc
+                ? "本次追加写入后保持开放，后续仍可继续追加新文件"
+                : isMacHost
+                  ? "刻完不封盘（可在 Windows / Linux 端继续追加写入）"
+                  : "刻完不封盘，后续仍可继续追加新文件"
+              : appendingExistingDisc
+                ? "本次追加完成后立即封盘定稿，此后不可再追加，跨电脑与老光驱兼容性最好"
+                : "刻完立即封盘定稿，此后不可再追加，老播放机和车机兼容最好"
           }
         >
           <SegmentedControl<BurnWriteMode>
             value={burnState.writeMode}
             onChange={(writeMode) => setBurnState((prev) => ({ ...prev, writeMode }))}
-            options={[
-              { value: "multi", label: "可追加" },
-              { value: "mastered", label: "一次性烧录" },
-            ]}
+            options={
+              appendingExistingDisc
+                ? [
+                    { value: "multi", label: "继续可追加（不封盘）" },
+                    { value: "mastered", label: "追加后封盘" },
+                  ]
+                : [
+                    { value: "multi", label: "刻后不封盘（可追加）" },
+                    { value: "mastered", label: "刻完即封盘" },
+                  ]
+            }
           />
         </FieldRow>
+
+        {appendingExistingDisc && (
+          <FieldRow
+            label="同名文件"
+            hint={conflictPolicyHint(burnState.conflictPolicy)}
+          >
+            <SegmentedControl<BurnConflictPolicy>
+              value={burnState.conflictPolicy}
+              onChange={(conflictPolicy) =>
+                setBurnState((prev) => ({ ...prev, conflictPolicy }))
+              }
+              options={[
+                { value: "rename", label: "自动改名并存" },
+                { value: "skip", label: "跳过同名" },
+                { value: "overwrite", label: "覆盖目录入口" },
+                { value: "fail", label: "遇同名报错" },
+              ]}
+            />
+          </FieldRow>
+        )}
 
         <FieldRow label="刻录速度" hint="速度过快可能引发兼容问题">
           <div className="flex items-center gap-4 pt-0.5">

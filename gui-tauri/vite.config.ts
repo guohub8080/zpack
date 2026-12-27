@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, normalizePath, type Alias, type Plugin } from "vite";
-import { isNotNil, isNull, isString } from "es-toolkit/predicate";
+import { isNotNil, isNull, isString, isUndefined } from "es-toolkit/predicate";
 import { defaultTo } from "es-toolkit/compat";
 
 const currentDir = fs.realpathSync.native(path.dirname(fileURLToPath(import.meta.url)));
@@ -226,14 +226,14 @@ function findBalancedFunctionCall(
   return null;
 }
 
-/** 将 `:where(A, B)` / `:is(A, B)` 降级展开为标准 CSS3 逗号选择器（兼容 Chrome < 88） */
+/** 将 `:where(A, B)` / `:is(A, B)` 降级展开为标准 CSS3 选择器（兼容 Chrome < 88，严格遵守 `:not(...)` 德摩根律） */
 function lowerWhereAndIsSelectors(selectorList: string): string {
   let queue = splitTopLevelCommas(selectorList);
   for (let pass = 0; pass < MAX_PSEUDO_EXPAND_PASSES; pass += 1) {
     let changed = false;
     const expanded: string[] = [];
     for (const current of queue) {
-      const match = findBalancedFunctionCall(current, [":where(", ":is("]);
+      const match = findBalancedFunctionCall(current, [":where(", ":is(", ":-webkit-any("]);
       if (isNull(match)) {
         expanded.push(current);
         continue;
@@ -242,8 +242,32 @@ function lowerWhereAndIsSelectors(selectorList: string): string {
       const prefix = current.slice(0, match.start);
       const suffix = current.slice(match.end);
       const alternatives = splitTopLevelCommas(match.inner);
+      const trimmedPrefix = prefix.trimEnd();
+      const trimmedSuffix = suffix.trimStart();
+
+      // `:not(:where(A, B))` 不能拆成逗号或（那会恒真），必须按德摩根律转为合取
+      if (trimmedPrefix.endsWith(":not(") && trimmedSuffix.startsWith(")")) {
+        const beforeNot = trimmedPrefix.slice(0, -5);
+        const afterNot = trimmedSuffix.slice(1);
+        const isNotDarkVariant =
+          alternatives.length === 2 &&
+          alternatives.includes(".dark") &&
+          alternatives.includes(".dark *");
+        if (isNotDarkVariant) {
+          if (beforeNot.startsWith("html") || beforeNot.startsWith(":root")) {
+            expanded.push(`${beforeNot}:not(.dark)${afterNot}`.trim());
+          } else {
+            expanded.push(`html:not(.dark) ${beforeNot}${afterNot}`.trim());
+          }
+        } else {
+          const chainedNots = alternatives.map((alt) => `:not(${alt})`).join("");
+          expanded.push(`${beforeNot}${chainedNots}${afterNot}`.trim());
+        }
+        continue;
+      }
+
       for (const alt of alternatives) {
-        if (alt.endsWith(" *") && prefix.trim().length > 0 && !prefix.trimEnd().endsWith(":not(")) {
+        if (alt.endsWith(" *") && prefix.trim().length > 0) {
           const ancestorPrefix = alt.slice(0, -2).trim();
           expanded.push(`${ancestorPrefix} ${prefix.trim()}${suffix}`.trim());
         } else {
@@ -442,19 +466,43 @@ function replaceAllColorMix(rawValue: string, tokens: Map<string, string>): stri
   return replacedAny ? cursor : null;
 }
 
+/** 判断单个选择器分支是否已限定在 `.dark` 主题下（兼容 `.dark .foo`、`html.dark` 以及展开后的 `.dark\:foo.dark`） */
+function hasUnescapedDarkClass(rawSelectorPart: string): boolean {
+  const withoutNotDark = rawSelectorPart.replace(/:not\(\s*\.dark\s*\)/g, "");
+  let searchAt = 0;
+  while (searchAt < withoutNotDark.length) {
+    const pos = withoutNotDark.indexOf(".dark", searchAt);
+    if (pos < 0) {
+      return false;
+    }
+    let slashCount = 0;
+    for (let back = pos - 1; back >= 0 && withoutNotDark[back] === "\\"; back -= 1) {
+      slashCount += 1;
+    }
+    const nextChar = withoutNotDark[pos + 5];
+    const boundaryOk =
+      isUndefined(nextChar) || (nextChar !== "\\" && !/[A-Za-z0-9_-]/.test(nextChar));
+    if (slashCount % 2 === 0 && boundaryOk) {
+      return true;
+    }
+    searchAt = pos + 5;
+  }
+  return false;
+}
+
 function isDarkScopedSelector(selectorList: string): boolean {
   const parts = splitTopLevelCommas(selectorList);
-  return parts.length > 0 && parts.every((part) => /(?:^|\s)\.dark(?:[\s.:>+~[\]]|$)/.test(part));
+  return parts.length > 0 && parts.every((part) => hasUnescapedDarkClass(part));
 }
 
 function scopeSelectorUnderDark(selectorList: string): string {
   return splitTopLevelCommas(selectorList)
     .map((part) => {
+      if (hasUnescapedDarkClass(part)) {
+        return part;
+      }
       if (part.startsWith(":root") || part.startsWith("html")) {
         return part.replace(/^(:root|html)/, "$1.dark");
-      }
-      if (part.startsWith("::")) {
-        return `.dark ${part}`;
       }
       return `.dark ${part}`;
     })
@@ -539,7 +587,11 @@ function lowerCssForLegacyChromium(rawCssBytes: Uint8Array, fileName: string): s
   const deferredDarkRules: Array<{ anchor: PostcssRuleNode; selector: string; decls: Array<{ prop: string; value: string }> }> = [];
 
   astRoot.walkRules((rule) => {
-    if (rule.selector.includes(":where(") || rule.selector.includes(":is(")) {
+    if (
+      rule.selector.includes(":where(") ||
+      rule.selector.includes(":is(") ||
+      rule.selector.includes(":-webkit-any(")
+    ) {
       rule.selector = lowerWhereAndIsSelectors(rule.selector);
     }
 

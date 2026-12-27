@@ -441,6 +441,7 @@ export interface DiscExistingEntry {
   name: string;
   isDir: boolean;
   size: number | null;
+  children?: DiscExistingEntry[];
 }
 
 export interface DiscExistingSummary {
@@ -449,9 +450,13 @@ export interface DiscExistingSummary {
   filesystem: string;
   entries: DiscExistingEntry[];
   totalCount: number;
+  sessionCount?: number | null;
+  visibleFilesBytes?: number | null;
 }
 
 export type BurnWriteMode = "multi" | "mastered";
+
+export type BurnConflictPolicy = "rename" | "skip" | "overwrite" | "fail";
 
 export const BURN_SPEEDS: { label: string; value: number }[] = [
   { label: "自动", value: 0 },
