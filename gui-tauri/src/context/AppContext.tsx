@@ -614,6 +614,8 @@ export interface QrDecodePageState {
   activeTab: QrPageTab;
   items: QrDecodeEntry[];
   seedText: string;
+  fileStem: string;
+  outDirOverride: string;
 }
 
 export type SubtitleTargetExt = ".srt" | ".ass" | ".vtt" | ".lrc" | ".txt";
@@ -1414,6 +1416,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     activeTab: "studio",
     items: [],
     seedText: "",
+    fileStem: "",
+    outDirOverride: "",
   });
   const qrDecodeStateRef = useRef<QrDecodePageState>(qrDecodeState);
   qrDecodeStateRef.current = qrDecodeState;

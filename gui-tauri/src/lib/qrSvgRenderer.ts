@@ -874,12 +874,15 @@ export function renderStyledQrSvg(
 }
 
 /**
- * 将同源矢量 SVG 字符串高精度光栅化为 PNG 字节数组（用于下载高清 PNG、复制剪贴板图片、批量 PNG 导出与 A4 打印 PDF）。
+ * 将同源矢量 SVG 字符串高精度渲染到离屏 Canvas（供 PNG / JPG 导出与剪贴板复制复用）。
+ * 当 `matteBackground` 非空时先铺满纯色底（JPG 无透明通道，必须先铺白底或背景色，避免透明区变黑）。
  */
-export async function rasterizeSvgToPngBytes(
+async function rasterizeSvgToBlob(
   svgMarkup: string,
   width: number,
   height: number,
+  mimeType: "image/png" | "image/jpeg",
+  options?: { matteBackground?: string; quality?: number },
 ): Promise<Uint8Array> {
   const blob = new Blob([svgMarkup], { type: "image/svg+xml;charset=utf-8" });
   const objectUrl = URL.createObjectURL(blob);
@@ -897,24 +900,57 @@ export async function rasterizeSvgToPngBytes(
     if (!ctx) {
       throw new Error("无法创建 2D 画布上下文");
     }
+    if (options?.matteBackground) {
+      ctx.fillStyle = options.matteBackground;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "high";
     ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-    const pngBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (result) => {
-          if (result) resolve(result);
-          else reject(new Error("导出 PNG 数据失败"));
-        },
-        "image/png",
-      );
+    const outBlob = await new Promise<Blob>((resolve, reject) => {
+      const handleBlob = (result: Blob | null) => {
+        if (result) resolve(result);
+        else reject(new Error(mimeType === "image/jpeg" ? "导出 JPG 数据失败" : "导出 PNG 数据失败"));
+      };
+      if (mimeType === "image/jpeg") {
+        canvas.toBlob(handleBlob, mimeType, defaultTo(options?.quality, 0.94));
+      } else {
+        canvas.toBlob(handleBlob, mimeType);
+      }
     });
-    const buffer = await pngBlob.arrayBuffer();
+    const buffer = await outBlob.arrayBuffer();
     return new Uint8Array(buffer);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }
+}
+
+/**
+ * 将同源矢量 SVG 字符串高精度光栅化为 PNG 字节数组（用于下载高清 PNG、复制剪贴板图片、批量 PNG 导出与 A4 打印 PDF）。
+ */
+export async function rasterizeSvgToPngBytes(
+  svgMarkup: string,
+  width: number,
+  height: number,
+): Promise<Uint8Array> {
+  return rasterizeSvgToBlob(svgMarkup, width, height, "image/png");
+}
+
+/**
+ * 将同源矢量 SVG 字符串高精度光栅化为 JPG 字节数组（自动铺底色避免透明通道发黑）。
+ */
+export async function rasterizeSvgToJpegBytes(
+  svgMarkup: string,
+  width: number,
+  height: number,
+  matteBackground = "#FFFFFF",
+  quality = 0.94,
+): Promise<Uint8Array> {
+  return rasterizeSvgToBlob(svgMarkup, width, height, "image/jpeg", {
+    matteBackground: matteBackground || "#FFFFFF",
+    quality,
+  });
 }
 
 /** 将 PNG 二进制写入系统剪贴板 */

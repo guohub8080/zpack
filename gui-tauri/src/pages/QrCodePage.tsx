@@ -3,8 +3,7 @@ import {
   Check,
   Copy,
   Download,
-  FileCode2,
-  FileText,
+  FolderInput,
   Loader2,
   QrCode,
   Sheet,
@@ -17,9 +16,12 @@ import { Button } from "@/components/ui/Button";
 import { SurfaceCard } from "@/components/ui/Card";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { Select } from "@/components/ui/Select";
+import { OpenSettingRow, OutputDirField } from "@/components/ui/SettingRow";
 import { useApp, type QrPageTab } from "@/context/AppContext";
 import {
+  computeNewImageOutput,
   exportQrSheetPdf,
+  pickFiles,
   pickSaveFile,
   resolveDesktopDir,
   revealPathInExplorer,
@@ -42,11 +44,28 @@ import {
 } from "@/lib/qrSpec";
 import {
   copyPngBytesToClipboard,
+  rasterizeSvgToJpegBytes,
   rasterizeSvgToPngBytes,
   renderStyledQrSvg,
 } from "@/lib/qrSvgRenderer";
 import { contentAlignAtom } from "@/store/preferences";
 import { isNull } from "es-toolkit/predicate";
+
+type QrExportFormat = "png" | "jpg" | "svg" | "pdf";
+
+const EXPORT_FORMAT_OPTIONS: { value: QrExportFormat; label: string }[] = [
+  { value: "png", label: "PNG" },
+  { value: "jpg", label: "JPG" },
+  { value: "svg", label: "SVG" },
+  { value: "pdf", label: "PDF" },
+];
+
+const EXPORT_DIALOG_FILTERS: Record<QrExportFormat, { title: string; name: string; ext: string }> = {
+  png: { title: "导出高清 PNG 二维码", name: "PNG 图片", ext: "png" },
+  jpg: { title: "导出高清 JPG 二维码", name: "JPG 图片", ext: "jpg" },
+  svg: { title: "导出无损矢量 SVG 二维码", name: "SVG 矢量图", ext: "svg" },
+  pdf: { title: "导出高清 PDF 二维码卡片", name: "PDF 文档", ext: "pdf" },
+};
 
 const CHECKERBOARD_PREVIEW_STYLE: React.CSSProperties = {
   backgroundImage:
@@ -66,8 +85,8 @@ const MODE_TABS: {
 
 /**
  * 100% 离线二维码工作台（生码美化 + 批量生码 / A4 拼版打印；离线解码已合并至「图片识别」）：
- * - 「生码美化」：14 种码点 + 12 种码眼 + 纯色/4向渐变/前景图 + 背景图 + 12 款内置矢量 Logo + 8 套经典标签卡 + 我的样式收藏；
- * - 「批量生码 / A4 拼版」：多行批量生码、文件夹导出 PNG/SVG、一键排版多页 A4 打印 PDF（含裁切虚线）。
+ * - 「生码美化」：左侧固定实时预览，右侧「编码内容 + 6 组可折叠美化/编码参数 + 底部统一导出区（PNG/JPG/SVG/PDF + 默认桌面/自选输出位置）」；
+ * - 「批量生码 / A4 拼版」：多行输入、实时网格预览与底部统一输出位置导出（PNG/JPG/SVG 批量图 + A4 拼版打印 PDF）。
  */
 export function QrCodePage() {
   const { qrDecodeState, setQrDecodeState, pushToast } = useApp();
@@ -81,13 +100,27 @@ export function QrCodePage() {
   const [matrixError, setMatrixError] = useState("");
   const [encoding, setEncoding] = useState(false);
 
+  const [exportFormat, setExportFormat] = useState<QrExportFormat>("png");
   const [exportWidthPreset, setExportWidthPreset] = useState("1024");
   const [customWidthInput, setCustomWidthInput] = useState("1200");
-  const [exportBusy, setExportBusy] = useState<"" | "png" | "svg" | "pdf" | "copy">("");
+  const [desktopDir, setDesktopDir] = useState("");
+  const [exportBusy, setExportBusy] = useState<"" | "export" | "save-as" | "copy">("");
   const [copiedImage, setCopiedImage] = useState(false);
   const copyResetRef = useRef<number | null>(null);
 
   const payload = useMemo(() => buildQrPayload(draft), [draft]);
+
+  useEffect(() => {
+    let active = true;
+    void resolveDesktopDir().then((dir) => {
+      if (active && dir) {
+        setDesktopDir(dir);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // 接收来自「图片识别 → 美化重制」的解码内容并自动填入输入框
   useEffect(() => {
@@ -205,22 +238,24 @@ export function QrCodePage() {
 
   const handleResetStyle = useCallback(() => {
     setStyle(DEFAULT_QR_STYLE);
-    pushToast("info", "已恢复默认纯黑无框样式");
+    pushToast("info", "已恢复默认纯黑直角样式");
   }, [pushToast]);
 
-  const handleExportPng = async () => {
-    if (!matrix) return;
-    const desktop = await resolveDesktopDir();
-    const defaultPath = desktop ? join(desktop, "qrcode.png") : "qrcode.png";
-    const savePath = await pickSaveFile({
-      title: "导出高清 PNG 二维码",
-      defaultPath,
-      filters: [{ name: "PNG 图片", extensions: ["png"] }],
-    });
-    if (!savePath) return;
+  const handlePickOutDir = async () => {
+    const picked = await pickFiles({ title: "选择输出位置", multiple: false, directory: true });
+    if (picked.length > 0) {
+      setQrDecodeState((prev) => ({ ...prev, outDirOverride: picked[0] }));
+    }
+  };
 
-    setExportBusy("png");
-    try {
+  const finalFileStem = qrDecodeState.fileStem.trim() || "qrcode";
+  const finalFileName = `${finalFileStem}.${exportFormat}`;
+  const jpgMatteColor =
+    style.bgMode === "solid" && style.bgColor ? style.bgColor : "#FFFFFF";
+
+  const writeExportToPath = async (targetPath: string, format: QrExportFormat) => {
+    if (!matrix) return;
+    if (format === "png") {
       const rendered = renderStyledQrSvg(matrix, style, {
         exportWidthPx: effectiveExportWidth,
         idPrefix: "zqr-exp-png",
@@ -230,77 +265,95 @@ export function QrCodePage() {
         rendered.width,
         rendered.height,
       );
-      const saved = await writeBinaryFile(savePath, pngBytes);
+      const saved = await writeBinaryFile(targetPath, pngBytes);
       pushToast("success", `已导出 ${rendered.width} × ${rendered.height} PNG`);
       void revealPathInExplorer(saved);
-    } catch (error) {
-      pushToast("error", `导出 PNG 失败：${String(error)}`);
-    } finally {
-      setExportBusy("");
+      return;
     }
-  };
-
-  const handleExportSvg = async () => {
-    if (!matrix) return;
-    const desktop = await resolveDesktopDir();
-    const defaultPath = desktop ? join(desktop, "qrcode.svg") : "qrcode.svg";
-    const savePath = await pickSaveFile({
-      title: "导出无损矢量 SVG 二维码",
-      defaultPath,
-      filters: [{ name: "SVG 矢量图", extensions: ["svg"] }],
-    });
-    if (!savePath) return;
-
-    setExportBusy("svg");
-    try {
+    if (format === "jpg") {
+      const rendered = renderStyledQrSvg(matrix, style, {
+        exportWidthPx: effectiveExportWidth,
+        idPrefix: "zqr-exp-jpg",
+      });
+      const jpgBytes = await rasterizeSvgToJpegBytes(
+        rendered.svg,
+        rendered.width,
+        rendered.height,
+        jpgMatteColor,
+      );
+      const saved = await writeBinaryFile(targetPath, jpgBytes);
+      pushToast("success", `已导出 ${rendered.width} × ${rendered.height} JPG`);
+      void revealPathInExplorer(saved);
+      return;
+    }
+    if (format === "svg") {
       const rendered = renderStyledQrSvg(matrix, style, {
         exportWidthPx: effectiveExportWidth,
         idPrefix: "zqr-exp-svg",
       });
-      const saved = await writeTextFile(savePath, rendered.svg);
+      const saved = await writeTextFile(targetPath, rendered.svg);
       pushToast("success", "已导出无损矢量 SVG");
       void revealPathInExplorer(saved);
+      return;
+    }
+    const rendered = renderStyledQrSvg(matrix, style, {
+      exportWidthPx: Math.max(1200, effectiveExportWidth),
+      idPrefix: "zqr-exp-pdf",
+    });
+    const pngBytes = await rasterizeSvgToPngBytes(
+      rendered.svg,
+      rendered.width,
+      rendered.height,
+    );
+    const saved = await exportQrSheetPdf({
+      pngPages: [pngBytes],
+      outputPdf: targetPath,
+      cols: 1,
+      rows: 1,
+      cutLines: false,
+      fitPage: true,
+    });
+    pushToast("success", "已导出高清 PDF 卡片");
+    void revealPathInExplorer(saved);
+  };
+
+  const handleDirectExport = async () => {
+    if (!matrix) return;
+    setExportBusy("export");
+    try {
+      const targetPath = await computeNewImageOutput(
+        finalFileName,
+        qrDecodeState.outDirOverride,
+      );
+      if (!targetPath) {
+        pushToast("error", "无法推导输出路径，请手动选择输出位置");
+        return;
+      }
+      await writeExportToPath(targetPath, exportFormat);
     } catch (error) {
-      pushToast("error", `导出 SVG 失败：${String(error)}`);
+      pushToast("error", `导出 ${exportFormat.toUpperCase()} 失败：${String(error)}`);
     } finally {
       setExportBusy("");
     }
   };
 
-  const handleExportPdf = async () => {
+  const handleSaveAsExport = async () => {
     if (!matrix) return;
-    const desktop = await resolveDesktopDir();
-    const defaultPath = desktop ? join(desktop, "qrcode.pdf") : "qrcode.pdf";
+    const spec = EXPORT_DIALOG_FILTERS[exportFormat];
+    const baseDir = qrDecodeState.outDirOverride.trim() || desktopDir;
+    const defaultPath = baseDir ? join(baseDir, finalFileName) : finalFileName;
     const savePath = await pickSaveFile({
-      title: "导出高清 PDF 二维码卡片",
+      title: spec.title,
       defaultPath,
-      filters: [{ name: "PDF 文档", extensions: ["pdf"] }],
+      filters: [{ name: spec.name, extensions: [spec.ext] }],
     });
     if (!savePath) return;
 
-    setExportBusy("pdf");
+    setExportBusy("save-as");
     try {
-      const rendered = renderStyledQrSvg(matrix, style, {
-        exportWidthPx: Math.max(1200, effectiveExportWidth),
-        idPrefix: "zqr-exp-pdf",
-      });
-      const pngBytes = await rasterizeSvgToPngBytes(
-        rendered.svg,
-        rendered.width,
-        rendered.height,
-      );
-      const saved = await exportQrSheetPdf({
-        pngPages: [pngBytes],
-        outputPdf: savePath,
-        cols: 1,
-        rows: 1,
-        cutLines: false,
-        fitPage: true,
-      });
-      pushToast("success", "已导出高清 PDF 卡片");
-      void revealPathInExplorer(saved);
+      await writeExportToPath(savePath, exportFormat);
     } catch (error) {
-      pushToast("error", `导出 PDF 失败：${String(error)}`);
+      pushToast("error", `导出 ${exportFormat.toUpperCase()} 失败：${String(error)}`);
     } finally {
       setExportBusy("");
     }
@@ -340,6 +393,10 @@ export function QrCodePage() {
     setQrDecodeState((prev) => ({ ...prev, activeTab: nextTab }));
   };
 
+  const jpgTransparentHint =
+    exportFormat === "jpg" &&
+    (style.bgMode === "transparent" || style.bgCornerRadius > 0 || style.framePreset !== "none");
+
   return (
     <div
       className={cn(
@@ -368,15 +425,15 @@ export function QrCodePage() {
         />
       </div>
 
-      {/* 模式 1：单码实时美化工作室 */}
+      {/* 模式 1：单码实时美化工作室（左预览 + 右参数与底部导出） */}
       {activeTab === "studio" && (
         <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-12">
-          {/* 左侧固定预览与导出操作区 */}
-          <div className="space-y-3 lg:sticky lg:top-0 lg:col-span-5">
+          {/* 左侧固定纯预览卡 */}
+          <div className="lg:sticky lg:top-0 lg:col-span-5">
             <SurfaceCard className="overflow-hidden p-4">
               <div
                 style={style.bgMode === "transparent" ? CHECKERBOARD_PREVIEW_STYLE : undefined}
-                className="flex min-h-[290px] items-center justify-center overflow-hidden rounded-xl border border-[var(--border)]/70 bg-[var(--bg)]/65 p-4"
+                className="flex min-h-[300px] items-center justify-center overflow-hidden rounded-xl border border-[var(--border)]/70 bg-[var(--bg)]/65 p-4"
               >
                 {previewRendered ? (
                   <div
@@ -397,7 +454,7 @@ export function QrCodePage() {
                 )}
               </div>
 
-              <div className="mt-2.5 flex items-center justify-between gap-2 text-[12px] tabular-nums">
+              <div className="mt-3 flex items-center justify-between gap-2 text-[12px] tabular-nums">
                 {matrixError ? (
                   <span className="text-[var(--danger)]">{matrixError}</span>
                 ) : matrix ? (
@@ -407,56 +464,155 @@ export function QrCodePage() {
                 ) : (
                   <span className="text-[var(--muted-foreground)]">就绪</span>
                 )}
-                {encoding && (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--muted-foreground)]" />
-                )}
-              </div>
-            </SurfaceCard>
-
-            {/* 导出规格与按钮区 */}
-            <SurfaceCard className="divide-y divide-[var(--border)]">
-              <div className="flex items-center justify-between gap-3 py-2.5 pl-4 pr-2.5">
-                <span className="text-[13px] text-[var(--foreground)]">导出宽度</span>
-                <div className="flex items-center gap-2">
-                  {exportWidthPreset === "custom" && (
-                    <input
-                      type="number"
-                      min={128}
-                      max={4096}
-                      step={64}
-                      value={customWidthInput}
-                      onChange={(event) => setCustomWidthInput(event.target.value)}
-                      aria-label="自定义导出像素宽度"
-                      className="h-8.5 w-[84px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-right font-mono text-[12.5px] tabular-nums text-[var(--foreground)] focus:border-[var(--primary)] focus:outline-none"
-                    />
+                <div className="flex items-center gap-1.5">
+                  {encoding && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--muted-foreground)]" />
                   )}
-                  <Select
-                    value={exportWidthPreset}
-                    onChange={setExportWidthPreset}
-                    align="end"
-                    className="w-[144px]"
-                    options={[
-                      { value: "512", label: "512 px" },
-                      { value: "1024", label: "1024 px" },
-                      { value: "2048", label: "2048 px" },
-                      { value: "custom", label: "自定义像素" },
-                    ]}
-                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    disabled={!matrix || Boolean(exportBusy)}
+                    onClick={() => void handleCopyPng()}
+                  >
+                    {exportBusy === "copy" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : copiedImage ? (
+                      <Check className="h-3.5 w-3.5 text-emerald-600" />
+                    ) : (
+                      <Copy className="h-3.5 w-3.5" />
+                    )}
+                    {copiedImage ? "已复制" : "复制图片"}
+                  </Button>
                 </div>
               </div>
+            </SurfaceCard>
+          </div>
 
-              <div className="grid grid-cols-2 gap-2 p-3">
+          {/* 右侧：编码内容 → 可折叠外观参数 → 最底部统一导出区 */}
+          <div className="flex min-w-0 flex-col gap-4 lg:col-span-7">
+            <QrStyleInspector
+              draft={draft}
+              onChangeDraft={setDraft}
+              style={style}
+              onChangeStyle={setStyle}
+              onResetStyle={handleResetStyle}
+              savedStyles={savedStyles}
+              onSaveCurrentStyle={handleSaveCurrentStyle}
+              onDeleteSavedStyle={handleDeleteSavedStyle}
+              onNotify={pushToast}
+            />
+
+            {/* 最底部导出设置与执行区（与全站新建图片 / 压缩等页面统一） */}
+            <SurfaceCard className="p-4">
+              <div className="mb-2 text-[13px] font-medium text-[var(--foreground)]">
+                导出设置
+              </div>
+
+              <div className="space-y-1">
+                <OpenSettingRow label="导出格式" alignTop={jpgTransparentHint}>
+                  <div>
+                    <SegmentedControl<QrExportFormat>
+                      ariaLabel="导出格式"
+                      value={exportFormat}
+                      options={EXPORT_FORMAT_OPTIONS}
+                      onChange={setExportFormat}
+                    />
+                    {jpgTransparentHint && (
+                      <p className="mt-1.5 text-[11.5px] text-[var(--muted-foreground)]">
+                        JPG 不支持透明背景，导出时自动衬底纯色（{jpgMatteColor.toUpperCase()}）
+                      </p>
+                    )}
+                  </div>
+                </OpenSettingRow>
+
+                <OpenSettingRow label="导出宽度">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Select
+                      value={exportWidthPreset}
+                      onChange={setExportWidthPreset}
+                      align="start"
+                      className="w-[156px]"
+                      options={[
+                        { value: "512", label: "512 px" },
+                        { value: "1024", label: "1024 px" },
+                        { value: "2048", label: "2048 px" },
+                        { value: "custom", label: "自定义像素" },
+                      ]}
+                    />
+                    {exportWidthPreset === "custom" && (
+                      <input
+                        type="number"
+                        min={128}
+                        max={4096}
+                        step={64}
+                        value={customWidthInput}
+                        onChange={(event) => setCustomWidthInput(event.target.value)}
+                        aria-label="自定义导出像素宽度"
+                        className="h-8.5 w-[96px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-right font-mono text-[12.5px] tabular-nums text-[var(--foreground)] focus:border-[var(--primary)] focus:outline-none"
+                      />
+                    )}
+                  </div>
+                </OpenSettingRow>
+
+                <OpenSettingRow label="文件名" hint="留空默认「qrcode」">
+                  <div className="flex w-full max-w-[300px] items-center overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--surface)] focus-within:border-[var(--primary)]">
+                    <input
+                      type="text"
+                      value={qrDecodeState.fileStem}
+                      onChange={(event) =>
+                        setQrDecodeState((prev) => ({
+                          ...prev,
+                          fileStem: event.target.value.replace(/[\r\n]/g, ""),
+                        }))
+                      }
+                      placeholder="qrcode"
+                      aria-label="导出文件名"
+                      className="h-8.5 min-w-0 flex-1 bg-transparent px-3 text-[12.5px] text-[var(--foreground)] placeholder:text-[var(--muted-foreground)] focus:outline-none"
+                    />
+                    <span className="flex h-8.5 shrink-0 items-center border-l border-[var(--border)] bg-[var(--bg)]/60 px-2.5 font-mono text-[12px] text-[var(--muted-foreground)]">
+                      .{exportFormat}
+                    </span>
+                  </div>
+                </OpenSettingRow>
+
+                <OpenSettingRow label="输出位置" hint="默认桌面" alignTop>
+                  <OutputDirField
+                    value={qrDecodeState.outDirOverride}
+                    onChange={(outDirOverride) =>
+                      setQrDecodeState((prev) => ({ ...prev, outDirOverride }))
+                    }
+                    onPickDir={handlePickOutDir}
+                    defaultDir={desktopDir}
+                    placeholder="保存到桌面"
+                  />
+                </OpenSettingRow>
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-center gap-2.5 border-t border-[var(--border)]/80 pt-3.5">
                 <Button
                   variant="primary"
+                  size="lg"
                   disabled={!matrix || Boolean(exportBusy)}
-                  onClick={() => void handleExportPng()}
+                  onClick={() => void handleDirectExport()}
                 >
-                  {exportBusy === "png" ? (
+                  {exportBusy === "export" ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Download className="h-4 w-4" />
+                  )}
+                  导出 {exportFormat.toUpperCase()}
+                </Button>
+                <Button
+                  variant="outline"
+                  disabled={!matrix || Boolean(exportBusy)}
+                  onClick={() => void handleSaveAsExport()}
+                >
+                  {exportBusy === "save-as" ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
-                    <Download className="h-3.5 w-3.5" />
+                    <FolderInput className="h-3.5 w-3.5" />
                   )}
-                  导出 PNG
+                  另存为…
                 </Button>
                 <Button
                   variant="outline"
@@ -472,47 +628,8 @@ export function QrCodePage() {
                   )}
                   {copiedImage ? "已复制图片" : "复制图片"}
                 </Button>
-                <Button
-                  variant="outline"
-                  disabled={!matrix || Boolean(exportBusy)}
-                  onClick={() => void handleExportSvg()}
-                >
-                  {exportBusy === "svg" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <FileCode2 className="h-3.5 w-3.5" />
-                  )}
-                  导出矢量 SVG
-                </Button>
-                <Button
-                  variant="outline"
-                  disabled={!matrix || Boolean(exportBusy)}
-                  onClick={() => void handleExportPdf()}
-                >
-                  {exportBusy === "pdf" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <FileText className="h-3.5 w-3.5" />
-                  )}
-                  导出 PDF
-                </Button>
               </div>
             </SurfaceCard>
-          </div>
-
-          {/* 右侧美化参数检视器 */}
-          <div className="min-w-0 lg:col-span-7">
-            <QrStyleInspector
-              draft={draft}
-              onChangeDraft={setDraft}
-              style={style}
-              onChangeStyle={setStyle}
-              onResetStyle={handleResetStyle}
-              savedStyles={savedStyles}
-              onSaveCurrentStyle={handleSaveCurrentStyle}
-              onDeleteSavedStyle={handleDeleteSavedStyle}
-              onNotify={pushToast}
-            />
           </div>
         </div>
       )}
@@ -520,7 +637,16 @@ export function QrCodePage() {
       {/* 模式 2：批量生码与 A4 拼版打印 PDF */}
       {activeTab === "batch" && (
         <div>
-          <QrBatchStudio style={style} onNotify={pushToast} />
+          <QrBatchStudio
+            style={style}
+            outDirOverride={qrDecodeState.outDirOverride}
+            desktopDir={desktopDir}
+            onChangeOutDir={(outDirOverride) =>
+              setQrDecodeState((prev) => ({ ...prev, outDirOverride }))
+            }
+            onPickOutDir={handlePickOutDir}
+            onNotify={pushToast}
+          />
         </div>
       )}
     </div>

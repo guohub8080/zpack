@@ -1,5 +1,6 @@
 import {
   BookmarkPlus,
+  ChevronDown,
   ClipboardPaste,
   ImagePlus,
   RotateCcw,
@@ -7,7 +8,7 @@ import {
   X,
 } from "lucide-react";
 import { extname } from "pathe";
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/Button";
 import { SurfaceCard } from "@/components/ui/Card";
 import { ColorPicker } from "@/components/ui/ColorPicker";
@@ -45,6 +46,7 @@ import {
   renderDataModulesMarkup,
   renderEyeMarkup,
 } from "@/lib/qrSvgRenderer";
+import { defaultTo } from "es-toolkit/compat";
 import { isNull } from "es-toolkit/predicate";
 
 const CONTENT_MODE_OPTIONS: { value: QrContentMode; label: string }[] = [
@@ -133,6 +135,59 @@ function EyeShapeThumb({ shape }: { shape: QrEyeShape }) {
   );
 }
 
+/** 与压缩页「高级设置」一致的克制折叠卡：收起时一行显示标题与当前摘要，展开后呈现分组控件 */
+function CollapsibleStyleCard({
+  title,
+  summary,
+  open,
+  onToggle,
+  children,
+}: {
+  title: string;
+  summary: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={cn(
+        "overflow-hidden rounded-[10px] border border-[var(--border)] transition-colors duration-150",
+        open ? "bg-[var(--surface)]" : "bg-[var(--surface)]/55",
+      )}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        className="flex w-full cursor-pointer items-center gap-2.5 px-4 py-2.5 text-left transition-colors duration-120 hover:bg-[var(--surface-hover)]/80"
+      >
+        <span className="shrink-0 text-[13px] font-medium text-[var(--foreground)]">{title}</span>
+        {!open && summary && (
+          <span className="min-w-0 flex-1 truncate text-right text-[12px] text-[var(--muted-foreground)]">
+            {summary}
+          </span>
+        )}
+        {open && <span className="flex-1" />}
+        <ChevronDown
+          className={cn(
+            "h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)] transition-transform duration-150",
+            open && "rotate-180",
+          )}
+        />
+      </button>
+
+      {open && (
+        <div className="divide-y divide-[var(--border)]/80 border-t border-[var(--border)]">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type InspectorSectionKey = "template" | "shape" | "color" | "logo" | "frame" | "spec";
+
 interface QrStyleInspectorProps {
   draft: QrContentDraft;
   onChangeDraft: (updater: (prev: QrContentDraft) => QrContentDraft) => void;
@@ -146,8 +201,10 @@ interface QrStyleInspectorProps {
 }
 
 /**
- * 纵向堆叠的二维码参数配置面板（与全站图片/视频工作台保持一致的 `<SurfaceCard>` 分组行节奏，
- * 不使用横向小页签遮挡选项，配合左侧固定预览实时联动）。
+ * 二维码内容与可折叠外观参数面板：
+ * - 「编码内容」常驻展开，方便即时编辑文本/网址/Wi-Fi/名片；
+ * - 模板、码点与码眼、配色与背景、中心 Logo、外框与标牌、编码规格均做成折叠卡，按需展开，
+ *   配合底部的统一导出区与左侧固定预览形成清晰的自上而下工作流。
  */
 export function QrStyleInspector({
   draft,
@@ -162,6 +219,18 @@ export function QrStyleInspector({
 }: QrStyleInspectorProps) {
   const [saveStyleName, setSaveStyleName] = useState("");
   const [pickingAsset, setPickingAsset] = useState<"" | "fg" | "bg" | "logo">("");
+  const [openSections, setOpenSections] = useState<Record<InspectorSectionKey, boolean>>({
+    template: false,
+    shape: false,
+    color: false,
+    logo: false,
+    frame: false,
+    spec: false,
+  });
+
+  const toggleSection = (section: InspectorSectionKey) => {
+    setOpenSections((prev) => ({ ...prev, [section]: !prev[section] }));
+  };
 
   const pickLocalImageAsDataUrl = async (
     kind: "fg" | "bg" | "logo",
@@ -222,9 +291,69 @@ export function QrStyleInspector({
 
   const hasActiveLogo = Boolean(style.logoDataUrl || style.logoId);
 
+  // 各折叠区收起时展示的当前摘要
+  const matchedPreset = QR_TEMPLATE_PRESETS.find(
+    (preset) =>
+      style.framePreset === preset.patch.framePreset &&
+      style.dotShape === preset.patch.dotShape,
+  );
+  const templateSummary = [
+    defaultTo(matchedPreset?.name, "自定义样式"),
+    savedStyles.length > 0 ? `${savedStyles.length} 套收藏` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const dotLabel = defaultTo(
+    QR_DOT_SHAPES.find((item) => item.id === style.dotShape)?.label,
+    "普通",
+  );
+  const eyeLabel = defaultTo(
+    QR_EYE_SHAPES.find((item) => item.id === style.eyeShape)?.label,
+    "方正",
+  );
+  const shapeSummary = `${dotLabel} · ${eyeLabel}`;
+
+  const colorLabel =
+    style.colorMode === "gradient"
+      ? "渐变"
+      : style.colorMode === "image"
+        ? "前景图"
+        : style.fgColor.toUpperCase();
+  const bgLabel =
+    style.bgMode === "transparent"
+      ? "透明底"
+      : style.bgMode === "image"
+        ? "背景图"
+        : style.bgColor.toUpperCase() === "#FFFFFF"
+          ? "白底"
+          : `底 ${style.bgColor.toUpperCase()}`;
+  const colorSummary = [
+    colorLabel,
+    bgLabel,
+    style.bgCornerRadius > 0 ? `圆角 ${style.bgCornerRadius}px` : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const logoSummary = style.logoDataUrl
+    ? "自定义图片"
+    : style.logoId
+      ? defaultTo(BUILTIN_QR_LOGOS.find((item) => item.id === style.logoId)?.label, "内置图标")
+      : "无";
+
+  const frameSummary = defaultTo(
+    QR_FRAME_OPTIONS.find((item) => item.value === style.framePreset)?.label,
+    "纯码无框",
+  );
+
+  const specSummary = `容错 ${style.ecLevel} · ${
+    isNull(style.lockedVersion) ? "自动版本" : `V${style.lockedVersion}`
+  } · 边距 ${style.margin}`;
+
   return (
-    <div className="flex min-w-0 flex-col gap-4">
-      {/* 1. 编码内容 */}
+    <div className="flex min-w-0 flex-col gap-3">
+      {/* 1. 编码内容（默认展开） */}
       <SurfaceCard className="divide-y divide-[var(--border)]/80 overflow-hidden">
         <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:gap-3">
           <span className="shrink-0 text-[13px] font-medium text-[var(--foreground)] sm:w-[76px]">
@@ -422,12 +551,17 @@ export function QrStyleInspector({
         )}
       </SurfaceCard>
 
-      {/* 2. 经典模板与我的样式 */}
-      <SurfaceCard className="divide-y divide-[var(--border)]/80 overflow-hidden">
+      {/* 2. 模板与收藏样式（可折叠） */}
+      <CollapsibleStyleCard
+        title="模板与收藏样式"
+        summary={templateSummary}
+        open={openSections.template}
+        onToggle={() => toggleSection("template")}
+      >
         <div className="p-4">
           <div className="mb-2.5 flex items-center justify-between">
-            <span className="text-[13px] font-medium text-[var(--foreground)]">
-              模板样式
+            <span className="text-[12.5px] text-[var(--muted-foreground)]">
+              一键套用预设外观
             </span>
             <Button size="sm" variant="ghost" onClick={onResetStyle}>
               <RotateCcw className="h-3.5 w-3.5" />
@@ -535,12 +669,17 @@ export function QrStyleInspector({
             </div>
           )}
         </div>
-      </SurfaceCard>
+      </CollapsibleStyleCard>
 
-      {/* 3. 码点与码眼形态 */}
-      <SurfaceCard className="divide-y divide-[var(--border)]/80 overflow-hidden">
+      {/* 3. 码点与码眼形态（可折叠） */}
+      <CollapsibleStyleCard
+        title="码点与码眼"
+        summary={shapeSummary}
+        open={openSections.shape}
+        onToggle={() => toggleSection("shape")}
+      >
         <div className="p-4">
-          <div className="mb-2.5 text-[13px] font-medium text-[var(--foreground)]">
+          <div className="mb-2.5 text-[12.5px] font-medium text-[var(--foreground)]">
             码点形状
           </div>
           <div className="grid grid-cols-5 gap-1.5 sm:grid-cols-7">
@@ -569,7 +708,7 @@ export function QrStyleInspector({
         </div>
 
         <div className="p-4">
-          <div className="mb-2.5 text-[13px] font-medium text-[var(--foreground)]">
+          <div className="mb-2.5 text-[12.5px] font-medium text-[var(--foreground)]">
             码眼形状
           </div>
           <div className="grid grid-cols-4 gap-1.5 sm:grid-cols-6">
@@ -596,10 +735,15 @@ export function QrStyleInspector({
             })}
           </div>
         </div>
-      </SurfaceCard>
+      </CollapsibleStyleCard>
 
-      {/* 4. 配色与背景 */}
-      <SurfaceCard className="divide-y divide-[var(--border)]/80 overflow-hidden">
+      {/* 4. 配色与背景（可折叠） */}
+      <CollapsibleStyleCard
+        title="配色与背景"
+        summary={colorSummary}
+        open={openSections.color}
+        onToggle={() => toggleSection("color")}
+      >
         <div className="space-y-3 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[13px] font-medium text-[var(--foreground)]">
@@ -929,14 +1073,19 @@ export function QrStyleInspector({
             {style.bgCornerRadius}px
           </span>
         </div>
-      </SurfaceCard>
+      </CollapsibleStyleCard>
 
-      {/* 5. 中心 Logo */}
-      <SurfaceCard className="divide-y divide-[var(--border)]/80 overflow-hidden">
+      {/* 5. 中心 Logo（可折叠） */}
+      <CollapsibleStyleCard
+        title="中心 Logo"
+        summary={logoSummary}
+        open={openSections.logo}
+        onToggle={() => toggleSection("logo")}
+      >
         <div className="space-y-3 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[13px] font-medium text-[var(--foreground)]">
-              中心 Logo
+            <span className="text-[12.5px] text-[var(--muted-foreground)]">
+              选内置矢量标或上传自定义图
             </span>
             <div className="flex items-center gap-1.5">
               <Button
@@ -1081,14 +1230,17 @@ export function QrStyleInspector({
             )}
           </>
         )}
-      </SurfaceCard>
+      </CollapsibleStyleCard>
 
-      {/* 6. 外框与标签文字 */}
-      <SurfaceCard className="divide-y divide-[var(--border)]/80 overflow-hidden">
+      {/* 6. 外框与标签文字（可折叠） */}
+      <CollapsibleStyleCard
+        title="外框与标牌"
+        summary={frameSummary}
+        open={openSections.frame}
+        onToggle={() => toggleSection("frame")}
+      >
         <div className="flex items-center justify-between gap-3 py-2.5 pl-4 pr-2.5">
-          <span className="text-[13px] font-medium text-[var(--foreground)]">
-            外框与标牌
-          </span>
+          <span className="text-[13px] text-[var(--foreground)]">外框模板</span>
           <Select
             value={style.framePreset}
             onChange={(val) =>
@@ -1165,10 +1317,7 @@ export function QrStyleInspector({
                     type="text"
                     value={style.frameFooter}
                     onChange={(event) =>
-                      onChangeStyle((prev) => ({
-                        ...prev,
-                        frameFooter: event.target.value,
-                      }))
+                      onChangeStyle((prev) => ({ ...prev, frameFooter: event.target.value }))
                     }
                     placeholder="微信 / 浏览器扫一扫"
                     className="h-8.5 min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 text-[13px] text-[var(--foreground)] focus:border-[var(--primary)] focus:outline-none"
@@ -1178,10 +1327,15 @@ export function QrStyleInspector({
             </div>
           </>
         )}
-      </SurfaceCard>
+      </CollapsibleStyleCard>
 
-      {/* 7. 编码规格 */}
-      <SurfaceCard className="divide-y divide-[var(--border)]/80 overflow-hidden">
+      {/* 7. 编码规格（可折叠） */}
+      <CollapsibleStyleCard
+        title="编码规格"
+        summary={specSummary}
+        open={openSections.spec}
+        onToggle={() => toggleSection("spec")}
+      >
         <div className="flex items-center justify-between gap-3 py-2.5 pl-4 pr-2.5">
           <span className="text-[13px] text-[var(--foreground)]">容错等级</span>
           <Select
@@ -1233,7 +1387,7 @@ export function QrStyleInspector({
             {style.margin} 格
           </span>
         </div>
-      </SurfaceCard>
+      </CollapsibleStyleCard>
     </div>
   );
 }
