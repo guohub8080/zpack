@@ -306,7 +306,7 @@ export function Base64Page() {
             }
             placeholder="输入待编码文本或粘贴 Base64 字符串…"
             aria-label="Base64 输入框"
-            className="w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--foreground)] placeholder:font-sans placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none"
+            className="block w-full resize-y rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 font-mono text-[12.5px] leading-relaxed text-[var(--foreground)] placeholder:font-sans placeholder:text-[var(--muted-foreground)] focus:border-[var(--primary)] focus:outline-none"
           />
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -345,7 +345,7 @@ export function Base64Page() {
           </div>
 
           {base64State.error && (
-            <div className="mt-3 rounded-xl border border-[color-mix(in_srgb,var(--danger)_40%,var(--border))] bg-[color-mix(in_srgb,var(--danger)_7%,var(--surface))] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
+            <div className="mt-3 break-words rounded-xl border border-[color-mix(in_srgb,var(--danger)_40%,var(--border))] bg-[color-mix(in_srgb,var(--danger)_7%,var(--surface))] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
               {base64State.error}
             </div>
           )}

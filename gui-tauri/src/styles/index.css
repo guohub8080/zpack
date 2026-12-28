@@ -115,6 +115,13 @@
   button:disabled {
     cursor: not-allowed;
   }
+
+  /* 规避 macOS WKWebView 在非 100% 缩放下空 textarea 占位符 scrollWidth 误放大触发横向滚动条 */
+  textarea {
+    overflow-x: hidden;
+    overflow-y: auto;
+    overflow-wrap: break-word;
+  }
 }
 
 /* 裁剪大写英文行框上下多余升/降部，使大写文字与同排 SVG 图标在像素中心精准对齐 */

@@ -736,7 +736,7 @@ function AppShell() {
           className={
             activePage === "video-gif"
               ? "relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden"
-              : "relative z-10 flex-1 overflow-y-auto px-4 pt-4 sm:px-7"
+              : "relative z-10 flex-1 overflow-x-hidden overflow-y-auto px-4 pt-4 sm:px-7"
           }
         >
           <Suspense
