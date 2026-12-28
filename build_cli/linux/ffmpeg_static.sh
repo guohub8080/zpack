@@ -115,7 +115,8 @@ fi
 echo "═══ 4/8 libx265（GPL）═══"
 if [ ! -f "$PREFIX/lib/libx265.a" ]; then
   clone_or_seed x265 x265 https://bitbucket.org/multicoreware/x265_git.git "" 0
-  rm -rf "$SRC/x265-build"
+  rm -rf "$SRC/x265/.git" "$SRC/x265-build"
+  printf 'releasetag: 4.1\nreleasetagdistance: 0\nrepositorychangeset: zpackbuild\n' > "$SRC/x265/x265Version.txt"
   cmake -S "$SRC/x265/source" -B "$SRC/x265-build" -DCMAKE_BUILD_TYPE=Release \
     -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DENABLE_PIC=ON \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib

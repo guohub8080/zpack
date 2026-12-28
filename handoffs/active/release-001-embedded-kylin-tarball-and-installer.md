@@ -1,6 +1,6 @@
 ---
 id: release-001-embedded-kylin-tarball-and-installer
-status: READY_FOR_REVIEW
+status: IN_PROGRESS
 owner: release-worker
 base_commit: baeb009
 platforms_required:

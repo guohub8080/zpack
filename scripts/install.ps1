@@ -33,6 +33,24 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Sync-AgentSkills {
+  param([string]$ZpackExe)
+  if ([string]::IsNullOrWhiteSpace($ZpackExe) -or -not (Test-Path -LiteralPath $ZpackExe)) {
+    return
+  }
+  foreach ($SkillRoot in @(
+    (Join-Path $HOME ".agents\skills"),
+    (Join-Path $HOME ".claude\skills")
+  )) {
+    if (Test-Path -LiteralPath $SkillRoot -PathType Container) {
+      try {
+        & $ZpackExe skill --install $SkillRoot | Out-Null
+        Write-Host "✓ 已自动同步 AI Agent 技能文档: $(Join-Path $SkillRoot 'zpack\SKILL.md')"
+      } catch {}
+    }
+  }
+}
+
 if (-not $DownloadOnly -and ($env:ZPACK_DOWNLOAD_ONLY -eq "1" -or $env:ZPACK_DOWNLOAD_ONLY -eq "true")) {
   $DownloadOnly = $true
 }
@@ -118,6 +136,11 @@ try {
     Copy-Item -Path $ZipPath -Destination $SetupDest -Force
     Write-Host "✓ 正在启动 Windows 桌面版安装向导: $SetupDest"
     Start-Process -FilePath $SetupDest -Wait
+    $LocalAppData = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME "AppData\Local" }
+    $GuiBundledCli = Join-Path $LocalAppData "Programs\zpack\zpack.exe"
+    if (Test-Path -LiteralPath $GuiBundledCli) {
+      Sync-AgentSkills -ZpackExe $GuiBundledCli
+    }
     return
   }
 
@@ -132,6 +155,7 @@ try {
   Copy-Item -Path $ExeSource.FullName -Destination $ExeDest -Force
   Write-Host "✓ zpack 已安装至: $ExeDest"
   & $ExeDest --version
+  Sync-AgentSkills -ZpackExe $ExeDest
 
   if (-not $NoModifyPath) {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")

@@ -183,6 +183,16 @@ compute_sha256() {
   fi
 }
 
+sync_agent_skills() {
+  zpack_bin="$1"
+  [ -x "$zpack_bin" ] || return 0
+  if [ -d "${HOME}/.agents/skills" ] || [ -d "${HOME}/.claude/skills" ]; then
+    if "$zpack_bin" skill --install >/dev/null 2>&1; then
+      echo "✓ 已自动同步本机 AI Agent 技能文档 (zpack/SKILL.md)"
+    fi
+  fi
+}
+
 ASSET="$(detect_asset)"
 
 if [ -z "$INSTALL_DIR" ]; then
@@ -279,6 +289,7 @@ if [ "$EDITION" = "kylin" ]; then
     chmod -R u+w "$ABS_INSTALL_DIR"
     chmod +x "${ABS_INSTALL_DIR}/zpack" "${ABS_INSTALL_DIR}/zpack-kylin" "${ABS_INSTALL_DIR}/kylin_dialog.py" "${ABS_INSTALL_DIR}/start-zpack.sh" "${ABS_INSTALL_DIR}/install.sh"
     mkdir -p "${ABS_INSTALL_DIR}/Debug"
+    sync_agent_skills "${ABS_INSTALL_DIR}/zpack"
     echo "✓ zpack (Kylin 版) 已安装到: ${ABS_INSTALL_DIR}"
     echo "  启动桌面界面: bash ${ABS_INSTALL_DIR}/start-zpack.sh"
   else
@@ -302,6 +313,7 @@ cp "$BIN_SRC" "${ABS_INSTALL_DIR}/zpack"
 chmod +x "${ABS_INSTALL_DIR}/zpack"
 echo "✓ zpack CLI 已安装至: ${ABS_INSTALL_DIR}/zpack"
 "${ABS_INSTALL_DIR}/zpack" --version || true
+sync_agent_skills "${ABS_INSTALL_DIR}/zpack"
 
 if [ "$NO_MODIFY_PATH" != "1" ]; then
   case ":${PATH}:" in

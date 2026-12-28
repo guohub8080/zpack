@@ -35,11 +35,15 @@ jobs:
           pnpm --dir gui-tauri install --frozen-lockfile
           pnpm --dir gui-tauri build:kylin
 
-      - name: 缓存 Linux 静态 C/C++ 底座（7-Zip + FFmpeg n9.0 + ffprobe）
-        uses: actions/cache@v6
+      - name: 恢复 Linux 静态 C/C++ 底座缓存（7-Zip + FFmpeg n9.0 + ffprobe）
+        id: linux-prefix-cache
+        uses: actions/cache/restore@v6
         with:
           path: build_cli/linux/prefix
-          key: linux-kylin-prefix-${{ hashFiles('build_cli/linux/Dockerfile.kylin', 'build_cli/linux/sevenzip_static.sh', 'build_cli/linux/ffmpeg_static.sh', 'build_cli/linux/ffprobe_static.sh') }}
+          key: linux-kylin-prefix-v2-${{ hashFiles('build_cli/linux/Dockerfile.kylin', 'build_cli/linux/sevenzip_static.sh', 'build_cli/linux/ffmpeg_static.sh', 'build_cli/linux/ffprobe_static.sh') }}
+          restore-keys: |
+            linux-kylin-prefix-v2-
+            linux-kylin-prefix-
 
       - name: 缓存 PP-OCRv5-mobile 离线 OCR 权重
         uses: actions/cache@v6
@@ -58,7 +62,16 @@ jobs:
             linux-kylin-cargo-
 
       - name: 在 Ubuntu 20.04 容器内全静态构建并做 ABI/DLL 审计
-        run: bash build_cli/linux/build_kylin_docker.sh all
+        run: |
+          bash build_cli/linux/build_kylin_docker.sh all
+          sudo chown -R "$(id -u):$(id -g)" build_cli/linux build_cli/ocr dev_temp
+
+      - name: 立即保存 Linux 静态 C/C++ 底座缓存
+        if: always() && steps.linux-prefix-cache.outputs.cache-hit != 'true' && hashFiles('build_cli/linux/prefix/lib/libavcodec.a') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: build_cli/linux/prefix
+          key: ${{ steps.linux-prefix-cache.outputs.cache-primary-key }}
 
       - name: 打包纯 CLI 单文件归档并做 Ubuntu 20.04 实机冒烟
         run: |
@@ -91,11 +104,15 @@ jobs:
           rustup default stable
           brew install cmake nasm yasm pkg-config
 
-      - name: 缓存 macOS 静态底座（7-Zip + FFmpeg n9.0 + ffprobe）
-        uses: actions/cache@v6
+      - name: 恢复 macOS 静态底座缓存（7-Zip + FFmpeg n9.0 + ffprobe）
+        id: mac-prefix-cache
+        uses: actions/cache/restore@v6
         with:
           path: build_cli/mac/prefix
-          key: mac-arm64-prefix-${{ hashFiles('build_cli/mac/sevenzip_static.sh', 'build_cli/mac/ffmpeg_static.sh', 'build_cli/mac/ffprobe_static.sh') }}
+          key: mac-arm64-prefix-v2-${{ hashFiles('build_cli/mac/sevenzip_static.sh', 'build_cli/mac/ffmpeg_static.sh', 'build_cli/mac/ffprobe_static.sh') }}
+          restore-keys: |
+            mac-arm64-prefix-v2-
+            mac-arm64-prefix-
 
       - name: 缓存 PP-OCRv5-mobile 离线 OCR 权重
         uses: actions/cache@v6
@@ -118,6 +135,13 @@ jobs:
 
       - name: 构建 macOS 全静态单文件（含零 brew 动态库审计）
         run: bash build_cli/mac/build.sh
+
+      - name: 立即保存 macOS 静态底座缓存
+        if: always() && steps.mac-prefix-cache.outputs.cache-hit != 'true' && hashFiles('build_cli/mac/prefix/lib/libavcodec.a') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: build_cli/mac/prefix
+          key: ${{ steps.mac-prefix-cache.outputs.cache-primary-key }}
 
       - name: 实机冒烟并打包 zpack-macos-arm64.tar.gz
         run: |
@@ -230,15 +254,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-linux-kylin, build-macos-arm64, build-windows-x86_64]
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v7
         with:
           path: release-staging
           merge-multiple: true
 
-      - name: 生成统一 SHA256SUMS.txt
-        working-directory: release-staging
+      - name: 同步内嵌 SKILL.md 并生成统一 SHA256SUMS.txt
         run: |
-          sha256sum zpack-*.tar.gz zpack-*.zip zpack-*-setup.exe > SHA256SUMS.txt
+          cp -f rust-core/src/tools/skill.md release-staging/SKILL.md
+          cd release-staging
+          sha256sum zpack-*.tar.gz zpack-*.zip zpack-*-setup.exe SKILL.md > SHA256SUMS.txt
           cat SHA256SUMS.txt
           ls -lh
 

@@ -1,14 +1,14 @@
 # zpack
 
-单文件、零运行环境依赖的压缩 / 文档 / 媒体工具箱（纯 Rust 核心 + NSH 原生桌面壳 + 系统右键菜单）。
-同一引擎经 stdout 单行 JSON 信封契约服务 CLI、桌面壳与 AI Agent。
+单文件、零运行环境依赖的压缩 / 文档 / 媒体 / 光盘全能工具箱（纯 Rust 核心 + Tauri 2 / 麒麟桌面壳 + 系统右键菜单）。
+同一引擎经 stdout 单行 JSON 信封契约服务 CLI、桌面端与 AI Agent。
 
 ## 核心能力
 
-- **归档**：写入 `zip` / `7z`（官方 7-Zip C++ 静态直调）/ `tar` / `tar.gz` / `tar.xz` / `tar.bz2` / `tar.zst`（支持并行、分卷、AES-256 加密、`.zpackignore`）；读取 20+ 种格式（含 `zip`/`7z`/`rar`/`tar` 系/`cab`/`wim`/`iso`/`ar`/`asar`/`lzip`/`.Z`/单流压缩/分卷/加密，魔数识别 + 智能解压 + GBK 文件名修复）。
-- **图片与 PDF**：图片格式互转、按体积/画质压缩、缩放、几何变换、长图拼接、EXIF 定向、空白图生成、HEIC/AVIF/JXL/HDR/LivePhoto；PDF 信息探测、合并、提取页、旋转、页面尺寸统一。
-- **音视频与 Office**：视频/音频格式转换、目标体积压缩、预设、旋转/bake、截帧、封面、插帧、剪辑、合并、变速与内置 `zpack ffmpeg` 全量透传；Office 旧格式（doc/wps/xls/et/ppt/dps → docx/xlsx/pptx）内置与本机套件引擎调度。
-- **工具与光盘**：文件哈希校验（含 `shasum -c` 互操作）、Base64、RSA 密钥/加解密、密码与 UUID 生成、JSON 管道提取、光盘镜像制作与刻录。
+- **归档**：写入 `zip` / `7z`（官方 7-Zip C++ 静态直调）/ `tar` / `tar.gz` / `tar.xz` / `tar.bz2` / `tar.zst`（支持并行、分卷、AES-256 加密、`.zpackignore`）；读取 26 种格式（含 `zip`/`7z`/`rar`/`tar` 系/`cab`/`wim`/`iso`/`ar`/`asar`/`lzip`/`.Z`/单流压缩/分卷/加密，魔数识别 + 智能解压 + GBK 文件名修复）。
+- **图片、二维码与 PDF**：图片格式互转（含 HEIC/AVIF/JXL/SVG/ICNS/QOI/PSD/EXE 图标）、定容压缩、毫米级缩放、水印、滤镜、长图拼接、双向实况照片、单文件内嵌纯 Rust **PP-OCRv5** 离线识字与隐私打码；离线二维码生成/解码/A4 拼版；PDF 合并、拆分、抽页、重排、尺寸统一、加解密、内嵌原图提取与扫描页 OCR 提文字。
+- **音视频、办公、字体与电子书**：内置全静态 **FFmpeg n9.0 + FFprobe n9.0**（零释放直调 + `zpack ffmpeg` 全量透传），支持视频/音频转换、定容压缩、剪辑、混流、去台标、字幕互转与本地 `.m3u8` 离线合并；Office 旧格式转新版、宏清理、表格互转、内嵌原图提取与 **OFD 电子发票转矢量 PDF**；纯 Rust 字体 WOFF2 互转、子集化与网页分包；免 Calibre 电子书/漫画互转。
+- **工具、光盘与智能推荐**：跨平台光盘刻录（macOS DiscRecording / Linux `xorriso` / Windows IMAPI2，支持多区段续刻与 RW 整盘擦除重烧）、批量重命名、哈希校验、Base64、RSA/随机密码/UUID、`json` 管道提取、`suggest` 智能推荐与内嵌 `zpack skill` Agent 技能自安装。
 
 ## 一行安装（从 GitHub Releases 自动拉取并校验 SHA256）
 
@@ -30,11 +30,20 @@ curl -fsSL https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/insta
 Windows（PowerShell）：
 
 ```powershell
-# 默认安装到 %LOCALAPPDATA%\zpack\bin 并写入用户 PATH
+# 默认安装 CLI 到 %LOCALAPPDATA%\zpack\bin 并写入用户 PATH
 irm https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.ps1 | iex
+
+# 下载并启动 Windows 桌面版安装向导（内嵌全静态单文件引擎）
+$env:ZPACK_EDITION="gui"; irm https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.ps1 | iex
 
 # 自定义安装目录
 $env:ZPACK_INSTALL_DIR="D:\Tools\zpack"; irm https://raw.githubusercontent.com/guohub8080/zpack/main/scripts/install.ps1 | iex
+```
+
+AI Agent 技能一键安装（安装脚本检测到 `~/.agents/skills` 或 `~/.claude/skills` 时会自动同步更新）：
+
+```bash
+zpack skill --install
 ```
 
 ## 构建与验收

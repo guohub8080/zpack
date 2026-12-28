@@ -249,6 +249,16 @@ fi
 echo "── 5/5 冒烟自检 ──"
 "$INSTALL_DIR/zpack" --version
 "$INSTALL_DIR/zpack-kylin" --help >/dev/null
+for skill_root in "$TARGET_HOME/.agents/skills" "$TARGET_HOME/.claude/skills"; do
+  if [ -d "$skill_root" ]; then
+    if "$INSTALL_DIR/zpack" skill --install "$skill_root" >/dev/null 2>&1; then
+      if [ "$(id -u)" -eq 0 ] && [ "$TARGET_USER" != "root" ]; then
+        chown -R "$TARGET_USER:$TARGET_GROUP" "$skill_root/zpack" 2>/dev/null || true
+      fi
+      echo "  ✓ 已同步 AI Agent 技能文档: $skill_root/zpack/SKILL.md"
+    fi
+  fi
+done
 echo ""
 echo "✓ 安装 / 覆盖升级完成！（目标用户：$TARGET_USER，安装目录：$INSTALL_DIR）"
 echo "  · 请以后统一从桌面「zpack (Kylin版)」图标或开始菜单打开。"
