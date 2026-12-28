@@ -7,6 +7,7 @@
 //! - [`intent`]：宿主 → 桌面壳的收件箱文件与启动参数（camelCase，对应 `openMainApp`）
 //! - [`outputs`]：直接执行任务的输出路径防覆盖与工作目录（对应 `prepareCliArguments`）
 //! - [`registration`]：注册表键表（纯数据；写入在宿主）
+//! - [`summary`]：执行结果 → 进度窗上的标题与正文（对应 `buildResultSummary`）
 //! - [`paths`]：固定目录与文件名，一律 `Path` 拼接
 //! - [`fsutil`]：原子落盘
 //! - [`windows`]（仅 Windows）：注册表读写与安装目录发现
@@ -20,6 +21,7 @@ pub mod menu;
 pub mod outputs;
 pub mod paths;
 pub mod registration;
+pub mod summary;
 pub mod suggest;
 #[cfg(windows)]
 pub mod windows;

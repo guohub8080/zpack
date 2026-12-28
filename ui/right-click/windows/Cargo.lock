@@ -348,6 +348,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "tempfile",
  "windows",
  "zpack-explorer-core",
  "zpack-gui-engine",
@@ -358,7 +359,6 @@ name = "zpack-explorer-menu"
 version = "0.1.0"
 dependencies = [
  "windows-core",
- "zpack-explorer-core",
  "zpack-explorer-shellext",
 ]
 
@@ -366,6 +366,7 @@ dependencies = [
 name = "zpack-explorer-shellext"
 version = "0.1.0"
 dependencies = [
+ "tempfile",
  "windows",
  "windows-core",
  "zpack-explorer-core",

@@ -20,6 +20,9 @@ const JOB_FILE_PREFIX: &str = "job-";
 /// 任务文件扩展名
 const JOB_FILE_EXTENSION: &str = "json";
 
+/// 宿主接单的命令行旗标：`zpack-explorer-host --zpack-job-file <路径>`（与 macOS 宿主同名）
+pub const JOB_FILE_FLAG: &str = "--zpack-job-file";
+
 /// 宿主接到的任务：`mode` 决定走桌面壳还是直接执行
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

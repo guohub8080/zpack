@@ -5,8 +5,11 @@ use std::path::{Path, PathBuf};
 /// CLI 与右键菜单共用的本地应用目录名（CLI 的 Debug 日志也落在这里）
 pub const LOCAL_APP_DIR_NAME: &str = "zpack";
 
-/// 任务文件目录名（相对本地应用目录）
-pub const JOB_DIR_NAME: &str = "explorer-menu";
+/// 右键菜单组件（DLL、宿主）在当前用户下的落脚点 `%LOCALAPPDATA%\zpack\explorer-menu`
+pub const MENU_DIR_NAME: &str = "explorer-menu";
+
+/// 任务文件目录名（相对组件目录）
+pub const JOB_DIR_NAME: &str = "jobs";
 
 /// 进度窗两个勾选框的记忆文件名
 pub const JOB_WINDOW_PREFS_FILE: &str = "job-window-prefs.json";
@@ -53,12 +56,14 @@ pub fn known_dirs() -> Option<KnownDirs> {
     })
 }
 
-/// 任务文件目录 `%LOCALAPPDATA%\zpack\explorer-menu`
+/// 右键菜单组件目录 `%LOCALAPPDATA%\zpack\explorer-menu`：DLL、宿主与偏好文件都放这里
+pub fn menu_dir(known: &KnownDirs) -> PathBuf {
+    known.local_app_data.join(LOCAL_APP_DIR_NAME).join(MENU_DIR_NAME)
+}
+
+/// 任务文件目录 `%LOCALAPPDATA%\zpack\explorer-menu\jobs`
 pub fn job_dir(known: &KnownDirs) -> PathBuf {
-    known
-        .local_app_data
-        .join(LOCAL_APP_DIR_NAME)
-        .join(JOB_DIR_NAME)
+    menu_dir(known).join(JOB_DIR_NAME)
 }
 
 /// 桌面壳的收件箱文件
@@ -71,7 +76,7 @@ pub fn inbox_path(known: &KnownDirs) -> PathBuf {
 
 /// 进度窗勾选框的记忆文件
 pub fn prefs_path(known: &KnownDirs) -> PathBuf {
-    job_dir(known).join(JOB_WINDOW_PREFS_FILE)
+    menu_dir(known).join(JOB_WINDOW_PREFS_FILE)
 }
 
 /// 安装目录里的引擎 `<安装目录>\resources\zpack.exe`
@@ -132,12 +137,13 @@ mod tests {
     #[test]
     fn known_dirs_are_present_on_windows_and_derive_job_and_inbox_paths() {
         let known = known_dirs().expect("Windows 上 LOCALAPPDATA / APPDATA 总存在");
-        assert_eq!(job_dir(&known), known.local_app_data.join("zpack").join("explorer-menu"));
+        assert_eq!(menu_dir(&known), known.local_app_data.join("zpack").join("explorer-menu"));
+        assert_eq!(job_dir(&known), known.local_app_data.join("zpack").join("explorer-menu").join("jobs"));
         assert_eq!(
             inbox_path(&known),
             known.roaming_app_data.join("top.guohub.zpack").join("pending-launch-intent.json")
         );
-        assert_eq!(prefs_path(&known), job_dir(&known).join("job-window-prefs.json"));
+        assert_eq!(prefs_path(&known), menu_dir(&known).join("job-window-prefs.json"));
         assert_eq!(host_path(Path::new(r"E:\out")), Path::new(r"E:\out").join("zpack-explorer-host.exe"));
     }
 }

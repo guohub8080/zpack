@@ -3,12 +3,13 @@ name = "zpack-explorer-menu"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "zpack 资源管理器右键菜单外壳扩展 DLL（M2 填充）"
+description = "zpack 资源管理器右键菜单外壳扩展 DLL（explorer.exe 加载；逻辑在 zpack-explorer-shellext）"
 
 [lib]
+# cargo 产物名是 zpack_explorer_menu.dll，安装时由宿主复制成 zpack-explorer-menu.dll
+name = "zpack_explorer_menu"
 crate-type = ["cdylib"]
 
 [dependencies]
 zpack-explorer-shellext = { path = "../shellext" }
-zpack-explorer-core = { path = "../core" }
 windows-core = { workspace = true }
