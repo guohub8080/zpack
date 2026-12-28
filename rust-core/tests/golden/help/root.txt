@@ -1,30 +1,36 @@
-zpack——压缩/解压专项 CLI（zip 并行架构 + tar/tar.gz；7z/rar 解压规划中）
+zpack——单文件零依赖压缩 / 文档 / 媒体 / 光盘全能工具箱（纯 Rust 核心，stdout 恒一条 JSON）
 
 Usage:
   zpack [command]
 
 Available Commands:
-  audio       音频格式转换与压缩（mp3/m4a/flac/wav/ogg/opus 互转；码率/采样率/声道控制）
+  audio       音频格式互转、码率压缩、多轨拼接/混音、裁剪拆分、滤镜与标签编辑
   base64      Base64 编码/解码（文本、文件或标准输入）
   bench       本机压缩/解压性能基准（各格式速度 + 各级别比值）
-  burn        刻录光盘（设备枚举 / 镜像或目录刻录，多区段默认）
+  burn        光盘镜像与刻录（设备容量探测 / 镜像或目录文件直刻 / 多区段续刻与擦写）
   completion  Generate the autocompletion script for the specified shell
-  compress    压缩为 zip / tar / tar.gz（zip 并行架构；tar 单流顺序写）
-  convert     格式转换——读任意格式，写 zip/tar/tar.gz（缺省输出 .zip）
-  crypto      RSA 密钥生成 / 公钥加密 / 私钥解密（混合加密支持任意大小数据）
-  extract     解压 zip/7z/rar/tar 系与单流压缩（智能解压、GBK 文件名修复、路径穿越防护、.001 分卷）
+  compress    打包压缩为 zip / 7z / tar / tar.gz / tar.xz / tar.bz2 / tar.zst（支持并行、加密与分卷）
+  convert     归档格式互转——读任意受支持归档，写 zip / 7z / tar 系（缺省输出 .zip）
+  crypto      RSA 密钥生成 / 公钥加解密 / 随机密码与 UUID 生成
+  ebook       电子书与漫画格式互转（纯内置 txt/md/html/fb2/mobi/azw3/cbz/cbr ↔ epub/pdf）
+  extract     解压 zip/7z/rar/tar 系/wim/cab/iso 等 26 种格式（魔数识别、智能落盘、GBK 修复、.001 分卷）
   ffmpeg      内置 ffmpeg CLI 全量直调（原版命令面；stdout 为 ffmpeg 原生输出）
+  font        字体互转（TTF/OTF ↔ WOFF/WOFF2）、子集化+自动 CSS、网页分包与 TTC/OTC 拆包
   hash        文件哈希计算与校验（md5/sha1/sha224/sha256/sha384/sha512/crc32）
   help        Help about any command
-  image       图片格式转换与压缩（jpg/png/webp/bmp/tiff/gif 互转；纯 Go 零 cgo）
+  image       图片互转/压缩/缩放/裁切/水印/拼接、HEIC/SVG/ICNS/PSD、实况照片、内置 PP-OCRv5 识字与打码
   info        归档元数据（格式/条目数/总大小/压缩比/加密状态）
   json        JSON 字段提取与信封判定（stdin 读入——零依赖消费 zpack 结果）
   list        列出归档内容（名/尺寸/加密标记，不解压）
-  media       媒体转换（尽量无损）与压缩（业界主流压缩决策层 + 进程内 libav 引擎）
-  office      旧格式 Office 文档转换（doc/wps → docx）
-  pdf         PDF 合并/提取页/页面尺寸/旋转/元信息（纯 Go——pdfcpu 引擎）
+  media       视频互转/压缩/剪辑/合并/混流/旋转/去水印/字幕/滤镜/GIF/截帧/m3u8 离线合并
+  office      Office 文档互转/转 PDF/宏清理/表格互转/文本与原图提取/OFD 发票转矢量 PDF
+  pdf         PDF 合并/拆分/抽页/重排/尺寸统一/旋转镜像/压缩/加解密/原图提取/PP-OCRv5 提文字
+  qr          二维码离线生成、矩阵编码、多图多码解码与 A4 拼版打印 PDF
+  rename      批量文件重命名（前/后缀、查找替换、序号、文件/EXIF 日期、大小写、预览与撤销）
   skill       输出/安装 Agent 技能文档（SKILL.md 内嵌于二进制，供消费端 agent 安装即学会）
-  test        验证归档完整性（逐条 CRC 校验，不写盘）
+  subtitle    独立字幕与歌词互转（srt/ass/ssa/vtt/lrc/txt 互转、GBK 乱码修复与时间轴平移）
+  suggest     按选中文件/文件夹推荐可用操作（万能入口与系统右键菜单共享规则引擎）
+  test        验证归档完整性（逐条校验 CRC/认证码，支持 --password 验加密包，不写盘）
 
 Flags:
   -h, --help      help for zpack

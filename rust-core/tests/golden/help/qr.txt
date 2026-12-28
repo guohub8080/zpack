@@ -1,0 +1,11 @@
+纯 Rust 零依赖离线二维码生成、矩阵导出、批量多码识别与 A4 拼版打印：
+  encode  生成二维码（输出 .png/.svg/.pdf/.jpg/.webp；支持 --ec L|M|Q|H、--version 1-40、--fg/--bg、--dot square|rounded|dots|diamond）
+  matrix  输出二维码布尔矩阵与版本/容错 JSON（支持 --batch 批量文本）
+  decode  离线识别单张或多张图片中的全部二维码（返回文本、版本与四角像素坐标）
+  sheet   将多张二维码图片排版为 A4 矢量拼版打印 PDF（--cols / --rows / --cut-lines / --fit-page）
+
+Usage:
+  zpack qr <encode|matrix|decode|sheet> [参数] [flags]
+
+Flags:
+  -h, --help   help for qr

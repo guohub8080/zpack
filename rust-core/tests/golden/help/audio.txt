@@ -1,7 +1,17 @@
-音频格式转换与压缩（mp3/m4a/flac/wav/ogg/opus 互转；码率/采样率/声道控制）
+音频处理（内置静态 FFmpeg/FFprobe 引擎，支持 .silk 语音解码）：
+  convert   格式互转（mp3/m4a/aac/m4r/flac/wav/aiff/caf/ogg/opus/ac3/dts/wma/mp2/amr/wv；--bitrate / --sample-rate / --mono）
+  compress  按码率压缩瘦身（缺省原始码率 50%，下限 32k；--bitrate / --mono / --output）
+  merge     多段音频顺序拼接（--output <路径> [--gap <静音秒>]）
+  mix       多轨音频混音叠加（--output <路径> [--duration longest|shortest|first]）
+  clip      时间区间裁剪（--from <秒|HH:MM:SS> --to <秒|HH:MM:SS> [--output <路径>]）
+  split     按份数或时长切分（--count <N> | --duration <秒> [--output-dir <目录>]）
+  filter    音频滤镜（--volume-db / --loudnorm / --denoise / --reverse / --echo / --fade-in / --fade-out / --speed / --delay-ms）
+  cover     写入音频内嵌封面图（audio cover <音频> <封面图> [--output <路径>]）
+  metadata  编辑或清空标签（--strip-all | --title / --artist / --album / --year / --genre / --track / --comment）
+  info      探测音频编码、时长、码率、采样率与声道数
 
 Usage:
-  zpack audio <convert|compress|info> [参数] [flags]
+  zpack audio <convert|compress|merge|mix|clip|split|filter|cover|metadata|info> [参数] [flags]
 
 Flags:
   -h, --help   help for audio

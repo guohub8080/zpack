@@ -283,3 +283,34 @@ fn quiet_flag_suppresses_logs_and_works_in_any_position() {
     assert!(logs.is_empty());
     assert_eq!(stdout_text(&outcome), golden("root"));
 }
+
+/// 扩展顶层命令（ebook / font / qr / rename / subtitle / suggest）均已升格进主命令目录：
+/// `zpack --help`、`zpack help <cmd>`、`__complete` 与拼写建议全链路可见
+#[test]
+fn promoted_commands_appear_in_help_completion_and_suggestions() {
+    let (root_help, _) = run_captured(&["--help"]);
+    let root_text = stdout_text(&root_help);
+    for cmd in ["ebook", "font", "qr", "rename", "subtitle", "suggest"] {
+        assert!(
+            root_text.contains(&format!("\n  {cmd} ")),
+            "root --help 缺少 {cmd}"
+        );
+        let (sub_help, logs) = run_captured(&["help", cmd]);
+        assert_eq!(sub_help.exit_code, 0, "help {cmd}");
+        assert!(logs.is_empty(), "help {cmd} 不应打日志");
+        assert_eq!(stdout_text(&sub_help), golden(cmd), "help {cmd}");
+    }
+
+    let (comp, _) = run_captured(&["__complete", "su"]);
+    let comp_out = stdout_text(&comp);
+    assert!(comp_out.contains("subtitle\t"), "{comp_out}");
+    assert!(comp_out.contains("suggest\t"), "{comp_out}");
+
+    let (typo, _) = run_captured(&["sugest"]);
+    assert_eq!(typo.exit_code, 1);
+    assert!(
+        stderr_text(&typo).contains("\tsuggest\n"),
+        "{}",
+        stderr_text(&typo)
+    );
+}

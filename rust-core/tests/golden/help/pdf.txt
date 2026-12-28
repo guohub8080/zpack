@@ -1,7 +1,21 @@
-PDF 合并/提取页/页面尺寸/旋转/元信息（纯 Go——pdfcpu 引擎）
+PDF 页面编辑、加解密、原图无损提取与扫描件内置 PP-OCRv5 离线提文字（纯 Rust 零外置依赖）：
+  merge          多份 PDF 按序合并为一份
+  extract        按页码规格（如 1-3,5,8-）提取页面
+  split          按每份固定页数（--every，缺省 1）拆分为多份 PDF
+  reorder        按指定页序（如 3,1,2）重排或删减页面
+  resize         扫描件/图片页尺寸统一（如 --size a4；文字页默认保护并指名页码，--force 放行）
+  rotate-left | rotate-right | rotate-180 | mirror
+                 页面零损旋转（/Rotate 增量叠加）与观看态水平镜像
+  from-images    多张图片排版合成 PDF（--size auto|a4|a4l|letter [--margin mm] [--quality]）
+  extract-image  无损提取内嵌原图（JPEG/JP2 原字节直出，透明通道自动合成 PNG，支持去重与体积过滤）
+  compress       重压缩内嵌大图与流对象瘦身（[--quality 1-100] [--no-reencode]）
+  encrypt / decrypt
+                 设置阅读/权限密码（--user-password [--owner-password]）与输入密码解除加密（--password）
+  to-text        提取文本（文字页直提；加 --ocr 对扫描图片页默认启用内置 PP-OCRv5 离线识字）
+  info           探测页数、物理/点尺寸、旋转与文字页判定（--all-pages 输出逐页明细与图片页像素尺寸）
 
 Usage:
-  zpack pdf <merge|extract|resize|rotate-left|rotate-right|rotate-180|info> [参数] [flags]
+  zpack pdf <merge|extract|split|reorder|resize|rotate-left|rotate-right|rotate-180|mirror|from-images|extract-image|compress|encrypt|decrypt|to-text|info> [参数] [flags]
 
 Flags:
   -h, --help   help for pdf

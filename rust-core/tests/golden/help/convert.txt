@@ -1,7 +1,7 @@
-格式转换——读任意格式，写 zip/tar/tar.gz（缺省输出 .zip）
+归档格式互转：读取任意受支持归档（rar/7z/zip/tar 系/wim/cab/iso 等），重新打包为 .zip（缺省）/ .7z / .tar / .tar.gz / .tar.xz / .tar.bz2 / .tar.zst。
 
 Usage:
-  zpack convert <源归档> [输出路径] [--level N] [--jobs N] [--password 值] [--temp-dir 目录] [--quiet] [flags]
+  zpack convert <源归档> [输出路径] [--level 0-9] [--jobs 1-64] [--password 值] [--temp-dir 目录] [--quiet] [flags]
 
 Flags:
   -h, --help   help for convert

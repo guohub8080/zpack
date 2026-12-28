@@ -1,7 +1,15 @@
-旧格式 Office 文档转换（doc/wps → docx）
+Office 办公文档、表格、内嵌原图与 OFD 电子发票全链路处理：
+  detect         探测本机可用转换引擎（内置纯 Rust 引擎 / Microsoft Office / WPS / LibreOffice）
+  convert        旧版与带宏模板转现代标准格式（doc/wps/docm/dotx → docx；xls/et/xlsm/xltx → xlsx；ppt/dps/pptm/ppsx → pptx）
+  to-pdf         导出 PDF（.ofd 走内置纯 Rust 矢量与印章引擎零外部依赖；其余按 --engine-priority 调度本机套件）
+  clean          纯 Rust 剥离 OOXML 文档中的 VBA 宏脚本与外部关系，产出安全纯净文档
+  sheet          纯 Rust 表格互转（xlsx/xls/et/ods/csv/tsv/json/md/html）及从 Word/HTML 抽取表格
+  extract        纯 Rust 提取 Word / PPT / Excel / ODF 的结构化 Markdown / TXT / HTML
+  extract-image  无损提取 PDF / 新旧版 Office / ODF / OFD 内嵌原图（支持最小体积过滤与 SHA-256 去重）
+  ofd            中国电子发票/公文 .ofd 纯 Rust 转矢量 PDF（保留印章与可复制文本）或提取纯文本
 
 Usage:
-  zpack office <convert|detect> [参数] [flags]
+  zpack office <detect|convert|to-pdf|clean|sheet|extract|extract-image|ofd> [参数] [flags]
 
 Flags:
   -h, --help   help for office

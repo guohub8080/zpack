@@ -1,7 +1,12 @@
-RSA 密钥生成 / 公钥加密 / 私钥解密（混合加密支持任意大小数据）
+密码学与随机生成工具：
+  genkey    生成 RSA 密钥对（[--bits 2048|3072|4096] [--output 前缀]）
+  encrypt   公钥加密（混合 RSA-OAEP + AES-256-GCM 支持任意大小数据；[--key/--key-file] [--file] [--output]）
+  decrypt   私钥解密（[--key/--key-file] [--file] [--output]）
+  password  生成高强度随机密码（[--length 4-128] [--count 1-100] [--lower/--upper/--digit/--symbol true|false] [--charset 字符集]）
+  uuid      批量生成 UUID v4（[--count 1-100] [--upper] [--no-dash]）
 
 Usage:
-  zpack crypto <genkey|encrypt|decrypt> [参数] [flags]
+  zpack crypto <genkey|encrypt|decrypt|password|uuid> [参数] [flags]
 
 Flags:
   -h, --help   help for crypto

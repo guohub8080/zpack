@@ -1,7 +1,26 @@
-媒体转换（尽量无损）与压缩（业界主流压缩决策层 + 进程内 libav 引擎）
+视频处理与离线流媒体合并（内置静态 FFmpeg/FFprobe + 压缩决策引擎，显卡硬编失败自动回退软编）：
+  info          探测容器/编码/分辨率/码率/旋转，并给出确定性压缩建议 suggestions[]
+  hwaccel       探测本机可用显卡硬件编码器（VideoToolbox / NVENC / QSV / AMF / MediaFoundation）
+  convert       尽量无损三级瀑布转换（remux 零损直拷 → 仅转音轨 → 重编码；支持 --screen / --codec / --crf / --preset / --hwaccel）
+  hls           纯本地离线 .m3u8 分片合并（自动修复缓存路径与本地 AES-128 密钥，默认无损直拷）
+  compress      按目标体积公式或平台预设压缩（缺省 50%，达标自动直拷；--target-size / --preset / --two-pass）
+  clip          帧精确左闭右开 [from, to) 剪辑（--from --to 或 --frame-from --frame-to [--copy]）
+  split         按份数、时长或体积切分视频（--count | --duration | --size）
+  merge         多段视频按基准画幅与帧率无缝拼接（--output [--reference]）
+  mux / demux   音视频混流（静音 mute / 替换音轨 replace / 混入背景音乐 bgm）与音视字幕轨道分离
+  rotate-left | rotate-right | rotate-180 | mirror | flip | bake
+                旋转默认零损写显示矩阵（--bake 物理重编），bake 将旋转/SAR/HDR/VFR 烤入像素
+  crop / delogo / watermark
+                画面裁切、区域去台标/高斯模糊遮盖（支持时间段）与图片水印叠加
+  subtitle / subtitle-convert
+                软字幕封装/硬字幕烧录/内封字幕提取，以及独立字幕文件互转
+  filter / metadata / gif
+                防抖/补黑边比例/倒放/去隔行/降噪/淡入淡出/调色、元数据清洗编辑与调色板高质量动图 GIF 导出
+  screenshot / speed / cover / insert-frame / preset
+                单帧或批量截帧、保音调变速、写入内嵌封面、首尾/定点插静帧与查看平台预设档位
 
 Usage:
-  zpack media <convert|compress> [参数] [flags]
+  zpack media <info|hwaccel|convert|hls|compress|clip|split|merge|mux|demux|rotate-left|rotate-right|rotate-180|mirror|flip|bake|crop|delogo|watermark|subtitle|filter|metadata|gif|screenshot|speed|cover|insert-frame|preset> [参数] [flags]
 
 Flags:
   -h, --help   help for media

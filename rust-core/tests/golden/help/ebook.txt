@@ -1,0 +1,9 @@
+免 Calibre 纯 Rust 电子书与漫画格式互转：
+  detect   探测内置纯 Rust 引擎与本机可选 Calibre（ebook-convert）状态
+  convert  电子书与漫画互转（内置读 epub/mobi/azw/azw3/fb2/fbz/cbz/cbr/cb7/cbt/txt/md/html，自动识别 UTF-8/UTF-16/GBK；内置写 epub/fb2/cbz/pdf/txt/md/html；[--title 书名] [--author 作者]）
+
+Usage:
+  zpack ebook <convert|detect> [参数] [flags]
+
+Flags:
+  -h, --help   help for ebook

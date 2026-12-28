@@ -1,20 +1,22 @@
-光盘刻录：镜像文件原样写进光盘；目录与文件先做成光盘镜像再刻。
+光盘镜像与刻录（macOS DiscRecording、Linux xorriso、Windows IMAPI2 原生直调，零外置依赖）：
+镜像文件原样写进光盘；目录与多个文件在进程内做成 ISO9660 + Joliet + Rock Ridge（含 >4GiB 自动 UDF 桥接）镜像后直刻。
 
 示例:
-  zpack burn devices                           # 枚举刻录机与介质状态
-  zpack burn 镜像.iso                          # 烧镜像，默认多区段可追加
-  zpack burn 目录/ --close                     # 目录直刻并封盘（最大兼容）
-  zpack burn a.txt b.txt 照片/ --volid PHOTOS  # 多个文件与文件夹一起刻，卷标自己起
-  zpack burn 镜像.iso --device 1 --speed 8     # 第二台刻录机，8x
-  zpack burn 目录/ --blank                     # 先擦除（RW 介质）再烧
+  zpack burn devices                                          # 枚举刻录机、介质状态与容量（total/used/free_bytes）
+  zpack burn 镜像.iso                                         # 烧录现成镜像，默认多区段可追加
+  zpack burn 目录/ --close                                    # 目录直刻并封盘定稿（最大跨系统兼容）
+  zpack burn a.txt b.txt 照片/ --volid PHOTOS                 # 多文件与文件夹一起刻，自定义卷标
+  zpack burn 追加文件.pdf --on-conflict rename                # 多区段续刻遇同名文件自动改名（rename|skip|overwrite|fail）
+  zpack burn 目录/ --blank                                    # 可擦写盘（CD-RW/DVD-RW/DVD+RW/DVD-RAM/BD-RE）整盘擦除释放空间后再烧
+  zpack burn 镜像.iso --device 1 --speed 8 --no-eject         # 指定第 2 台刻录机、8x 倍速、烧完不弹盘
 
-模式: multi（缺省，区段可追加）/ mastered（单区段定稿，烧完封盘）；live（优盘式 UDF 包写入）暂不支持。
-镜像文件（.iso / .img / .bin）只能单独刻录一个，不能与其他输入混排。
-卷标只收 A-Z、0-9 和下划线；没给时取文件夹的名字。Windows 上暂不支持（要系统的 IMAPI2，还没接）。
+模式: multi（缺省，多区段可追加，跨 Windows/macOS/麒麟 Linux 通用）/ mastered（单区段定稿并封盘）。
+注意: Windows 资源管理器「类似于 U 盘」（Live UDF 实时文件系统）格式化的光盘不支持跨系统多区段追加；若为可擦写介质可加 --blank 整盘重刻。
+镜像文件（.iso / .img / .bin）只能单独刻录一个，不能与普通文件混排；卷标只收 A-Z、0-9 和下划线（最长 30 字符）。
 stdout 恒为一条 JSON：{"is_success":true,"data":{"devices":[...]}} 或 {"is_success":true,"data":{"image":"...","size_bytes":N,"mode":"multi","close":false,"blank":false}}。
 
 Usage:
-  zpack burn devices | burn <镜像.iso|目录|文件...> [--device 0] [--speed 8] [--volid 卷标] [--mode multi|mastered] [--close] [--blank] [--no-eject] [--temp-dir 目录] [flags]
+  zpack burn devices | burn <镜像.iso|目录|文件...> [--device 0] [--speed 8] [--volid 卷标] [--mode multi|mastered] [--on-conflict rename|skip|overwrite|fail] [--close] [--blank] [--no-eject] [--temp-dir 目录] [flags]
 
 Flags:
   -h, --help   help for burn

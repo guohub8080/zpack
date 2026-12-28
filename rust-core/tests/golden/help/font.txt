@@ -1,0 +1,12 @@
+纯 Rust 字体全向互转、子集化、Web 按需分包与合集拆包：
+  info     探测字体家族、字重/可变轴、轮廓类型、字符与字形数（.ttc/.otc 同时列出 faces[]）
+  convert  全向无损互转（TTF/OTF ↔ WOFF/WOFF2，支持可变字体与 --face 选单字重、--quality 0-11）
+  unpack   拆包 .ttc / .otc 字体合集到目录
+  subset   基于 skera 的纯 Rust 子集化（--text / --text-file / --preset / --unicode，可选 --css 自动生成 @font-face）
+  split    对齐 cn-font-split 的 Web 字体按需分包（--chunk-size-kb 70，自动生成多包 WOFF2 与 unicode-range CSS）
+
+Usage:
+  zpack font <info|convert|unpack|subset|split> [参数] | font <输入> <输出> [flags]
+
+Flags:
+  -h, --help   help for font

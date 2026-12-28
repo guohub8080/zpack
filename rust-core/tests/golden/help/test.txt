@@ -1,7 +1,7 @@
-验证归档完整性（逐条 CRC 校验，不写盘）
+验证归档完整性（逐条校验 CRC/认证码，支持 --password 验加密包，不写盘）
 
 Usage:
-  zpack test <归档> [flags]
+  zpack test <归档> [--password 值] [flags]
 
 Flags:
   -h, --help   help for test

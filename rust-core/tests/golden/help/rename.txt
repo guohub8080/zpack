@@ -1,0 +1,11 @@
+批量文件重命名（支持规则叠加、冲突预检、--dry-run 预览与一键撤销）：
+支持 --find / --replace [--regex]、--prefix / --suffix、--case <lower|upper|title>、--ext <扩展名>、
+--number <prefix|suffix|replace> [--number-start 1] [--number-width 3]、
+--date <prefix|suffix> [--exif-date] [--date-format YYYYMMDD|YYYY-MM-DD|YYYY_MM_DD]，
+以及 --undo-pair "<原路径>=><现路径>" 逆序回滚。
+
+Usage:
+  zpack rename <文件...> [规则旗标] [--dry-run] | rename --undo-pair "<原路径>=><现路径>"... [flags]
+
+Flags:
+  -h, --help   help for rename

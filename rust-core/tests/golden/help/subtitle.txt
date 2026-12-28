@@ -1,0 +1,7 @@
+独立字幕与歌词互转（纯 Rust 实现：srt / ass / ssa / vtt / lrc ↔ srt / ass / vtt / lrc / txt，自动识别修复 UTF-8 / UTF-16 / GBK 编码并支持 --offset-ms 时间轴整体平移）
+
+Usage:
+  zpack subtitle <输入.srt|ass|ssa|vtt|lrc> <输出.srt|ass|vtt|lrc|txt> [--offset-ms ±毫秒] [flags]
+
+Flags:
+  -h, --help   help for subtitle
