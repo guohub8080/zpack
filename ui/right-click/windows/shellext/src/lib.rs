@@ -13,9 +13,11 @@
 //! 分层铁律：不链接 `rust-core`，一切经 zpack CLI 二进制契约。
 
 pub mod data_object;
+pub mod diag;
 pub mod dispatch;
 pub mod handler;
 pub mod locate;
+pub mod icon;
 pub mod menu_builder;
 
 mod factory;

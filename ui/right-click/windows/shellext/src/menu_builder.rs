@@ -6,10 +6,11 @@
 
 use windows::core::{Result, PWSTR};
 use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Graphics::Gdi::HBITMAP;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DeleteMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, InsertMenuItemW, HMENU,
-    MENUITEMINFOW, MENU_ITEM_MASK, MF_BYPOSITION, MFS_DISABLED, MFT_SEPARATOR, MFT_STRING, MIIM_FTYPE, MIIM_ID,
-    MIIM_STATE, MIIM_STRING, MIIM_SUBMENU,
+    MENUITEMINFOW, MENU_ITEM_MASK, MF_BYPOSITION, MFS_DISABLED, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP, MIIM_FTYPE,
+    MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU,
 };
 
 use zpack_explorer_core::menu::{build_fallback_menu, flatten_actions, MenuAction, MenuEntry, MENU_MORE_TITLE};
@@ -97,6 +98,18 @@ fn null_terminated(text: &str) -> (Vec<u16>, u32) {
 
 /// 在 `menu` 的 `position` 处插入一级项「zpack ▸」，`popup` 是它展开的子菜单
 pub fn insert_root_item(menu: HMENU, position: u32, title: &str, id: u32, popup: HMENU) -> Result<()> {
+    insert_root_item_with_icon(menu, position, title, id, popup, None)
+}
+
+/// 同上，另带一枚 32 位位图图标（`None` 则不带图标）
+pub fn insert_root_item_with_icon(
+    menu: HMENU,
+    position: u32,
+    title: &str,
+    id: u32,
+    popup: HMENU,
+    icon: Option<HBITMAP>,
+) -> Result<()> {
     let (title_units, title_length) = null_terminated(title);
     let mut item = base_item(MIIM_FTYPE | MIIM_ID | MIIM_STRING | MIIM_SUBMENU);
     item.fType = MFT_STRING;
@@ -104,6 +117,10 @@ pub fn insert_root_item(menu: HMENU, position: u32, title: &str, id: u32, popup:
     item.hSubMenu = popup;
     item.dwTypeData = PWSTR(title_units.as_ptr() as *mut u16);
     item.cch = title_length;
+    if let Some(bitmap) = icon {
+        item.fMask |= MIIM_BITMAP;
+        item.hbmpItem = bitmap;
+    }
     unsafe { InsertMenuItemW(menu, position, true, &item) }
 }
 
@@ -194,4 +211,16 @@ fn append_submenu_item(menu: HMENU, title: &str, id: u32, popup: HMENU) -> Resul
     item.dwTypeData = PWSTR(title_units.as_ptr() as *mut u16);
     item.cch = title_length;
     unsafe { InsertMenuItemW(menu, APPEND_POSITION, true, &item) }
+}
+
+/// 读出菜单项的图标位图（`None` = 没带图标）；供测试与自检
+pub fn read_item_bitmap(menu: HMENU, position: u32) -> Option<HBITMAP> {
+    let mut info = base_item(MIIM_BITMAP);
+    // SAFETY: menu 由调用方给出；info.dwItemData/hbmpItem 由 GetMenuItemInfoW 回填
+    unsafe { GetMenuItemInfoW(menu, position, true, &mut info) }.ok()?;
+    if info.hbmpItem.is_invalid() || info.hbmpItem == HBITMAP(std::ptr::null_mut()) {
+        None
+    } else {
+        Some(info.hbmpItem)
+    }
 }

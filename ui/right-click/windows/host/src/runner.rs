@@ -27,10 +27,11 @@ use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, GetSystemMetrics, KillTimer, LoadCursorW, MessageBoxW, MoveWindow, NONCLIENTMETRICSW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, HICON, HMENU, IDC_ARROW,
     MB_ICONERROR, MB_OK, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETNONCLIENTMETRICS, SW_HIDE, SW_SHOW, SWP_NOMOVE,
@@ -281,6 +282,12 @@ pub fn run_direct_job(run: DirectRun) -> i32 {
     let Some(hwnd) = create_window(state) else {
         return EXIT_JOB_FAILED;
     };
+    // SAFETY: hwnd 由 CreateWindowExW 刚建立
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = UpdateWindow(hwnd);
+    }
     // SAFETY: create_window 成功后 GWLP_USERDATA 指向 WM_CREATE 里存好的 Box
     let task_id = unsafe { (*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState)).task_id.clone() };
     let sink = make_sink(hwnd);

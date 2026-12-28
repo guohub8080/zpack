@@ -17,6 +17,9 @@ use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, HMEN
 use zpack_explorer_shellext::data_object::SingleFormatDataObject;
 use zpack_explorer_shellext::menu_builder::{read_item_texts, sub_menu_at};
 
+#[path = "zip_bytes.rs"]
+mod zip_bytes;
+
 /// 导出函数签名照 `shellext-dll/src/lib.rs`
 type DllGetClassObjectFn = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
 type DllCanUnloadNowFn = unsafe extern "system" fn() -> HRESULT;
@@ -149,70 +152,30 @@ fn the_built_dll_rejects_foreign_clsid() {
 }
 
 #[test]
-fn the_built_dll_builds_the_fallback_menu_then_live_suggestions() {
+fn the_built_dll_serves_live_suggestions_and_survives_expand() {
     let path = dll_path();
     if !path.is_file() {
         return;
     }
     let scratch = tempfile::tempdir().expect("临时目录");
     let archive = scratch.path().join("demo.zip");
-    std::fs::write(&archive, zip_bytes()).expect("写 zip");
+    std::fs::write(&archive, zip_bytes::zip_bytes()).expect("写 zip");
     let dll = load_dll(&path);
     let fixture = open_menu(&dll, &[archive.to_string_lossy().into_owned()]);
+    // 本机没装引擎时 DLL 退回降级四项，也是合法结果；装了就该在 QueryContextMenu 时出推荐
     let popup = sub_menu_at(fixture.parent, 0);
-    assert_eq!(read_item_texts(popup), FALLBACK_TEXTS, "展开前是降级四项");
+    let before = read_item_texts(popup);
+    assert!(
+        before == FALLBACK_TEXTS || before.iter().any(|text| text == "解压归档"),
+        "要么降级四项，要么带「解压归档」的推荐：{before:?}"
+    );
 
     let popup = expand(&fixture);
     let texts = read_item_texts(popup);
-    assert!(texts.iter().any(|text| text == "解压归档"), "展开后应有「解压归档」：{texts:?}");
-    assert!(texts.iter().any(|text| text == "测试归档"), "单个归档补「测试归档」：{texts:?}");
-    assert!(texts.iter().any(|text| text == "更多工具"), "应有「更多工具 ▸」：{texts:?}");
-    assert_eq!(texts.last().unwrap(), "在 zpack 万能入口打开…", "最后一项固定");
-}
-
-/// 一个最小合法 ZIP（local header + central directory + EOCD），内容是 `hello.txt`
-fn zip_bytes() -> Vec<u8> {
-    let name = b"hello.txt";
-    let content = b"zpack explorer menu smoke\n";
-    let crc = crc32(content);
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&0x04034b50u32.to_le_bytes());
-    bytes.extend_from_slice(&[0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    bytes.extend_from_slice(&crc.to_le_bytes());
-    bytes.extend_from_slice(&(content.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(content.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    bytes.extend_from_slice(&0u16.to_le_bytes());
-    bytes.extend_from_slice(name);
-    bytes.extend_from_slice(content);
-    let central_offset = bytes.len() as u32;
-    bytes.extend_from_slice(&0x02014b50u32.to_le_bytes());
-    bytes.extend_from_slice(&[0x14, 0x00, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-    bytes.extend_from_slice(&crc.to_le_bytes());
-    bytes.extend_from_slice(&(content.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(content.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    bytes.extend_from_slice(&[0u8; 12]);
-    bytes.extend_from_slice(name);
-    let central_size = bytes.len() as u32 - central_offset;
-    bytes.extend_from_slice(&0x06054b50u32.to_le_bytes());
-    bytes.extend_from_slice(&[0u8; 4]);
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&central_size.to_le_bytes());
-    bytes.extend_from_slice(&central_offset.to_le_bytes());
-    bytes.extend_from_slice(&0u16.to_le_bytes());
-    bytes
-}
-
-/// 标准 CRC-32
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in bytes {
-        crc ^= *byte as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
+    assert_eq!(texts, before, "鼠标展开刷新后菜单应一致");
+    if before != FALLBACK_TEXTS {
+        assert!(texts.iter().any(|text| text == "测试归档"), "单个归档补「测试归档」：{texts:?}");
+        assert!(texts.iter().any(|text| text == "更多工具"), "应有「更多工具 ▸」：{texts:?}");
     }
-    !crc
+    assert_eq!(texts.last().unwrap(), "在 zpack 万能入口打开…", "最后一项固定");
 }

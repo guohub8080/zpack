@@ -1,14 +1,15 @@
 //! `IShellExtInit` / `IContextMenu` / `IContextMenu2` / `IContextMenu3`：资源管理器调用的全部入口。
 //!
-//! 时序：`Initialize`（取选中路径）→ `QueryContextMenu`（放一级项 `zpack ▸`，子菜单先灌降级四项）→
-//! 用户展开时 `HandleMenuMsg2(WM_INITMENUPOPUP)`（这时才调 `zpack suggest` 换成推荐菜单）→ 点了 `InvokeCommand`
+//! 时序：`Initialize`（取选中路径）→ `QueryContextMenu`（放一级项 `zpack ▸`，此时就调 `zpack suggest` 灌好推荐，
+//! 失败退回降级四项）→ 用户鼠标展开时 `HandleMenuMsg2(WM_INITMENUPOPUP)` 再刷新一次 → 点了 `InvokeCommand`
 //! （写任务文件、拉起宿主）。每个方法都兜住 panic：这里一崩，资源管理器跟着崩。
+//! 排查菜单问题：设环境变量 `ZPACK_EXPLORER_MENU_LOG=<文件>` 后重启资源管理器，看 [`crate::diag`] 写的时间线。
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows::core::{implement, HRESULT, Ref, Result, PSTR, PWSTR};
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::Registry::HKEY;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -21,12 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, MessageBoxW, HMENU, MB_ICONERROR, MB_OK, WM_INITMENUPOPUP,
 };
 
-use zpack_explorer_core::menu::{build_fallback_menu, build_menu, MenuAction, MENU_ROOT_TITLE};
+use zpack_explorer_core::menu::{build_fallback_menu, build_menu, MenuAction, MenuEntry, MENU_ROOT_TITLE};
 use zpack_explorer_core::suggest::{fetch_plan, SUGGEST_TIMEOUT};
 
 use crate::data_object::selected_paths;
 use crate::dispatch::{HostLauncher, JobDispatch};
-use crate::menu_builder::{fill_popup, insert_root_item};
+use crate::menu_builder::{fill_popup, insert_root_item_with_icon};
 use crate::{catch_panic, object_created, object_released};
 
 /// 右键菜单对象的构造参数
@@ -73,6 +74,7 @@ pub struct ContextMenuHandler {
 impl ContextMenuHandler {
     pub fn new(config: ContextMenuConfig) -> ContextMenuHandler {
         object_created();
+        crate::diag::log("new: 创建菜单对象");
         ContextMenuHandler {
             engine: config.engine,
             dispatch: config.dispatch,
@@ -88,11 +90,17 @@ impl ContextMenuHandler {
     /// 取选中路径；一个都取不到时菜单不出现
     pub fn initialize(&self, data_object: Option<&IDataObject>) -> Result<()> {
         let paths = data_object.map(selected_paths).unwrap_or_default();
+        crate::diag::log(&format!("initialize: data={} paths={:?}", data_object.is_some(), paths));
         self.lock_state().paths = paths;
         Ok(())
     }
 
     /// 一级项 `zpack ▸`；返回值是加了几项（高字 0 = 成功）
+    ///
+    /// 子菜单在这里就灌好推荐。原设想是懒加载（展开时才调 `suggest`），2026-12-28 本机实测：
+    /// **鼠标悬停**展开时资源管理器会把 `WM_INITMENUPOPUP` 转发到 `HandleMenuMsg2`，**键盘**（右箭头）展开时不转发——
+    /// 只靠懒加载，键盘用户看到的永远是降级四项。所以 `suggest` 改在此时同步调（explorer 进程内实测 130–150 ms），
+    /// 失败或超时退回降级四项；`on_init_menu_popup` 保留为刷新通道，鼠标展开时再拉一次拿最新状态。
     pub fn query_context_menu(
         &self,
         hmenu: HMENU,
@@ -112,8 +120,8 @@ impl ContextMenuHandler {
         let Ok(popup) = (unsafe { CreatePopupMenu() }) else {
             return E_FAIL;
         };
-        // 先灌降级四项：宿主不转发 WM_INITMENUPOPUP 时子菜单照样能用
-        let filled = match fill_popup(popup, &build_fallback_menu(&state.paths), &state.paths, id_cmd_first, id_cmd_last) {
+        let entries = self.suggested_entries(&state);
+        let filled = match fill_popup(popup, &entries, &state.paths, id_cmd_first, id_cmd_last) {
             Ok(filled) => filled,
             Err(_) => {
                 unsafe {
@@ -122,12 +130,18 @@ impl ContextMenuHandler {
                 return E_FAIL;
             }
         };
-        if let Err(error) = insert_root_item(hmenu, index_menu, MENU_ROOT_TITLE, id_cmd_first, popup) {
+        // 图标：WIC 失败就没有，菜单照出
+        let icon = crate::icon::menu_icon(HWND::default());
+        if let Err(error) = insert_root_item_with_icon(hmenu, index_menu, MENU_ROOT_TITLE, id_cmd_first, popup, icon) {
             unsafe {
                 let _ = DestroyMenu(popup);
             }
             return error.into();
         }
+        crate::diag::log(&format!(
+             "query: popup={:?} first={id_cmd_first} last={id_cmd_last} paths={} truncated_to_fallback={}",
+            popup.0, state.paths.len(), filled.truncated_to_fallback
+        ));
         state.popup = Some(popup);
         state.id_cmd_first = id_cmd_first;
         state.id_cmd_last = id_cmd_last;
@@ -135,20 +149,39 @@ impl ContextMenuHandler {
         success(1)
     }
 
-    /// 子菜单展开：这时才调 `zpack suggest`（普通右键不碰引擎）
+    /// 引擎给的推荐菜单；引擎缺失 / 失败 / 超时一律退回降级四项
+    fn suggested_entries(&self, state: &MutexGuard<'_, HandlerState>) -> Vec<MenuEntry> {
+        let Some(engine) = self.engine.clone().or_else(crate::locate::engine_path_cached) else {
+            crate::diag::log(&format!("suggest: 引擎缺失（{} 条路径）", state.paths.len()));
+            return build_fallback_menu(&state.paths);
+        };
+        let started = std::time::Instant::now();
+        match fetch_plan(&engine, &state.paths, SUGGEST_TIMEOUT) {
+            Ok(plan) => {
+                crate::diag::log(&format!(
+                    "suggest: 成功 primary={} more={} 耗时 {}ms",
+                    plan.primary.len(), plan.more.len(), started.elapsed().as_millis()
+                ));
+                build_menu(Some(&plan), &state.paths)
+            }
+            Err(error) => {
+                crate::diag::log(&format!("suggest: 失败 {error} 耗时 {}ms engine={}", started.elapsed().as_millis(), engine.display()));
+                build_fallback_menu(&state.paths)
+            }
+        }
+    }
+
+    /// 子菜单展开：系统若转发了 `WM_INITMENUPOPUP` 就再拉一次推荐（刷新）；没转发也无妨，`QueryContextMenu` 已灌好
     pub fn on_init_menu_popup(&self, popup: HMENU) {
         let mut state = self.lock_state();
-        if state.populated || state.popup != Some(popup) {
+        crate::diag::log(&format!(
+            "init_popup: popup={:?} expected={:?} paths={}",
+            popup.0, state.popup.map(|p| p.0), state.paths.len()
+        ));
+        if state.popup != Some(popup) || state.paths.is_empty() {
             return;
         }
-        let Some(engine) = self.engine.clone().or_else(crate::locate::engine_path_cached) else {
-            // 引擎缺失：保持降级项
-            return;
-        };
-        let Ok(plan) = fetch_plan(&engine, &state.paths, SUGGEST_TIMEOUT) else {
-            return;
-        };
-        let entries = build_menu(Some(&plan), &state.paths);
+        let entries = self.suggested_entries(&state);
         let filled = fill_popup(popup, &entries, &state.paths, state.id_cmd_first, state.id_cmd_last)
             .or_else(|_| fill_popup(popup, &build_fallback_menu(&state.paths), &state.paths, state.id_cmd_first, state.id_cmd_last));
         match filled {
@@ -209,6 +242,7 @@ impl ContextMenuHandler {
 
 impl Drop for ContextMenuHandler {
     fn drop(&mut self) {
+        crate::diag::log("drop: 菜单对象销毁");
         object_released();
     }
 }
@@ -262,6 +296,7 @@ impl IContextMenu_Impl for ContextMenuHandler_Impl {
 
 impl IContextMenu2_Impl for ContextMenuHandler_Impl {
     fn HandleMenuMsg(&self, umsg: u32, wparam: WPARAM, _lparam: LPARAM) -> Result<()> {
+        crate::diag::log(&format!("HandleMenuMsg umsg={umsg:#x}"));
         catch_panic(Err(E_FAIL.into()), || {
             if umsg == WM_INITMENUPOPUP {
                 self.on_init_menu_popup(HMENU(wparam.0 as *mut std::ffi::c_void));
@@ -275,6 +310,7 @@ impl IContextMenu2_Impl for ContextMenuHandler_Impl {
 impl IContextMenu3_Impl for ContextMenuHandler_Impl {
     fn HandleMenuMsg2(&self, umsg: u32, wparam: WPARAM, _lparam: LPARAM, plresult: *mut LRESULT) -> Result<()> {
         catch_panic(Err(E_FAIL.into()), || {
+            crate::diag::log(&format!("HandleMenuMsg2 umsg={umsg:#x} wparam={:#x} lparam={:#x}", wparam.0, _lparam.0));
             if umsg == WM_INITMENUPOPUP {
                 self.on_init_menu_popup(HMENU(wparam.0 as *mut std::ffi::c_void));
             }

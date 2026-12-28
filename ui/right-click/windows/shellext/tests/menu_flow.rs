@@ -17,7 +17,11 @@ use zpack_explorer_core::menu::{JobMode, MenuAction};
 use zpack_explorer_shellext::data_object::SingleFormatDataObject;
 use zpack_explorer_shellext::dispatch::JobDispatch;
 use zpack_explorer_shellext::handler::{ContextMenuConfig, ContextMenuHandler};
-use zpack_explorer_shellext::menu_builder::{read_item_ids, read_item_texts, sub_menu_at};
+use zpack_explorer_shellext::menu_builder::{read_item_bitmap, read_item_ids, read_item_texts, sub_menu_at};
+use windows::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
+
+#[path = "zip_bytes.rs"]
+mod zip_bytes;
 
 /// 资源管理器通常给的编号区间
 const ID_CMD_FIRST: u32 = 1;
@@ -174,8 +178,8 @@ fn live_object_count_tracks_instances_and_the_dll_never_unloads() {
 }
 
 #[test]
-fn root_item_is_zpack_with_fallback_submenu_before_expand() {
-    let fixture = open_menu_with_usual_ids(&[r"C:\photos\照片.jpg".to_owned()], None);
+fn root_item_is_zpack_with_fallback_submenu_when_engine_is_missing() {
+    let fixture = open_menu_with_usual_ids(&[r"C:\photos\照片.jpg".to_owned()], Some(PathBuf::from(MISSING_ENGINE)));
     assert_eq!(fixture.added, HRESULT(1));
     assert_eq!(read_item_texts(fixture.parent), vec!["zpack".to_owned()]);
     assert_eq!(texts_of(popup_of(fixture.parent)), FALLBACK_TEXTS.map(str::to_owned).to_vec());
@@ -184,10 +188,10 @@ fn root_item_is_zpack_with_fallback_submenu_before_expand() {
 #[test]
 fn default_only_or_empty_selection_adds_nothing() {
     let paths = vec![r"C:\photos\照片.jpg".to_owned()];
-    let default_only = open_menu(&paths, None, CMF_DEFAULTONLY, ID_CMD_FIRST, ID_CMD_LAST);
+    let default_only = open_menu(&paths, Some(PathBuf::from(MISSING_ENGINE)), CMF_DEFAULTONLY, ID_CMD_FIRST, ID_CMD_LAST);
     assert_eq!(default_only.added, HRESULT(0));
     assert!(read_item_texts(default_only.parent).is_empty());
-    let empty = open_menu_with_usual_ids(&[], None);
+    let empty = open_menu_with_usual_ids(&[], Some(PathBuf::from(MISSING_ENGINE)));
     assert_eq!(empty.added, HRESULT(0));
     assert!(read_item_texts(empty.parent).is_empty());
 }
@@ -195,7 +199,7 @@ fn default_only_or_empty_selection_adds_nothing() {
 #[test]
 fn click_maps_command_offset_to_action_and_paths() {
     let paths = vec![r"C:\photos\照片.jpg".to_owned(), r"C:\photos\b.png".to_owned()];
-    let fixture = open_menu_with_usual_ids(&paths, None);
+    let fixture = open_menu_with_usual_ids(&paths, Some(PathBuf::from(MISSING_ENGINE)));
     click(&fixture, 1).expect("点「压缩为 ZIP」");
     click(&fixture, 0).expect("点根项不算命令");
     let calls = calls_of(&fixture);
@@ -213,7 +217,7 @@ fn click_maps_command_offset_to_action_and_paths() {
 
 #[test]
 fn string_verbs_and_null_info_are_rejected() {
-    let fixture = open_menu_with_usual_ids(&[r"C:\a.txt".to_owned()], None);
+    let fixture = open_menu_with_usual_ids(&[r"C:\a.txt".to_owned()], Some(PathBuf::from(MISSING_ENGINE)));
     click_with_verb(&fixture, c"open".as_ptr() as *const u8).expect_err("字符串动词不是我们的");
     let menu: IContextMenu = fixture.unknown.cast().unwrap();
     assert!(unsafe { menu.InvokeCommand(std::ptr::null()) }.is_err());
@@ -242,7 +246,7 @@ fn expanding_a_foreign_popup_is_ignored() {
 
 #[test]
 fn get_command_string_returns_description_as_help_text() {
-    let fixture = open_menu_with_usual_ids(&[r"C:\a.txt".to_owned()], None);
+    let fixture = open_menu_with_usual_ids(&[r"C:\a.txt".to_owned()], Some(PathBuf::from(MISSING_ENGINE)));
     assert_eq!(utf16_to_string(&help_text_of(&fixture, 1, 128)), "打包为 ZIP 归档");
     assert_eq!(utf16_to_string(&help_text_of(&fixture, 3, 128)), "", "万能入口没有描述");
     assert_eq!(help_text_of(&fixture, 1, TRUNCATED_HELP_TEXT.len()), TRUNCATED_HELP_TEXT.to_vec());
@@ -250,7 +254,7 @@ fn get_command_string_returns_description_as_help_text() {
 
 #[test]
 fn action_items_get_sequential_ids_after_the_root() {
-    let fixture = open_menu_with_usual_ids(&[r"C:\a.txt".to_owned()], None);
+    let fixture = open_menu_with_usual_ids(&[r"C:\a.txt".to_owned()], Some(PathBuf::from(MISSING_ENGINE)));
     let ids = read_item_ids(popup_of(fixture.parent));
     assert_eq!(ids, vec![ID_CMD_FIRST + 1, ID_CMD_FIRST + 2, 0, ID_CMD_FIRST + 3]);
 }
@@ -270,7 +274,7 @@ fn inherent_methods_report_bad_input_as_errors() {
 }
 
 #[test]
-fn real_engine_suggest_plan_replaces_fallback_on_expand() {
+fn real_engine_suggestions_are_ready_at_query_context_menu() {
     let Some(engine) = zpack_explorer_shellext::locate::engine_path_cached() else {
         eprintln!("跳过：本机没有 zpack 引擎");
         return;
@@ -286,7 +290,7 @@ fn real_engine_suggest_plan_replaces_fallback_on_expand() {
     assert!(status.success(), "zpack compress 失败");
     let paths = vec![archive.to_string_lossy().into_owned()];
     let fixture = open_menu_with_usual_ids(&paths, Some(engine));
-    expand(&fixture, popup_of(fixture.parent));
+    // 不展开：QueryContextMenu 返回时推荐就已经在子菜单里（Win10 不转发 WM_INITMENUPOPUP）
     let texts = texts_of(popup_of(fixture.parent));
     assert!(texts.iter().any(|text| text == "解压归档"), "{texts:?}");
     assert!(texts.iter().any(|text| text == "测试归档"), "{texts:?}");
@@ -303,10 +307,44 @@ fn real_engine_suggest_plan_replaces_fallback_on_expand() {
     assert_eq!(calls[0].1, paths);
 }
 
+#[test]
+fn expanding_refreshes_the_submenu_without_breaking_it() {
+    let Some(engine) = zpack_explorer_shellext::locate::engine_path_cached() else {
+        return;
+    };
+    let scratch = tempfile::tempdir().expect("临时目录");
+    let archive = scratch.path().join("x.zip");
+    std::fs::write(&archive, zip_bytes::zip_bytes()).expect("写 zip");
+    let fixture = open_menu_with_usual_ids(&[archive.to_string_lossy().into_owned()], Some(engine));
+    let before = texts_of(popup_of(fixture.parent));
+    assert!(before.iter().any(|text| text == "解压归档"), "{before:?}");
+    expand(&fixture, popup_of(fixture.parent));
+    let after = texts_of(popup_of(fixture.parent));
+    assert_eq!(before, after, "展开刷新后菜单应一致");
+    expand_legacy(&fixture, popup_of(fixture.parent));
+    assert_eq!(texts_of(popup_of(fixture.parent)), after, "旧通道同理");
+}
+
 /// 根项不可点：点了也不该派发任何动作
 #[test]
 fn dispatch_is_not_called_for_the_root_item() {
-    let fixture = open_menu_with_usual_ids(&[r"C:\a.txt".to_owned()], None);
+    let fixture = open_menu_with_usual_ids(&[r"C:\a.txt".to_owned()], Some(PathBuf::from(MISSING_ENGINE)));
     click(&fixture, 0).expect("根项不派发");
     assert!(calls_of(&fixture).is_empty());
+}
+
+#[test]
+fn root_item_carries_the_transparent_two_tone_z_icon() {
+    let scratch = tempfile::tempdir().expect("临时目录");
+    let file = scratch.path().join("a.txt");
+    std::fs::write(&file, b"x").expect("写文件");
+    let fixture = open_menu_with_usual_ids(&[file.to_string_lossy().into_owned()], Some(PathBuf::from(MISSING_ENGINE)));
+    let bitmap = read_item_bitmap(fixture.parent, 0).expect("根项应带图标");
+    // 位图尺寸 = 16 × DPI 缩放，至少 16
+    let mut header = BITMAP { bmType: 0, bmWidth: 0, bmHeight: 0, bmWidthBytes: 0, bmPlanes: 0, bmBitsPixel: 0, bmBits: std::ptr::null_mut() };
+    let got = unsafe { GetObjectW(bitmap.into(), std::mem::size_of::<BITMAP>() as i32, Some(&mut header as *mut BITMAP as *mut c_void)) };
+    assert_eq!(got, std::mem::size_of::<BITMAP>() as i32, "GetObjectW 应返回 BITMAP");
+    assert!(header.bmWidth >= 16 && header.bmWidth <= 64, "宽度 {}", header.bmWidth);
+    assert_eq!(header.bmWidth, header.bmHeight, "图标应是正方形");
+    assert_eq!(header.bmBitsPixel, 32);
 }
