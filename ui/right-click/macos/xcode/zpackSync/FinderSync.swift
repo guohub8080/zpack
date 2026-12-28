@@ -57,19 +57,25 @@ class FinderSync: FIFinderSync {
     // 菜单构建时的选中快照（动作触发时菜单已关，selectedItemURLs 可能失效）
     private var selectionSnapshot: [String] = []
 
+    // FIFinderSync 跨 XPC 往返 Finder.app 时不会序列化 NSMenuItem.representedObject，
+    // 必须改用整数 tag（以及标题兜底）映射动作载荷
+    private var actionPayloadsByTag: [Int: MenuActionPayload] = [:]
+    private var actionPayloadsByTitle: [String: MenuActionPayload] = [:]
+    private var nextActionTag: Int = 1
+
     // 超过此数量时加 `--no-probe` 跳过磁盘魔数探测，确保超大选区右键菜单毫秒级弹出
     private static let fastNoProbeThreshold = 60
 
     // 主菜单直接平铺的推荐动作上限，超出部分收入「更多工具 ▸」子菜单保持菜单克制
     private static let maxPrimaryVisible = 7
 
-    // zpack 二进制定位（内嵌 > /usr/local/bin > 仓库产物）
+    // zpack 二进制定位（宿主包内 Resources/zpack > /usr/local/bin > 仓库产物）
+    // 注意：bundleURL 为 .../Contents/PlugIns/zpackSync.appex，向上两层已是 .../Contents，绝不可再拼 Contents
     private var zpackPath: String {
         let bundle = Bundle(for: FinderSync.self)
         let hostResourcesURL = bundle.bundleURL
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("Contents")
             .appendingPathComponent("Resources")
             .appendingPathComponent("zpack")
         if FileManager.default.isExecutableFile(atPath: hostResourcesURL.path) {
@@ -98,11 +104,22 @@ class FinderSync: FIFinderSync {
         guard !items.isEmpty else { return NSMenu() }
 
         let paths = items.map(\.path)
+        // 沙箱内子进程无法 stat 任意用户目录：用 Finder URL 自带的目录标记补尾斜杠供 `zpack suggest` 准确识别文件夹
+        let probePaths = items.map { url -> String in
+            let isDir = url.hasDirectoryPath || ((try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
+            if isDir && !url.path.hasSuffix("/") {
+                return url.path + "/"
+            }
+            return url.path
+        }
         selectionSnapshot = paths
+        actionPayloadsByTag.removeAll()
+        actionPayloadsByTitle.removeAll()
+        nextActionTag = 1
         diag("menu 构建：选中 \(paths.count) 项")
 
         let submenu = NSMenu()
-        if let plan = fetchSuggestPlan(for: paths) {
+        if let plan = fetchSuggestPlan(for: probePaths) {
             populateSubmenu(submenu, plan: plan, paths: paths)
         } else {
             populateFallbackSubmenu(submenu, paths: paths)
@@ -248,19 +265,36 @@ class FinderSync: FIFinderSync {
         submenu.addItem(makeOpenHomeMenuItem(paths: paths))
     }
 
+    private func registerAction(_ payload: MenuActionPayload, on item: NSMenuItem) {
+        let tag = nextActionTag
+        nextActionTag += 1
+        item.tag = tag
+        actionPayloadsByTag[tag] = payload
+        actionPayloadsByTitle[item.title] = payload
+    }
+
     private func makeActionMenuItem(action: SuggestActionData, paths: [String]) -> NSMenuItem {
         let isGui = action.mode != "direct" || (action.cli_args?.isEmpty ?? true)
         let displayTitle = isGui ? "\(action.title)…" : action.title
         let item = NSMenuItem(title: displayTitle, action: #selector(triggerAction(_:)), keyEquivalent: "")
         item.target = self
         item.toolTip = action.description
-        item.representedObject = MenuActionPayload(
-            mode: isGui ? "gui" : "direct",
-            title: action.title,
-            pageId: action.page_id,
-            hashMode: action.hash_mode,
-            cliArgs: isGui ? nil : action.cli_args,
-            paths: paths
+        let normalizedCliArgs: [String]? = isGui ? nil : action.cli_args?.map { arg in
+            if arg.count > 1 && arg.hasSuffix("/") {
+                return String(arg.dropLast())
+            }
+            return arg
+        }
+        registerAction(
+            MenuActionPayload(
+                mode: isGui ? "gui" : "direct",
+                title: action.title,
+                pageId: action.page_id,
+                hashMode: action.hash_mode,
+                cliArgs: normalizedCliArgs,
+                paths: paths
+            ),
+            on: item
         )
         return item
     }
@@ -277,13 +311,16 @@ class FinderSync: FIFinderSync {
         } else {
             targetArgs = ["compress"] + paths
         }
-        item.representedObject = MenuActionPayload(
-            mode: "direct",
-            title: "压缩为 TAR.GZ",
-            pageId: "compress",
-            hashMode: nil,
-            cliArgs: targetArgs,
-            paths: paths
+        registerAction(
+            MenuActionPayload(
+                mode: "direct",
+                title: "压缩为 TAR.GZ",
+                pageId: "compress",
+                hashMode: nil,
+                cliArgs: targetArgs,
+                paths: paths
+            ),
+            on: item
         )
         return item
     }
@@ -291,13 +328,16 @@ class FinderSync: FIFinderSync {
     private func makeOpenHomeMenuItem(paths: [String]) -> NSMenuItem {
         let item = NSMenuItem(title: "在 zpack 万能入口打开…", action: #selector(triggerAction(_:)), keyEquivalent: "")
         item.target = self
-        item.representedObject = MenuActionPayload(
-            mode: "gui",
-            title: "万能入口",
-            pageId: "home",
-            hashMode: nil,
-            cliArgs: nil,
-            paths: paths
+        registerAction(
+            MenuActionPayload(
+                mode: "gui",
+                title: "万能入口",
+                pageId: "home",
+                hashMode: nil,
+                cliArgs: nil,
+                paths: paths
+            ),
+            on: item
         )
         return item
     }
@@ -305,8 +345,8 @@ class FinderSync: FIFinderSync {
     // MARK: - 动作派发（写自家沙箱容器任务文件 + 无参唤醒非沙箱宿主）
 
     @objc private func triggerAction(_ sender: NSMenuItem) {
-        guard let payload = sender.representedObject as? MenuActionPayload else {
-            diag("triggerAction 缺少 representedObject")
+        guard let payload = actionPayloadsByTag[sender.tag] ?? actionPayloadsByTitle[sender.title] else {
+            diag("triggerAction 未命中 tag=\(sender.tag) title=\(sender.title)")
             return
         }
         let resolvedPaths = payload.paths.isEmpty ? selectedPaths() : payload.paths

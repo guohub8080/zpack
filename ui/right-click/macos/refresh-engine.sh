@@ -34,7 +34,8 @@ fi
 if [ -d "$HOST" ]; then
   [ -n "$IDENTITY" ] || { echo "✗ 无 Apple Development 证书，无法重签 Finder 宿主"; exit 1; }
   embed_engine "$HOST"
-  # 与 build-xcode.sh 同款签名：Apple Development + Hardened Runtime（appex 未动，无需重签）
+  # 与 build-xcode.sh 同款签名：先签内嵌引擎再签宿主（均带 Hardened Runtime，appex 未动无需重签）
+  codesign --force --sign "$IDENTITY" --options runtime "$HOST/Contents/Resources/zpack"
   codesign --force --sign "$IDENTITY" --options runtime "$HOST"
   codesign --verify --deep --strict "$HOST"
   echo "✓ 已刷新 ${HOST}"

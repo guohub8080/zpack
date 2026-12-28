@@ -1,6 +1,6 @@
 ---
 id: rightclick-001-macos-smart-context-menu
-status: READY_FOR_REVIEW
+status: IN_PROGRESS
 owner: rightclick-worker
 base_commit: a535e37
 platforms_required:

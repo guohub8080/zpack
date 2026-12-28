@@ -67,7 +67,8 @@ print("✓ Info.plist 图标声明")
 PYEOF
 xattr -cr "$APP"  # 清资源叉（bin/zpack 的 Finder 自定义图标会让 codesign 拒签）
 
-echo "── 签名（先内后外；appex 必带 --options runtime——裸签抹掉 Hardened Runtime=macOS 26 拒载）──"
+echo "── 签名（先内后外；appex 与内嵌引擎必带 --options runtime——裸签抹掉 Hardened Runtime=macOS 26 拒载）──"
+codesign --force --sign "$IDENTITY" --options runtime "$APP/Contents/Resources/zpack"
 codesign --force --sign "$IDENTITY" --options runtime --preserve-metadata=entitlements \
   "$APP/Contents/PlugIns/zpackSync.appex"
 codesign --force --sign "$IDENTITY" --options runtime "$APP"
