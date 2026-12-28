@@ -20,6 +20,7 @@ if [ ! -f "$PREFIX/lib/libjxl.a" ]; then
     git clone --depth 1 --branch v0.11.1 --recursive https://github.com/libjxl/libjxl.git
   fi
   cmake -S libjxl -B libjxl-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
     -DJPEGXL_ENABLE_BENCHMARK=OFF -DJPEGXL_ENABLE_EXAMPLES=OFF -DJPEGXL_ENABLE_MANPAGES=OFF \
     -DJPEGXL_ENABLE_JNI=OFF -DJPEGXL_ENABLE_SJPEG=OFF -DJPEGXL_ENABLE_OPENEXR=OFF \
@@ -41,6 +42,7 @@ if [ ! -f "$PREFIX/lib/libaom.a" ]; then
     git clone --depth 1 --branch v3.11.0 https://aomedia.googlesource.com/aom
   fi
   cmake -S aom -B aom-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
     -DENABLE_TESTS=0 -DENABLE_EXAMPLES=0 -DENABLE_DOCS=0 -DENABLE_TOOLS=0 \
     -DENABLE_TEST_DATA=0 -DCONFIG_AV1_ENCODER=1
@@ -73,16 +75,28 @@ if [ ! -f "$PREFIX/lib/libx264.a" ]; then
   echo "✓ x264 → $PREFIX"
 fi
 
-# libx265（GPL——hevc 软编）
+# libx265（GPL——hevc 软编；使用 Bitbucket 官方源，code.videolan.org 镜像已要求认证）
 if [ ! -f "$PREFIX/lib/libx265.a" ]; then
   cd "$SRC"
-  [ -d x265 ] || git clone --depth 1 https://code.videolan.org/videolan/x265.git
-  cmake -S x265/source -B x265-build -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=OFF     -DENABLE_CLI=OFF -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib
+  if [ ! -d x265 ]; then
+    for attempt in 1 2 3; do
+      rm -rf x265
+      git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git x265 && break
+      sleep 5
+    done
+    [ -d x265 ] || { echo "✗ x265 克隆失败" >&2; exit 1; }
+  fi
+  rm -rf x265/.git
+  printf 'releasetag: 4.1\nreleasetagdistance: 0\nrepositorychangeset: zpackbuild\n' > x265/x265Version.txt
+  cmake -S x265/source -B x265-build -DCMAKE_BUILD_TYPE=Release -DENABLE_SHARED=OFF \
+    -DENABLE_CLI=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib
   cmake --build x265-build -j "$JOBS" && cmake --install x265-build
   echo "✓ x265 → $PREFIX"
 fi
-# x265 cmake 不装 pc（模板在源码树未处理）——手写一份带静态闭包（无条件：.a 在则构建块跳过也要补）
-if [ -f "$PREFIX/lib/libx265.a" ] && [ ! -s "$PREFIX/lib/pkgconfig/x265.pc" ]; then
+# 统一覆写带完整 C++ 静态闭包的 x265.pc（新版 x265 自装的 pc 把 -lc++ 放在 Libs.private）
+if [ -f "$PREFIX/lib/libx265.a" ]; then
+  mkdir -p "$PREFIX/lib/pkgconfig"
   cat > "$PREFIX/lib/pkgconfig/x265.pc" <<PC
 Name: x265
 Description: H.265/HEVC video encoder
@@ -92,11 +106,15 @@ Cflags: -I$PREFIX/include
 PC
 fi
 
-# libmp3lame（mp3 编码——ffmpeg 无原生 mp3 编码器）
+# libmp3lame（mp3 编码——ffmpeg 无原生 mp3 编码器；--disable-frontend 避开 Xcode 16+ clang 隐式声明报错）
 if [ ! -f "$PREFIX/lib/libmp3lame.a" ]; then
   cd "$SRC"
-  [ -d lame ] || { curl -sL https://sourceforge.net/projects/lame/files/lame/3.100/lame-3.100.tar.gz/download -o lame.tar.gz && mkdir lame && tar xzf lame.tar.gz -C lame --strip-components=1; }
-  cd lame && ./configure --prefix="$PREFIX" --disable-shared --enable-static --disable-dependency-tracking
+  [ -d lame ] || {
+    curl -fSL --retry 3 "https://downloads.sourceforge.net/project/lame/lame/3.100/lame-3.100.tar.gz" -o lame.tar.gz \
+      || curl -fSL --retry 3 "https://sourceforge.net/projects/lame/files/lame/3.100/lame-3.100.tar.gz/download" -o lame.tar.gz
+    mkdir lame && tar xzf lame.tar.gz -C lame --strip-components=1
+  }
+  cd lame && ./configure --prefix="$PREFIX" --disable-shared --enable-static --disable-frontend --disable-dependency-tracking
   make -j "$JOBS" && make install
   echo "✓ lame → $PREFIX"
 fi
@@ -105,7 +123,9 @@ fi
 if [ ! -f "$PREFIX/lib/libopus.a" ]; then
   cd "$SRC"
   [ -d opus ] || git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus.git
-  cmake -S opus -B opus-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF     -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DOPUS_BUILD_SHARED_LIBRARY=OFF -DBUILD_TESTING=OFF
+  cmake -S opus -B opus-build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DOPUS_BUILD_SHARED_LIBRARY=OFF -DBUILD_TESTING=OFF
   cmake --build opus-build -j "$JOBS" && cmake --install opus-build
   echo "✓ opus → $PREFIX"
 fi
@@ -122,14 +142,22 @@ fi
 # ── FFmpeg n9.0 全静态（库 + CLI 程序；2026-11-09 用户定案 8.1.2→9.0，与 Windows 产线对齐）──
 cd "$SRC"
 if [ ! -d ffmpeg ]; then
-  git clone --depth 1 --branch n9.0 https://github.com/FFmpeg/FFmpeg.git
+  for attempt in 1 2 3; do
+    rm -rf ffmpeg
+    git clone --depth 1 --branch n9.0 https://github.com/FFmpeg/FFmpeg.git ffmpeg && break
+    sleep 5
+  done
+  [ -d ffmpeg ] || { echo "✗ ffmpeg 克隆失败" >&2; exit 1; }
 fi
 cd ffmpeg
 if [ ! -f "$PREFIX/lib/libavcodec.a" ] || [ ffmpeg -nt "$PREFIX/lib/libavcodec.a" ]; then
+  # 隔离 Runner 预装 Homebrew pkg-config（如 sdl2 / xz-lzma / zstd），确保静态库仅依赖系统出厂框架与 prefix/lib
+  export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
   export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
   ./configure --prefix="$PREFIX" --disable-shared --enable-static \
+    --pkg-config-flags="--static" \
     --disable-debug --disable-doc --disable-ffplay \
-    --disable-xlib --disable-libxcb \
+    --disable-xlib --disable-libxcb --disable-sdl2 --disable-lzma --disable-alsa --disable-sndio \
     --enable-libjxl --enable-libaom \
     --enable-gpl --enable-libx264 --enable-libx265 --enable-libmp3lame --enable-libopus --enable-libvpx \
     --enable-videotoolbox --enable-pthreads \

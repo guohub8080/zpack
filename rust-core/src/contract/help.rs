@@ -29,6 +29,12 @@ const SUGGESTION_ORDER: &[&str] = &[
     "office",
     "json",
     "burn",
+    "ebook",
+    "font",
+    "qr",
+    "rename",
+    "subtitle",
+    "suggest",
     "completion",
 ];
 
@@ -212,8 +218,12 @@ mod tests {
     #[test]
     fn unknown_command_texts() {
         assert_eq!(
+            unknown_command_error("frobnicate"),
+            "Error: unknown command \"frobnicate\" for \"zpack\"\nRun 'zpack --help' for usage.\n"
+        );
+        assert_eq!(
             unknown_command_error("foo"),
-            "Error: unknown command \"foo\" for \"zpack\"\nRun 'zpack --help' for usage.\n"
+            "Error: unknown command \"foo\" for \"zpack\"\n\nDid you mean this?\n\tfont\n\nRun 'zpack --help' for usage.\n"
         );
         assert_eq!(
             unknown_command_error("compres"),
