@@ -349,7 +349,7 @@ export function QrStyleInspector({
 
   const specSummary = `容错 ${style.ecLevel} · ${
     isNull(style.lockedVersion) ? "自动版本" : `V${style.lockedVersion}`
-  } · 边距 ${style.margin}`;
+  }`;
 
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -1365,27 +1365,6 @@ export function QrStyleInspector({
             className="w-[292px]"
             options={QR_VERSION_OPTIONS}
           />
-        </div>
-
-        <div className="flex items-center gap-3 px-4 py-2.5">
-          <span className="w-[76px] shrink-0 text-[13px] text-[var(--foreground)]">
-            码边距静区
-          </span>
-          <div className="min-w-0 flex-1">
-            <Slider
-              value={style.margin}
-              min={0}
-              max={6}
-              step={1}
-              onChange={(val) =>
-                onChangeStyle((prev) => ({ ...prev, margin: val }))
-              }
-              ariaLabel="二维码静区边距"
-            />
-          </div>
-          <span className="w-12 shrink-0 text-right font-mono text-[12px] tabular-nums text-[var(--muted-foreground)]">
-            {style.margin} 格
-          </span>
         </div>
       </CollapsibleStyleCard>
     </div>

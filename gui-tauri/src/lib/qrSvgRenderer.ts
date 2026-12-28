@@ -255,6 +255,121 @@ export function renderEyeMarkup(
   ].join("");
 }
 
+/**
+ * 将所有激活的方形数据模块合并为极少的无缝连续 SVG 轮廓路径（有向边界追踪）：
+ * 相邻两个黑块共享的内边完全抵消、不再绘制，彻底消除浏览器/Canvas 抗锯齿在独立 `<rect>` 之间产生的割裂细缝。
+ */
+function buildMergedSquarePath(
+  size: number,
+  margin: number,
+  isActive: (row: number, col: number) => boolean,
+): string {
+  // 有向边界段：起点 (x1,y1) -> 终点 (x2,y2)，顺时针环绕黑块外沿、逆时针环绕内部白洞
+  interface DirectedEdge {
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    dx: number;
+    dy: number;
+    used: boolean;
+  }
+
+  const edges: DirectedEdge[] = [];
+  const outgoing = new Map<string, number[]>();
+
+  const addEdge = (x1: number, y1: number, x2: number, y2: number) => {
+    const idx = edges.length;
+    edges.push({ x1, y1, x2, y2, dx: x2 - x1, dy: y2 - y1, used: false });
+    const key = `${x1},${y1}`;
+    const bucket = outgoing.get(key);
+    if (bucket) {
+      bucket.push(idx);
+    } else {
+      outgoing.set(key, [idx]);
+    }
+  };
+
+  for (let row = 0; row < size; row += 1) {
+    for (let col = 0; col < size; col += 1) {
+      if (!isActive(row, col)) continue;
+      if (!isActive(row - 1, col)) addEdge(col, row, col + 1, row);
+      if (!isActive(row, col + 1)) addEdge(col + 1, row, col + 1, row + 1);
+      if (!isActive(row + 1, col)) addEdge(col + 1, row + 1, col, row + 1);
+      if (!isActive(row, col - 1)) addEdge(col, row + 1, col, row);
+    }
+  }
+
+  const loops: string[] = [];
+
+  for (let startIdx = 0; startIdx < edges.length; startIdx += 1) {
+    if (edges[startIdx].used) continue;
+
+    const points: Array<[number, number]> = [];
+    let currentIdx = startIdx;
+
+    while (true) {
+      const edge = edges[currentIdx];
+      if (edge.used) break;
+      edge.used = true;
+      points.push([edge.x1, edge.y1]);
+
+      const nextCandidates = outgoing.get(`${edge.x2},${edge.y2}`);
+      if (!nextCandidates || nextCandidates.length === 0) break;
+
+      const available = nextCandidates.filter((candIdx) => !edges[candIdx].used);
+      if (available.length === 0) break;
+
+      if (available.length === 1) {
+        currentIdx = available[0];
+        continue;
+      }
+
+      // 对角棋盘格拐点（入度/出度均为 2）：优先右转（顺时针保持各自封闭，不自交）
+      const rightDx = -edge.dy;
+      const rightDy = edge.dx;
+      const preferred = available.find(
+        (candIdx) => edges[candIdx].dx === rightDx && edges[candIdx].dy === rightDy,
+      );
+      currentIdx = defaultTo(preferred, available[0]);
+    }
+
+    if (points.length < 3) continue;
+
+    // 合并共线连续顶点，生成最紧凑的 H / V 正交轮廓指令
+    const simplified: Array<[number, number]> = [];
+    const totalPts = points.length;
+    for (let idx = 0; idx < totalPts; idx += 1) {
+      const prev = points[(idx - 1 + totalPts) % totalPts];
+      const curr = points[idx];
+      const next = points[(idx + 1) % totalPts];
+      const sameX = prev[0] === curr[0] && curr[0] === next[0];
+      const sameY = prev[1] === curr[1] && curr[1] === next[1];
+      if (!sameX && !sameY) {
+        simplified.push(curr);
+      }
+    }
+
+    if (simplified.length < 3) continue;
+
+    const first = simplified[0];
+    const cmds: string[] = [`M${first[0] + margin},${first[1] + margin}`];
+    for (let idx = 1; idx < simplified.length; idx += 1) {
+      const prev = simplified[idx - 1];
+      const curr = simplified[idx];
+      if (curr[0] === prev[0]) {
+        cmds.push(`V${curr[1] + margin}`);
+      } else {
+        cmds.push(`H${curr[0] + margin}`);
+      }
+    }
+    cmds.push("Z");
+    loops.push(cmds.join(""));
+  }
+
+  return loops.join("");
+}
+
 /** 绘制数据模块集合（自动避开 3 个 7×7 定位码眼与可选中心 Logo 挖空区） */
 export function renderDataModulesMarkup(
   matrix: QrMatrixData,
@@ -278,6 +393,13 @@ export function renderDataModulesMarkup(
     }
     return isDarkAt(rows, row, col, size);
   };
+
+  if (dotShape === "square") {
+    const mergedPath = buildMergedSquarePath(size, margin, isActive);
+    return mergedPath
+      ? `<path d="${mergedPath}" fill="${fillPaint}" fill-rule="evenodd"/>`
+      : "";
+  }
 
   const chunks: string[] = [];
 
@@ -343,12 +465,6 @@ export function renderDataModulesMarkup(
       const cy = py + 0.5;
 
       switch (dotShape) {
-        case "square": {
-          chunks.push(
-            `<rect x="${px}" y="${py}" width="1.02" height="1.02" fill="${fillPaint}"/>`,
-          );
-          break;
-        }
         case "liquid":
         case "round-liquid": {
           const top = isActive(row - 1, col);
@@ -360,8 +476,12 @@ export function renderDataModulesMarkup(
           const tr = !top && !right ? radius : 0;
           const br = !bottom && !right ? radius : 0;
           const bl = !bottom && !left ? radius : 0;
+          // 仅向存在相邻黑块的一侧内延 0.18 格消除亚像素抗锯齿缝，外轮廓严格齐边零外溢
+          const overlap = 0.18;
+          const extW = right ? 1 + overlap : 1;
+          const extH = bottom ? 1 + overlap : 1;
           chunks.push(
-            `<path d="${roundedCornerRectPath(px - 0.01, py - 0.01, 1.02, 1.02, tl, tr, br, bl)}" fill="${fillPaint}"/>`,
+            `<path d="${roundedCornerRectPath(px, py, extW, extH, tl, tr, br, bl)}" fill="${fillPaint}"/>`,
           );
           break;
         }
@@ -488,7 +608,7 @@ function buildInnerQrSvg(
   boxSize: number,
   idPrefix: string,
 ): string {
-  const margin = Math.max(0, Math.min(6, Math.round(style.margin)));
+  const margin = Math.max(0, Math.min(12, Math.round(style.margin)));
   const total = matrix.size + margin * 2;
   const logoHref = resolveLogoHref(style);
   const hasLogo = logoHref.length > 0;

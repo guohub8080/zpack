@@ -17,6 +17,7 @@ import { SurfaceCard } from "@/components/ui/Card";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { Select } from "@/components/ui/Select";
 import { OpenSettingRow, OutputDirField } from "@/components/ui/SettingRow";
+import { Slider } from "@/components/ui/Slider";
 import { useApp, type QrPageTab } from "@/context/AppContext";
 import {
   computeNewImageOutput,
@@ -66,6 +67,14 @@ const EXPORT_DIALOG_FILTERS: Record<QrExportFormat, { title: string; name: strin
   svg: { title: "导出无损矢量 SVG 二维码", name: "SVG 矢量图", ext: "svg" },
   pdf: { title: "导出高清 PDF 二维码卡片", name: "PDF 文档", ext: "pdf" },
 };
+
+const PADDING_QUICK_PRESETS: { value: number; label: string }[] = [
+  { value: 0, label: "无 (0)" },
+  { value: 1, label: "窄 (1)" },
+  { value: 2, label: "标准 (2)" },
+  { value: 4, label: "宽 (4)" },
+  { value: 6, label: "超宽 (6)" },
+];
 
 const CHECKERBOARD_PREVIEW_STYLE: React.CSSProperties = {
   backgroundImage:
@@ -397,6 +406,14 @@ export function QrCodePage() {
     exportFormat === "jpg" &&
     (style.bgMode === "transparent" || style.bgCornerRadius > 0 || style.framePreset !== "none");
 
+  const estimatedPaddingPx = useMemo(() => {
+    if (!matrix || style.margin <= 0) {
+      return 0;
+    }
+    const totalModules = matrix.size + style.margin * 2;
+    return Math.round((effectiveExportWidth * style.margin) / totalModules);
+  }, [matrix, style.margin, effectiveExportWidth]);
+
   return (
     <div
       className={cn(
@@ -551,6 +568,53 @@ export function QrCodePage() {
                         className="h-8.5 w-[96px] rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-right font-mono text-[12.5px] tabular-nums text-[var(--foreground)] focus:border-[var(--primary)] focus:outline-none"
                       />
                     )}
+                  </div>
+                </OpenSettingRow>
+
+                <OpenSettingRow label="留白边距" hint="图边到码的空隙" alignTop>
+                  <div className="space-y-2">
+                    <div className="flex items-center gap-3">
+                      <div className="min-w-0 flex-1">
+                        <Slider
+                          value={style.margin}
+                          min={0}
+                          max={12}
+                          step={1}
+                          onChange={(val) =>
+                            setStyle((prev) => ({ ...prev, margin: val }))
+                          }
+                          ariaLabel="二维码留白边距（模块格数）"
+                        />
+                      </div>
+                      <span className="shrink-0 font-mono text-[12px] tabular-nums text-[var(--muted-foreground)]">
+                        {style.margin} 格
+                        {style.framePreset === "none" && matrix
+                          ? ` · 约 ${estimatedPaddingPx} px`
+                          : ""}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {PADDING_QUICK_PRESETS.map((preset) => {
+                        const active = style.margin === preset.value;
+                        return (
+                          <button
+                            key={preset.value}
+                            type="button"
+                            onClick={() =>
+                              setStyle((prev) => ({ ...prev, margin: preset.value }))
+                            }
+                            className={cn(
+                              "cursor-pointer rounded-md border px-2 py-0.5 text-[11.5px] transition-colors",
+                              active
+                                ? "border-[var(--primary)] bg-[color-mix(in_srgb,var(--primary)_10%,var(--surface))] font-medium text-[var(--primary)]"
+                                : "border-[var(--border)] bg-[var(--surface)] text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]",
+                            )}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </OpenSettingRow>
 
