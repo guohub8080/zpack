@@ -1,6 +1,6 @@
 ---
 name: zpack
-description: 单二进制零依赖文档媒体工具箱（stdout 恒一条 JSON、exit 0/1）。压缩/解压（zip/7z/tar 系写，26 种读格式含 7z/rar/分卷/加密）；归档互转与 hash 校验；视频 convert/compress/clip/merge/rotate/screenshot/cover/m3u8 离线合并/字幕互转；音频互转混音压缩；图片 convert/compress/resize/旋转/裁切/水印/调色/长图拼接/HEIC/SVG/ICNS/QOI/PSD/EXE 图标/双向实况照片/单文件内嵌 PP-OCRv5 离线识字与多模式隐私打码；离线二维码生码/多码识别/A4 拼版 PDF；PDF 编辑/合并/拆分/压缩/加解密/内嵌原图提取/扫描页 PP-OCRv5 提文字；Office 转新版/宏清理/表格互转/文本提取/原图提取（含旧版 DOC/XLS/PPT 内存直提）/OFD 发票转矢量 PDF；字体 WOFF2 全向互转、skera 子集化+自动 CSS、70KB 词频网页分包与 TTC 合集直选；免 Calibre 电子书与漫画互转；光盘刻录；内置 ffmpeg CLI 全量透传。
+description: 单二进制零依赖文档媒体工具箱（stdout 恒一条 JSON、exit 0/1）。压缩/解压（zip/7z/tar 系写，26 种读格式含 7z/rar/分卷/加密）；归档互转与 hash 校验；视频 convert/compress/clip/merge/rotate/screenshot/cover/m3u8 离线合并/字幕互转；音频互转混音压缩；图片 convert/compress/resize/旋转/裁切/水印/调色/长图拼接/HEIC/SVG/ICNS/QOI/PSD/EXE 图标/双向实况照片/单文件内嵌 PP-OCRv5 离线识字与多模式隐私打码；离线二维码生码/多码识别/A4 拼版 PDF；PDF 编辑/合并/拆分/压缩/加解密/内嵌原图提取/扫描页 PP-OCRv5 提文字；Office 转新版/宏清理/表格互转/文本提取/原图提取（含旧版 DOC/XLS/PPT 内存直提）/OFD 发票转矢量 PDF；字体 WOFF2 全向互转、skera 子集化+自动 CSS、70KB 词频网页分包与 TTC 合集直选；免 Calibre 电子书与漫画互转；跨平台光盘刻录与 RW 整盘擦写；按选中路径 suggest 智能推荐操作；内置 ffmpeg CLI 全量透传。
 ---
 
 # zpack 参考手册
@@ -9,7 +9,7 @@ description: 单二进制零依赖文档媒体工具箱（stdout 恒一条 JSON�
 
 | 项 | 规则 |
 |---|---|
-| stdout | 恒一条 JSON：成功 `{"is_success":true,"data":{...}}`；失败 `{"is_success":false,"error_info":"人类可读原因"}`。例外（纯文本）：`base64 encode/decode`（无 --output）、`crypto encrypt/decrypt`（无 --output）、`crypto password`、`crypto uuid`、`skill`、`ffmpeg`（原版透传） |
+| stdout | 恒一条 JSON：成功 `{"is_success":true,"data":{...}}`；失败 `{"is_success":false,"error_info":"人类可读原因"}`。例外（纯文本）：`base64 encode/decode`（无 --output）、`crypto encrypt/decrypt`（无 --output）、`crypto password`、`crypto uuid`、`json get`、`skill`（无 --install）、`ffmpeg`（原版透传） |
 | 退出码 | 成功 0 / 失败 1。判定类（`test`、`hash --expect`、`hash --check`）结论为否时 exit 1 但 JSON 仍带完整 data 字段 |
 | stderr | 过程日志（进度条/警告/钳制提示），可整体忽略（`2>/dev/null`）不影响结果判断 |
 | 确定性 | 同输入产出字节确定；数值旗标非法/越界即报错退出；未知旗标静默忽略 |
@@ -35,7 +35,7 @@ zpack compress <目录|文件...> --output <路径> [旗标]
 
 写格式由 `--output` 扩展名决定：`.zip`（缺省）/`.7z`/`.tar`/`.tar.gz`/`.tgz`/`.tar.xz`/`.tar.bz2`/`.tar.zst`（`.7z` = 官方 7-Zip C++ 引擎静态直调，AES-256 加密连文件名一起加密）。
 
-旗标：`--password <值>`（zip AES-256；7z AES-256 连文件名加密）| `--password-table <文件>`（逐文件密码，行格式 `匹配模式=密码`）| `--volume-size <体积|模板>`（分卷 `.001/.002...`；整档 ≤ 单卷不分卷；模板 `gmail`25MB `cd`=`vcd`700MB `cd650`650MB `fat32` `dvd`=`dvd5`4.7GB `dvd9`8.5GB `bd`=`bd25` `bd50`；下限 64KB）| `--level <0-9>`（缺省 6，0=仅存储）| `--jobs <1-64>`（缺省 min(核数,8)）| `--exclude <glob>`（可多次）| `--comment <文本|@文件>` | `--temp-dir <目录>` | `--quiet`
+旗标：`--password <值>`（zip AES-256；7z AES-256 连文件名加密）| `--password-table <文件>`（逐文件密码，行格式 `匹配模式=密码`）| `--volume-size <体积|模板>`（分卷 `.001/.002...`；整档 ≤ 单卷不分卷；模板 `gmail`25MB `cd`=`vcd`700MB `cd650`650MB `fat32` `dvd`=`dvd5`4.7GB `dvd9`8.5GB `bd`=`bd25` `bd50`；下限 64KB）| `--level <0-9>`（缺省 6，0=仅存储）| `--jobs <1-64>`（缺省 min(核数,32)）| `--exclude <glob>`（可多次）| `--comment <文本|@文件>` | `--temp-dir <目录>` | `--quiet`
 
 行为：目录以目录名为包内根；多文件平铺包根；已存在覆盖；空目录不保留；`.zpackignore`（gitignore 语义）自动生效；缺省排除 `.DS_Store`/`__MacOSX`/`Thumbs.db`/`desktop.ini`/`._*`。
 
@@ -300,21 +300,37 @@ zpack json ok                # stdin 读信封 JSON，is_success → exit 0/1
 
 ### 3.16 burn——光盘镜像与刻录
 
-用途：枚举光驱与介质状态、镜像烧录与目录/多文件直刻（macOS 原生 `drutil`/`hdiutil`、Linux `xorriso`、Windows 原生 IMAPI2 COM，全平台零外置依赖）。
+用途：枚举刻录机与盘片容量、现成镜像烧录、目录/多文件进程内构筑 ISO9660+Joliet+Rock Ridge（>4GiB 自动 UDF 1.50 桥接）镜像直刻、多区段续刻与可擦写光盘整盘擦除重烧（macOS 原生 DiscRecording、Linux `xorriso`、Windows 原生 IMAPI2 COM，全平台零外置依赖）。
 
 ```
-zpack burn devices                                 # 枚举刻录机与介质状态（支持多光驱）
-zpack burn <镜像.iso> [--device <设备>] [--close] [--blank]
-zpack burn <目录|文件...> [--device <设备>] [--close] [--mode <multi|mastered|live>] [--blank]
+zpack burn devices
+    # 枚举刻录机与介质：{"devices":[{"index":0,"path":"...","vendor":"...","product":"...","media":"DVD+RW","status":"appendable","total_bytes":N,"used_bytes":N,"free_bytes":N}]}（空字段不出；无光驱返回空数组）
+zpack burn <镜像.iso> [--device <0>] [--speed <倍速>] [--close] [--blank] [--no-eject]
+zpack burn <目录|文件...> [--device <0>] [--speed <倍速>] [--volid <卷标>] [--mode <multi|mastered>] [--on-conflict <rename|skip|overwrite|fail>] [--close] [--blank] [--no-eject] [--temp-dir <目录>]
 ```
 
-默认多区段可追加，`--close` 封盘定稿；目录/多输入自动聚临时舞台生成 ISO9660+Joliet+UDF 桥接镜像；`.iso` 与普通文件混排拒绝；`--blank` 按介质自动擦除（DVD+RW 免擦）。
+语义：
+- 默认 `--mode multi`（多区段可追加，跨 Windows / macOS / 麒麟 Linux 通用）；`--close` 或 `--mode mastered` 烧完封盘定稿。
+- 多区段追加遇到与原盘同名文件时，由 `--on-conflict <rename|skip|overwrite|fail>` 控制（改名保留 / 跳过新文件 / 新区段目录表覆盖隐藏旧文件 / 立即报错中止；注意一次性刻录盘覆盖或隐藏旧文件不会释放旧区段已占用的物理扇区）。
+- 可擦写光盘（`CD-RW` / `DVD-RW` / `DVD+RW` / `DVD-RAM` / `BD-RE`）加 `--blank` 执行整盘擦除或全盘覆写，真正释放全部空间。
+- Windows 资源管理器「类似于 U 盘」（Live File System 纯 UDF 包写入）格式化的光盘不支持跨系统多区段追加；若为可擦写盘可加 `--blank` 整盘重刻。`.iso/.img/.bin` 只能单独烧录一个，不能与普通文件混排。
 
-### 3.17 杂项
+### 3.17 suggest——按选中路径智能推荐操作
+
+用途：桌面端万能入口与系统右键菜单（macOS FinderSync / Windows Explorer）共用的规则与魔数嗅探引擎——传入一个或多个文件/文件夹路径，返回类型归类与三组可执行动作（主推荐 `primary`、更多工具 `more`、通用操作 `universal`）。
 
 ```
-zpack bench [目录]                    # 本机压缩性能基准
-zpack skill [--install [目录]]        # 本手册输出/安装为技能
+zpack suggest <路径...> [--no-probe]
+zpack suggest --no-probe -- -以连字符开头的文件.pdf
+```
+
+输出：`{"kind_label":"...","headline":"...","items":[{"path":"...","is_dir":bool,"exists":bool,"kind":"archive|pdf|image|video|audio|office|font|ebook|subtitle|...","kind_name":"...","detected_by_magic":bool}],"primary":[动作...],"more":[动作...],"universal":[动作...]}`。每条动作含 `page_id`（GUI 目标页 ID）、`title`、`description`、`mode`（`"direct"` 可直跑 `cli_args`；`"open"` 需打开界面交互）及可选 `cli_args`。
+
+### 3.18 杂项
+
+```
+zpack bench [--size <MB>] [--temp-dir <目录>]   # 本机压缩/解压性能基准
+zpack skill [--install [目录]]                  # 本手册输出到 stdout 或安装/刷新到 ~/.agents/skills、~/.claude/skills
 ```
 
 ## 4. 调用范式（零依赖——json 子命令消费，不用 python3/jq）
