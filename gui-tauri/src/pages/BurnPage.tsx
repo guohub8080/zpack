@@ -943,125 +943,131 @@ export function BurnPage() {
 
       {/* 刻录机与参数卡片（贯穿式细线分隔；单台与多台刻录机均原生支持） */}
       <SurfaceCard className="overflow-hidden divide-y divide-[var(--border)]">
-        <FieldRow label="刻录机" hint={deviceHint}>
-          <div className="space-y-2">
-            <div className="flex items-start gap-2">
-              {burnState.devices.length === 0 ? (
-                <div className="flex h-8.5 min-w-0 flex-1 items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/45 px-3 text-[12.5px] text-[var(--muted-foreground)]">
-                  <Disc3 className="h-3.5 w-3.5 shrink-0 opacity-65" aria-hidden="true" />
-                  <span className="truncate">
-                    {burnState.probing ? "正在检测刻录机…" : "未检测到可用刻录机"}
-                  </span>
-                </div>
-              ) : burnState.devices.length === 1 && selectedDevice ? (
-                <div className="flex min-h-8.5 min-w-0 flex-1 flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <Disc3
-                      className="h-3.5 w-3.5 shrink-0 text-[var(--primary)]"
-                      aria-hidden="true"
-                    />
-                    <span className="truncate text-[13px] font-medium text-[var(--foreground)]">
-                      {deviceDisplayName(selectedDevice)}
-                    </span>
-                    {selectedDevice.path && (
-                      <span className="shrink-0 rounded bg-[var(--surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)]">
-                        {selectedDevice.path}
-                      </span>
-                    )}
-                  </div>
-                  <span
-                    className={cn(
-                      "shrink-0 rounded-md border px-2 py-0.5 text-[11.5px] font-medium",
-                      statusBadgeTone(selectedDevice.status),
-                    )}
-                  >
-                    {selectedDevice.media
-                      ? `${selectedDevice.media} · ${statusNote(selectedDevice.status)}`
-                      : statusNote(selectedDevice.status)}
-                  </span>
-                </div>
-              ) : (
-                <RadioGroup
-                  value={defaultTo(selectedDevice?.index, 0)}
-                  onValueChange={(nextIndex) => {
-                    if (isNumber(nextIndex)) {
-                      setBurnState((prev) => ({
-                        ...prev,
-                        selectedDeviceIndex: nextIndex,
-                      }));
-                    }
-                  }}
-                  aria-label="选择目标刻录机"
-                  className="max-h-52 min-w-0 flex-1 divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-xs)]"
-                >
-                  {burnState.devices.map((device) => {
-                    const isSelected = selectedDevice?.index === device.index;
-                    return (
-                      <label
-                        key={`${device.index}-${device.path}`}
-                        data-clickable="true"
-                        className={cn(
-                          "flex cursor-pointer items-center justify-between gap-2.5 px-3 py-2 transition-colors duration-100 select-none",
-                          isSelected
-                            ? "bg-[color-mix(in_srgb,var(--primary)_7%,var(--surface))]"
-                            : "hover:bg-[var(--surface-hover)]/65",
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <Radio.Root
-                            value={device.index}
-                            className="relative inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface)] not-dark:bg-clip-padding shadow-xs/5 transition-shadow outline-none before:pointer-events-none before:absolute before:inset-0 before:rounded-full not-data-[disabled]:not-data-[checked]:before:shadow-[0_1px_rgba(0,0,0,0.04)] focus-visible:ring-2 focus-visible:ring-[var(--primary)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--bg)] dark:not-data-[checked]:bg-[var(--surface-hover)]/40 dark:not-data-[disabled]:not-data-[checked]:before:shadow-[0_-1px_rgba(255,255,255,0.06)] [[data-disabled],[data-checked]]:shadow-none"
-                          >
-                            <Radio.Indicator className="absolute -inset-px flex size-4 items-center justify-center rounded-full before:size-1.5 before:rounded-full before:bg-[var(--primary-foreground)] data-[checked]:bg-[var(--primary)] data-[unchecked]:hidden" />
-                          </Radio.Root>
-                          <span className="shrink-0 font-mono text-[11.5px] text-[var(--muted-foreground)] tabular-nums">
-                            #{device.index + 1}
-                          </span>
-                          <span
-                            className={cn(
-                              "truncate text-[13px]",
-                              isSelected
-                                ? "font-medium text-[var(--foreground)]"
-                                : "text-[var(--foreground)]",
-                            )}
-                          >
-                            {deviceDisplayName(device)}
-                          </span>
-                          {device.path && (
-                            <span className="shrink-0 rounded bg-[var(--surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)]">
-                              {device.path}
-                            </span>
-                          )}
-                        </span>
+        <div className="space-y-2.5 px-5 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <div className="text-[13px] font-medium text-[var(--foreground)]">刻录机</div>
+              <div className="text-[11.5px] leading-relaxed text-[var(--muted-foreground)]">
+                {deviceHint}
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={burnState.probing}
+              onClick={() => void probeDevices()}
+            >
+              <RefreshCw
+                className={cn("h-3.5 w-3.5", burnState.probing && "animate-spin")}
+              />
+              刷新
+            </Button>
+          </div>
 
+          <div className="space-y-2">
+            {burnState.devices.length === 0 ? (
+              <div className="flex h-8.5 w-full items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-hover)]/45 px-3 text-[12.5px] text-[var(--muted-foreground)]">
+                <Disc3 className="h-3.5 w-3.5 shrink-0 opacity-65" aria-hidden="true" />
+                <span className="truncate">
+                  {burnState.probing ? "正在检测刻录机…" : "未检测到可用刻录机"}
+                </span>
+              </div>
+            ) : burnState.devices.length === 1 && selectedDevice ? (
+              <div className="flex min-h-8.5 w-full flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Disc3
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--primary)]"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate text-[13px] font-medium text-[var(--foreground)]">
+                    {deviceDisplayName(selectedDevice)}
+                  </span>
+                  {selectedDevice.path && (
+                    <span className="shrink-0 rounded bg-[var(--surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)]">
+                      {selectedDevice.path}
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={cn(
+                    "shrink-0 rounded-md border px-2 py-0.5 text-[11.5px] font-medium",
+                    statusBadgeTone(selectedDevice.status),
+                  )}
+                >
+                  {selectedDevice.media
+                    ? `${selectedDevice.media} · ${statusNote(selectedDevice.status)}`
+                    : statusNote(selectedDevice.status)}
+                </span>
+              </div>
+            ) : (
+              <RadioGroup
+                value={defaultTo(selectedDevice?.index, 0)}
+                onValueChange={(nextIndex) => {
+                  if (isNumber(nextIndex)) {
+                    setBurnState((prev) => ({
+                      ...prev,
+                      selectedDeviceIndex: nextIndex,
+                    }));
+                  }
+                }}
+                aria-label="选择目标刻录机"
+                className="max-h-52 w-full divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-xs)]"
+              >
+                {burnState.devices.map((device) => {
+                  const isSelected = selectedDevice?.index === device.index;
+                  return (
+                    <label
+                      key={`${device.index}-${device.path}`}
+                      data-clickable="true"
+                      className={cn(
+                        "flex cursor-pointer items-center justify-between gap-2.5 px-3 py-2 transition-colors duration-100 select-none",
+                        isSelected
+                          ? "bg-[color-mix(in_srgb,var(--primary)_7%,var(--surface))]"
+                          : "hover:bg-[var(--surface-hover)]/65",
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <Radio.Root
+                          value={device.index}
+                          className="relative inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface)] not-dark:bg-clip-padding shadow-xs/5 transition-shadow outline-none before:pointer-events-none before:absolute before:inset-0 before:rounded-full not-data-[disabled]:not-data-[checked]:before:shadow-[0_1px_rgba(0,0,0,0.04)] focus-visible:ring-2 focus-visible:ring-[var(--primary)] focus-visible:ring-offset-1 focus-visible:ring-offset-[var(--bg)] dark:not-data-[checked]:bg-[var(--surface-hover)]/40 dark:not-data-[disabled]:not-data-[checked]:before:shadow-[0_-1px_rgba(255,255,255,0.06)] [[data-disabled],[data-checked]]:shadow-none"
+                        >
+                          <Radio.Indicator className="absolute -inset-px flex size-4 items-center justify-center rounded-full before:size-1.5 before:rounded-full before:bg-[var(--primary-foreground)] data-[checked]:bg-[var(--primary)] data-[unchecked]:hidden" />
+                        </Radio.Root>
+                        <span className="shrink-0 font-mono text-[11.5px] text-[var(--muted-foreground)] tabular-nums">
+                          #{device.index + 1}
+                        </span>
                         <span
                           className={cn(
-                            "shrink-0 rounded-md border px-2 py-0.5 text-[11.5px] font-medium",
-                            statusBadgeTone(device.status),
+                            "truncate text-[13px]",
+                            isSelected
+                              ? "font-medium text-[var(--foreground)]"
+                              : "text-[var(--foreground)]",
                           )}
                         >
-                          {device.media
-                            ? `${device.media} · ${statusNote(device.status)}`
-                            : statusNote(device.status)}
+                          {deviceDisplayName(device)}
                         </span>
-                      </label>
-                    );
-                  })}
-                </RadioGroup>
-              )}
+                        {device.path && (
+                          <span className="shrink-0 rounded bg-[var(--surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--muted-foreground)]">
+                            {device.path}
+                          </span>
+                        )}
+                      </span>
 
-              <Button
-                variant="outline"
-                size="md"
-                disabled={burnState.probing}
-                onClick={() => void probeDevices()}
-              >
-                <RefreshCw
-                  className={cn("h-3.5 w-3.5", burnState.probing && "animate-spin")}
-                />
-                刷新
-              </Button>
-            </div>
+                      <span
+                        className={cn(
+                          "shrink-0 rounded-md border px-2 py-0.5 text-[11.5px] font-medium",
+                          statusBadgeTone(device.status),
+                        )}
+                      >
+                        {device.media
+                          ? `${device.media} · ${statusNote(device.status)}`
+                          : statusNote(device.status)}
+                      </span>
+                    </label>
+                  );
+                })}
+              </RadioGroup>
+            )}
 
             {selectedDevice &&
               selectedDevice.status !== "no-media" &&
@@ -1153,7 +1159,7 @@ export function BurnPage() {
                 );
               })()}
           </div>
-        </FieldRow>
+        </div>
 
         {exceedsDiscCapacity && !isNull(effectiveAvailableBytes) && (
           <div className="flex w-full items-center gap-2 bg-[var(--danger-hover)] px-5 py-2.5 text-[12px] leading-relaxed text-[var(--danger)]">
