@@ -198,7 +198,7 @@ pub(crate) fn cobra_find(argv: &[String]) -> Result<(&'static CommandSpec, Vec<S
     let Some(first_name) = positionals.first() else {
         return Ok((root, argv.to_vec()));
     };
-    let Some(child) = help::find(first_name).or_else(|| catalog::find_extra(first_name)) else {
+    let Some(child) = help::find(first_name) else {
         return Err(first_name.clone());
     };
     let remaining = args_minus_first_x(argv, first_name);
