@@ -1,0 +1,11 @@
+[package]
+name = "zpack-explorer-shellext"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "zpack 资源管理器右键菜单的 COM 服务器（在资源管理器进程内运行，M2 填充）"
+
+[dependencies]
+zpack-explorer-core = { path = "../core" }
+windows = { workspace = true }
+windows-core = { workspace = true }

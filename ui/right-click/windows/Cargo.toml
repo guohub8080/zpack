@@ -1,0 +1,39 @@
+# zpack 的 Windows 资源管理器右键菜单（工单 rightclick-002）：独立工作区，不进根工作区——
+# 根 Cargo.toml / Cargo.lock 被其他活跃工单持锁；且外壳扩展与宿主不得链接引擎库（一切经 zpack CLI 契约）。
+# 成员：core（纯逻辑）/ shellext（COM 对象，测试里可直接构造）/ shellext-dll（explorer.exe 加载的 cdylib 壳）/ host（任务宿主）。
+[workspace]
+resolver = "3"
+members = ["core", "shellext", "shellext-dll", "host"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.96"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 与 rust-core 同一版本的 COM 绑定（MIT OR Apache-2.0，零外部 DLL 依赖）
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62"
+# 壳共享引擎接线层：起 zpack 子进程、解析进度行与信封（只读依赖，不改它）
+zpack-gui-engine = { path = "../../../rust-gui-engine" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
