@@ -246,7 +246,10 @@ pub fn resolve_beside(path: &str, base: &str) -> String {
     if candidate.is_absolute() || candidate.has_root() || base == "." || base.is_empty() {
         return path.to_owned();
     }
-    Path::new(base).join(candidate).to_string_lossy().into_owned()
+    Path::new(base)
+        .join(candidate)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// 桌面目录在英文/macOS/Windows 系统里的缺省名字
@@ -261,9 +264,9 @@ pub const DROP_CACHE_DIR_NAME: &str = ".zpack-drop-cache";
 
 /// 判断路径是否位于 Kylin 浏览器拖放的临时暂存目录内
 pub fn is_transient_drop_cache_path(path: &str) -> bool {
-    Path::new(path.trim()).components().any(|comp| {
-        matches!(comp, Component::Normal(name) if name == DROP_CACHE_DIR_NAME)
-    })
+    Path::new(path.trim())
+        .components()
+        .any(|comp| matches!(comp, Component::Normal(name) if name == DROP_CACHE_DIR_NAME))
 }
 
 /// 家目录（跨平台标准库 `std::env::home_dir`，找不到回落当前目录）
@@ -292,8 +295,7 @@ pub fn remove_partial_task_outputs(output: &Path, engine_pid: Option<u32>) {
     let Ok(entries) = std::fs::read_dir(parent) else {
         return;
     };
-    let pid_staging_prefix =
-        engine_pid.map(|pid| format!("{SEVENZ_STAGING_PREFIX}{pid}-"));
+    let pid_staging_prefix = engine_pid.map(|pid| format!("{SEVENZ_STAGING_PREFIX}{pid}-"));
     for entry in entries.flatten() {
         let name = entry.file_name();
         if is_volume_of(&name, stem) {
@@ -782,7 +784,10 @@ fn collect_macos_smb_mounts() -> Vec<(String, String, PathBuf)> {
 fn c_char_slice_to_str(buf: &[libc::c_char]) -> &str {
     // SAFETY: `c_char` 与 `u8` 布局等宽，按字节查找 NUL 终结符
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
-    let end = bytes.iter().position(|&byte| byte == 0).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
     std::str::from_utf8(&bytes[..end]).unwrap_or("")
 }
 
@@ -1026,7 +1031,9 @@ pub fn inspect_storage_location(paths: &[String]) -> StorageLocationInfo {
     let desktop = desktop_dir().to_string_lossy().into_owned();
     let normalized: Vec<String> = paths
         .iter()
-        .map(|raw| normalize_input_path(raw).unwrap_or_else(|_| trim_trailing_separator(raw).to_owned()))
+        .map(|raw| {
+            normalize_input_path(raw).unwrap_or_else(|_| trim_trailing_separator(raw).to_owned())
+        })
         .filter(|item| !item.is_empty())
         .collect();
     let has_network = normalized.iter().any(|item| is_network_path_str(item));
@@ -1045,7 +1052,8 @@ pub fn inspect_storage_location(paths: &[String]) -> StorageLocationInfo {
     } else {
         parent_dir(first)
     };
-    let default_out_is_network = !default_out_dir.is_empty() && is_network_path_str(&default_out_dir);
+    let default_out_is_network =
+        !default_out_dir.is_empty() && is_network_path_str(&default_out_dir);
     StorageLocationInfo {
         has_network,
         root_fallback_to_desktop: root_fallback,
@@ -1053,6 +1061,240 @@ pub fn inspect_storage_location(paths: &[String]) -> StorageLocationInfo {
         default_out_dir,
         desktop_dir: desktop,
     }
+}
+
+/// 批量重命名等场景从路径列表展开文件夹时的默认最大文件数预算（防止误拖根目录卡死界面）
+pub const DEFAULT_COLLECT_MAX_FILES: usize = 5_000;
+
+/// 显式覆盖 Debug 日志目录的环境变量（与 `rust-cli/src/debuglog.rs` 完全同源）
+const DEBUG_DIR_ENV: &str = "ZPACK_DEBUG_DIR";
+
+/// 默认 Debug 子目录名
+const DEBUG_DIR_NAME: &str = "Debug";
+
+/// 路径集合展开为普通文件清单的结果（供批量重命名等支持拖入文件夹的工具页复用）
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectedFiles {
+    pub files: Vec<String>,
+    pub expanded_dir_count: usize,
+    pub truncated: bool,
+}
+
+fn is_ignored_system_junk_name(name: &str) -> bool {
+    name.starts_with("._")
+        || name.eq_ignore_ascii_case(".DS_Store")
+        || name.eq_ignore_ascii_case("Thumbs.db")
+        || name.eq_ignore_ascii_case("desktop.ini")
+        || name.eq_ignore_ascii_case("__MACOSX")
+}
+
+/// 将用户拖入或选中的路径列表展开为普通文件列表：
+/// - 普通文件原样保留；
+/// - 文件夹展开其内部普通文件（`recursive = true` 时递归扫描子文件夹），自动跳过系统垃圾文件与符号链接；
+/// - 按目录与文件名确定性排序并去重，超出 `max_files` 时置 `truncated = true`。
+pub fn collect_files_from_paths(
+    raw_paths: &[String],
+    recursive: bool,
+    max_files: usize,
+) -> CollectedFiles {
+    let limit = max_files.max(1);
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut expanded_dir_count = 0usize;
+    let mut truncated = false;
+
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let normalized = normalize_input_path(trimmed)
+            .unwrap_or_else(|_| trim_trailing_separator(trimmed).to_owned());
+        let path = PathBuf::from(&normalized);
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            expanded_dir_count += 1;
+            collect_dir_files(
+                &path,
+                recursive,
+                limit,
+                &mut files,
+                &mut seen,
+                &mut truncated,
+            );
+            if truncated {
+                break;
+            }
+        } else if meta.is_file() {
+            let text = path.to_string_lossy().into_owned();
+            if seen.insert(text.clone()) {
+                if files.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                files.push(text);
+            }
+        }
+    }
+
+    CollectedFiles {
+        files,
+        expanded_dir_count,
+        truncated,
+    }
+}
+
+fn collect_dir_files(
+    dir: &Path,
+    recursive: bool,
+    limit: usize,
+    out: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+    truncated: &mut bool,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut sorted_entries: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            (name, entry.path())
+        })
+        .collect();
+    sorted_entries.sort_by_key(|entry| entry.0.to_lowercase());
+
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for (name, path) in sorted_entries {
+        if is_ignored_system_junk_name(&name) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if recursive {
+                subdirs.push(path);
+            }
+        } else if meta.is_file() {
+            let text = path.to_string_lossy().into_owned();
+            if seen.insert(text.clone()) {
+                if out.len() >= limit {
+                    *truncated = true;
+                    return;
+                }
+                out.push(text);
+            }
+        }
+    }
+
+    for subdir in subdirs {
+        if *truncated {
+            return;
+        }
+        collect_dir_files(&subdir, recursive, limit, out, seen, truncated);
+    }
+}
+
+/// 判断路径是否位于 macOS `.app/Contents/...` 已签名应用包内部（绝不可往签名包内写文件）
+fn is_inside_macos_app_bundle(dir: &Path) -> bool {
+    let components: Vec<String> = dir
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    components
+        .windows(2)
+        .any(|pair| pair[0].ends_with(".app") && pair[1] == "Contents")
+}
+
+fn ensure_writable_debug_dir(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".zpack-debug-probe-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn fallback_user_debug_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Logs")
+                .join("zpack")
+                .join(DEBUG_DIR_NAME),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))?;
+        Some(PathBuf::from(base).join("zpack").join(DEBUG_DIR_NAME))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(state_home) =
+            std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty())
+        {
+            return Some(PathBuf::from(state_home).join("zpack").join(DEBUG_DIR_NAME));
+        }
+        let home = std::env::var_os("HOME")?;
+        Some(
+            PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("zpack")
+                .join(DEBUG_DIR_NAME),
+        )
+    }
+}
+
+/// 解析与 `rust-cli/src/debuglog.rs` 完全一致的可写 `Debug/` 目录（并确保目录已创建，便于设置页一键打开）：
+/// 1. 显式环境变量 `ZPACK_DEBUG_DIR`；
+/// 2. CLI 二进制所在目录同级 `Debug/`（自动跳过 macOS 已签名 `.app/Contents/`）；
+/// 3. 平台用户日志/数据目录兜底（macOS `~/Library/Logs/zpack/Debug`、Windows `%LOCALAPPDATA%\zpack\Debug`、Linux `~/.local/share/zpack/Debug`）。
+pub fn resolve_debug_dir_for_engine(engine_exe: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var(DEBUG_DIR_ENV) {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            if ensure_writable_debug_dir(&candidate) {
+                return Some(candidate);
+            }
+            return None;
+        }
+    }
+
+    if let Some(cli_path) = engine_exe
+        && let Some(cli_dir) = cli_path.parent()
+        && !cli_dir.as_os_str().is_empty()
+        && !is_inside_macos_app_bundle(cli_dir)
+    {
+        let beside_cli = cli_dir.join(DEBUG_DIR_NAME);
+        if ensure_writable_debug_dir(&beside_cli) {
+            return Some(beside_cli);
+        }
+    }
+
+    let fallback = fallback_user_debug_dir()?;
+    ensure_writable_debug_dir(&fallback).then_some(fallback)
 }
 
 #[cfg(test)]
@@ -1227,11 +1469,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_drive_and_unc_roots_decompose_via_std_path() {
-        assert_eq!(trim_trailing_separator(r"C:\Users\me\dir\"), r"C:\Users\me\dir");
+        assert_eq!(
+            trim_trailing_separator(r"C:\Users\me\dir\"),
+            r"C:\Users\me\dir"
+        );
         assert_eq!(trim_trailing_separator(r"C:\"), r"C:\");
         assert_eq!(trim_trailing_separator(r"\\nas\share\"), r"\\nas\share");
         assert_eq!(trim_trailing_separator("//nas/share/"), "//nas/share");
-        assert_eq!(trim_trailing_separator(r"\\nas\share\dir\"), r"\\nas\share\dir");
+        assert_eq!(
+            trim_trailing_separator(r"\\nas\share\dir\"),
+            r"\\nas\share\dir"
+        );
         assert_eq!(parent_dir(r"\\nas\share\a.zip"), r"\\nas\share");
         assert_eq!(parent_dir(r"\\nas\share\sub\a.zip"), r"\\nas\share\sub");
         assert_eq!(
@@ -1341,5 +1589,56 @@ mod tests {
         assert!(bystander.exists(), "同目录普通文件不得误删");
 
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn collect_files_from_paths_expands_folders_and_skips_system_junk() {
+        let scratch = Scratch::new();
+        let top_file = scratch.write("single.txt", b"1");
+        let dir_root = scratch.path("album");
+        scratch.write("album/b.jpg", b"2");
+        scratch.write("album/a.jpg", b"3");
+        scratch.write("album/.DS_Store", b"junk");
+        scratch.write("album/._a.jpg", b"junk");
+        scratch.write("album/Thumbs.db", b"junk");
+        scratch.write("album/sub/c.jpg", b"4");
+        let empty_dir = scratch.path("empty");
+        std::fs::create_dir_all(&empty_dir).expect("建空目录");
+
+        let expanded = collect_files_from_paths(
+            &[text(&top_file), text(&dir_root), text(&empty_dir)],
+            true,
+            100,
+        );
+        assert_eq!(expanded.expanded_dir_count, 2);
+        assert!(!expanded.truncated);
+        assert_eq!(
+            expanded.files,
+            vec![
+                text(&top_file),
+                text(&scratch.path("album/a.jpg")),
+                text(&scratch.path("album/b.jpg")),
+                text(&scratch.path("album/sub/c.jpg")),
+            ]
+        );
+
+        let capped = collect_files_from_paths(&[text(&dir_root)], true, 2);
+        assert_eq!(capped.files.len(), 2);
+        assert!(capped.truncated);
+    }
+
+    #[test]
+    fn resolve_debug_dir_skips_macos_signed_app_bundle() {
+        let scratch = Scratch::new();
+        let standalone_cli = scratch.write("cli_home/zpack", b"bin");
+        let resolved = resolve_debug_dir_for_engine(Some(&standalone_cli))
+            .expect("独立 CLI 目录应解析出同级 Debug");
+        assert_eq!(resolved, scratch.path("cli_home/Debug"));
+        assert!(resolved.is_dir());
+
+        let bundle_cli = scratch.path("zpack.app/Contents/Resources/zpack");
+        assert!(is_inside_macos_app_bundle(
+            bundle_cli.parent().expect("父目录")
+        ));
     }
 }

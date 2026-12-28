@@ -1,5 +1,6 @@
-import { AlertTriangle, ArrowRight, Plus, RotateCcw, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { AlertTriangle, ArrowRight, FolderPlus, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { dirname } from "pathe";
+import { useEffect, useMemo, useState } from "react";
 import { Button } from "@/components/ui/Button";
 import { SurfaceCard } from "@/components/ui/Card";
 import { PageContainer } from "@/components/ui/PageContainer";
@@ -131,6 +132,22 @@ export function RenamePage() {
     }
   };
 
+  const handleBrowseFolders = async () => {
+    const picked = await pickFiles({
+      title: "选择要批量重命名其中文件的文件夹",
+      multiple: true,
+      directory: true,
+    });
+    if (picked.length > 0) {
+      await addRenamePaths(picked);
+    }
+  };
+
+  const hasMultipleParentDirs = useMemo(() => {
+    const dirs = new Set(renameState.paths.map((item) => dirname(item)));
+    return dirs.size > 1;
+  }, [renameState.paths]);
+
   const conflictCount = previewRows.filter((row) => Boolean(row.conflict)).length;
   const changedCount = previewRows.filter((row) => row.changed).length;
 
@@ -191,10 +208,12 @@ export function RenamePage() {
   if (renameState.paths.length === 0) {
     return (
       <EmptyDropHero
-        title="拖入多个文件批量重命名"
-        description="支持查找替换（含正则）、前后缀、大小写、改扩展名、递增序号、修改日期与 EXIF 拍摄日期，实时预览防撞名并支持一键撤销"
+        title="拖入文件或文件夹批量重命名"
+        description="拖入文件夹会自动展开里面的全部文件；支持查找替换（含正则）、前后缀、大小写、改扩展名、递增序号、修改日期与 EXIF 拍摄日期，实时预览防撞名并支持一键撤销"
         fileLabel="选择文件…"
+        folderLabel="选择文件夹…"
         onPickFiles={handleBrowse}
+        onPickFolders={handleBrowseFolders}
       />
     );
   }
@@ -220,6 +239,10 @@ export function RenamePage() {
           <Button variant="outline" size="sm" onClick={() => void handleBrowse()}>
             <Plus className="h-3.5 w-3.5" />
             添加文件…
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void handleBrowseFolders()}>
+            <FolderPlus className="h-3.5 w-3.5" />
+            添加文件夹…
           </Button>
           <Button variant="ghost" size="sm" onClick={() => setRenameState({ paths: [] })}>
             清空
@@ -393,18 +416,23 @@ export function RenamePage() {
           {renameState.paths.map((origPath, idx) => {
             const row = previewRows[idx];
             const fromName = displayLeafName(origPath);
+            const parentName = hasMultipleParentDirs ? displayLeafName(dirname(origPath)) : "";
             const toName = row ? displayLeafName(row.to) : fromName;
             const hasConflict = Boolean(row?.conflict);
             const changed = Boolean(row?.changed);
             return (
               <li
                 key={origPath}
+                title={origPath}
                 className={cn(
                   "flex items-center gap-2.5 px-3.5 py-2 text-[12px]",
                   hasConflict && "bg-[var(--danger-hover)]/65",
                 )}
               >
                 <span className="w-[42%] truncate font-mono text-[var(--muted-foreground)]">
+                  {parentName && (
+                    <span className="mr-1 text-[11px] opacity-65">[{parentName}]</span>
+                  )}
                   {fromName}
                 </span>
                 <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[var(--muted-foreground)]/60" />

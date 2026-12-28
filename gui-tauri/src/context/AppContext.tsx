@@ -13,6 +13,7 @@ import {
   applyWebviewZoom,
   cancelEngineTask,
   cleanupClipboardImageTemp,
+  collectFilesFromPaths,
   countArchiveVolumes,
   fetchEngineInfo,
   measurePaths,
@@ -4192,16 +4193,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (cleaned.length === 0) {
         return;
       }
-      const infos = await measurePaths(cleaned, false);
-      const validFiles = infos.filter((info) => info.exists && !info.is_dir).map((info) => info.path);
-      if (validFiles.length === 0) {
-        pushToast("warning", "请拖入有效的文件进行批量重命名");
+      const collected = await collectFilesFromPaths(cleaned, true);
+      if (collected.files.length === 0) {
+        pushToast(
+          "warning",
+          collected.expandedDirCount > 0
+            ? "所选文件夹内没有可重命名的文件"
+            : "请拖入有效的文件或文件夹进行批量重命名",
+        );
         return;
       }
       setRenameState((prev) => {
         const seen = new Set(prev.paths);
         const merged = [...prev.paths];
-        for (const p of validFiles) {
+        for (const p of collected.files) {
           if (!seen.has(p)) {
             seen.add(p);
             merged.push(p);
@@ -4209,6 +4214,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         return { ...prev, paths: merged };
       });
+      if (collected.expandedDirCount > 0) {
+        pushToast(
+          collected.truncated ? "warning" : "info",
+          collected.truncated
+            ? `已从文件夹展开前 ${collected.files.length} 个文件（超出单次上限已截断）`
+            : `已从文件夹展开并载入 ${collected.files.length} 个文件`,
+        );
+      }
     },
     [pushToast],
   );

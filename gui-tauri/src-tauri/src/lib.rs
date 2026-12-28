@@ -5,14 +5,14 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom};
 #[cfg(debug_assertions)]
 use std::io::Write;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 #[cfg(debug_assertions)]
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 #[cfg(debug_assertions)]
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,8 +29,9 @@ use zpack_gui_engine::filemeta::{
 use zpack_gui_engine::fonts::{self, SystemFontEntry};
 use zpack_gui_engine::gifpipe::{GifEncodeFinishReport, GifEncodeSession};
 use zpack_gui_engine::paths::{
-    self, PathInfo, StorageLocationInfo, desktop_dir, file_name, is_volume_root,
-    normalize_input_path, numbered_path, parent_dir, remove_partial_task_outputs, resolve_beside,
+    self, CollectedFiles, DEFAULT_COLLECT_MAX_FILES, PathInfo, StorageLocationInfo, desktop_dir,
+    file_name, is_volume_root, normalize_input_path, numbered_path, parent_dir,
+    remove_partial_task_outputs, resolve_beside, resolve_debug_dir_for_engine,
     trim_trailing_separator,
 };
 use zpack_gui_engine::validate;
@@ -176,9 +177,7 @@ fn dev_log(scope: &str, message: impl AsRef<str>) {
     eprintln!("{line}");
     if let Some(log_path) = dev_log_file_path() {
         let lock = DEV_LOG_LOCK.get_or_init(|| Mutex::new(()));
-        let _guard = lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
             let _ = writeln!(file, "{line}");
         }
@@ -194,8 +193,8 @@ fn resolve_existing_working_dir(raw: Option<&str>) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let normalized =
-        normalize_input_path(trimmed).unwrap_or_else(|_| trim_trailing_separator(trimmed).to_owned());
+    let normalized = normalize_input_path(trimmed)
+        .unwrap_or_else(|_| trim_trailing_separator(trimmed).to_owned());
     if normalized.is_empty() {
         return None;
     }
@@ -476,7 +475,9 @@ async fn engine_info(state: State<'_, EngineState>) -> Result<EngineInfo, String
     let probe_id = state.alloc_id("version-");
     tauri::async_runtime::spawn_blocking(move || {
         let located = tasks.engine_path();
-        let path_text = located.as_ref().map(|item| item.to_string_lossy().into_owned());
+        let path_text = located
+            .as_ref()
+            .map(|item| item.to_string_lossy().into_owned());
         let (version, error) = match located {
             None => (None, Some("未找到 zpack 引擎二进制".to_owned())),
             Some(_) => match tasks.run(&probe_id, &[VERSION_FLAG.to_owned()], None) {
@@ -561,9 +562,13 @@ async fn compute_compress_output(
     out_dir_override: String,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        compute_output_path(&inputs, &suffix, &name_override, &out_dir_override, |path| {
-            path.exists()
-        })
+        compute_output_path(
+            &inputs,
+            &suffix,
+            &name_override,
+            &out_dir_override,
+            |path| path.exists(),
+        )
         .map(|path| path.to_string_lossy().into_owned())
     })
     .await
@@ -689,12 +694,10 @@ async fn compute_batch_suffixed_outputs(
         let mut outputs: Vec<String> = Vec::with_capacity(sources.len());
         for (idx, source) in sources.iter().enumerate() {
             let suffix = suffixes.get(idx).map(String::as_str).unwrap_or("");
-            let resolved = compute_suffixed_output_path(
-                source,
-                suffix,
-                &out_dir_override,
-                |candidate| candidate.exists() || planned.contains(candidate),
-            );
+            let resolved =
+                compute_suffixed_output_path(source, suffix, &out_dir_override, |candidate| {
+                    candidate.exists() || planned.contains(candidate)
+                });
             if let Some(product) = resolved {
                 planned.insert(product.clone());
                 outputs.push(product.to_string_lossy().into_owned());
@@ -774,16 +777,23 @@ async fn compute_base64_output(
 #[tauri::command]
 fn validate_media_field(kind: String, value: String, extra: Option<String>) -> String {
     match kind.as_str() {
-        "media-target" => validate::visible_issue(&validate::validate_media_target(&value), &value).to_owned(),
+        "media-target" => {
+            validate::visible_issue(&validate::validate_media_target(&value), &value).to_owned()
+        }
         "bitrate" => validate::validate_bitrate(&value),
         "sample-rate" => validate::validate_sample_rate(&value),
-        "image-target" => validate::visible_issue(&validate::validate_byte_size(&value, 0), &value).to_owned(),
-        "image-size" => validate::visible_issue(&validate::validate_image_size(&value), &value).to_owned(),
+        "image-target" => {
+            validate::visible_issue(&validate::validate_byte_size(&value, 0), &value).to_owned()
+        }
+        "image-size" => {
+            validate::visible_issue(&validate::validate_image_size(&value), &value).to_owned()
+        }
         "image-color" => validate::validate_image_color(&value),
         "image-ppi" => validate::validate_ppi(&value),
         "blank-image-name" => {
             let color = extra.as_deref().unwrap_or("");
-            validate::visible_issue(&validate::validate_blank_image(&value, color), &value).to_owned()
+            validate::visible_issue(&validate::validate_blank_image(&value, color), &value)
+                .to_owned()
         }
         "hex-hash" => {
             let algorithm = extra.as_deref().unwrap_or("sha256");
@@ -798,7 +808,8 @@ fn validate_media_field(kind: String, value: String, extra: Option<String>) -> S
 async fn read_image_preview_bytes(path: String) -> Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let target = PathBuf::from(&path);
-        let meta = std::fs::metadata(&target).map_err(|err| format!("读取图片元信息失败：{err}"))?;
+        let meta =
+            std::fs::metadata(&target).map_err(|err| format!("读取图片元信息失败：{err}"))?;
         if !meta.is_file() || meta.len() == 0 || meta.len() > IMAGE_PREVIEW_MAX_BYTES {
             return Ok(Vec::new());
         }
@@ -1080,27 +1091,22 @@ async fn start_task_pipeline(
                 let _ = step_app.emit(TASK_EVENT_NAME, payload);
             });
 
-            let spawned = match tasks.start_with_input(
-                &run_id,
-                step_args,
-                work_dir.as_deref(),
-                sink,
-                None,
-            ) {
-                Ok(task) => task,
-                Err(spawn_err) => {
-                    failed_or_cancelled = true;
-                    final_reply = Some(Reply {
-                        exit_code: 1,
-                        data: None,
-                        error_info: Some(spawn_err),
-                        stdout: None,
-                        stdout_base64: None,
-                        cancelled: false,
-                    });
-                    break;
-                }
-            };
+            let spawned =
+                match tasks.start_with_input(&run_id, step_args, work_dir.as_deref(), sink, None) {
+                    Ok(task) => task,
+                    Err(spawn_err) => {
+                        failed_or_cancelled = true;
+                        final_reply = Some(Reply {
+                            exit_code: 1,
+                            data: None,
+                            error_info: Some(spawn_err),
+                            stdout: None,
+                            stdout_base64: None,
+                            cancelled: false,
+                        });
+                        break;
+                    }
+                };
 
             last_pid = Some(spawned.pid());
             let reply = spawned.wait();
@@ -1120,9 +1126,7 @@ async fn start_task_pipeline(
             final_reply = Some(reply);
         }
 
-        if failed_or_cancelled
-            && let Some(output_path) = partial_output
-        {
+        if failed_or_cancelled && let Some(output_path) = partial_output {
             remove_partial_task_outputs(&output_path, last_pid);
         }
         for temp_path in cleanup_files {
@@ -1189,8 +1193,8 @@ fn cancel_task(state: State<'_, EngineState>, task_id: String) -> bool {
 #[tauri::command]
 fn open_pdf_stream(state: State<'_, EngineState>, path: String) -> Result<PdfStreamInfo, String> {
     let target = PathBuf::from(trim_trailing_separator(&path));
-    let metadata = std::fs::metadata(&target)
-        .map_err(|io_err| format!("无法读取 PDF 元信息：{io_err}"))?;
+    let metadata =
+        std::fs::metadata(&target).map_err(|io_err| format!("无法读取 PDF 元信息：{io_err}"))?;
     if !metadata.is_file() {
         return Err("预览目标不是普通文件".to_owned());
     }
@@ -1234,9 +1238,10 @@ async fn read_pdf_range(
             .ok_or_else(|| "PDF 预览句柄无效或已关闭".to_owned())?
     };
     let capped = length.min(PDF_MAX_RANGE_BYTES);
-    let bytes = tauri::async_runtime::spawn_blocking(move || read_file_range(&target, offset, capped))
-        .await
-        .map_err(|join_err| format!("读取 PDF 字节块线程失败：{join_err}"))??;
+    let bytes =
+        tauri::async_runtime::spawn_blocking(move || read_file_range(&target, offset, capped))
+            .await
+            .map_err(|join_err| format!("读取 PDF 字节块线程失败：{join_err}"))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1259,8 +1264,8 @@ fn open_media_stream(
     let normalized =
         normalize_input_path(&path).unwrap_or_else(|_| trim_trailing_separator(&path).to_owned());
     let target = PathBuf::from(normalized);
-    let metadata = std::fs::metadata(&target)
-        .map_err(|io_err| format!("无法读取媒体文件元信息：{io_err}"))?;
+    let metadata =
+        std::fs::metadata(&target).map_err(|io_err| format!("无法读取媒体文件元信息：{io_err}"))?;
     if !metadata.is_file() {
         return Err("媒体预览目标不是普通文件".to_owned());
     }
@@ -1393,9 +1398,7 @@ async fn push_gif_encode_chunk(
     };
 
     tauri::async_runtime::spawn_blocking(move || {
-        let mut guard = slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let session = guard
             .as_mut()
             .ok_or_else(|| "GIF 编码会话已关闭".to_owned())?;
@@ -1423,9 +1426,7 @@ async fn finish_gif_encode(
 
     tauri::async_runtime::spawn_blocking(move || {
         let session_opt = {
-            let mut guard = slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.take()
         };
         let session = session_opt.ok_or_else(|| "GIF 编码会话已关闭".to_owned())?;
@@ -1448,9 +1449,7 @@ async fn abort_gif_encode(state: State<'_, EngineState>, session_id: String) -> 
     if let Some(slot) = slot_opt {
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let session_opt = {
-                let mut guard = slot
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.take()
             };
             if let Some(session) = session_opt {
@@ -1614,9 +1613,12 @@ async fn compute_dir_output(
     out_dir_override: String,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        compute_dir_output_path(&source_path, &folder_suffix, &out_dir_override, |candidate| {
-            candidate.exists()
-        })
+        compute_dir_output_path(
+            &source_path,
+            &folder_suffix,
+            &out_dir_override,
+            |candidate| candidate.exists(),
+        )
         .map(|path| path.to_string_lossy().into_owned())
     })
     .await
@@ -1672,7 +1674,8 @@ async fn save_rendered_binary_file(
         let dir_path = PathBuf::from(cleaned_dir);
         std::fs::create_dir_all(&dir_path)
             .map_err(|io_err| format!("创建输出目录失败：{io_err}"))?;
-        let final_path = numbered_path(&dir_path.join(cleaned_name), |candidate| candidate.exists());
+        let final_path =
+            numbered_path(&dir_path.join(cleaned_name), |candidate| candidate.exists());
         let temp_path = dir_path.join(format!(".zpack-render-{serial}.tmp"));
         if let Err(io_err) = std::fs::write(&temp_path, &bytes) {
             let _ = std::fs::remove_file(&temp_path);
@@ -2013,8 +2016,7 @@ async fn write_binary_file(
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .ok_or_else(|| "无法推导目标目录".to_owned())?;
-        std::fs::create_dir_all(parent)
-            .map_err(|io_err| format!("创建目标目录失败：{io_err}"))?;
+        std::fs::create_dir_all(parent).map_err(|io_err| format!("创建目标目录失败：{io_err}"))?;
         let temp_path = parent.join(format!(".zpack-write-{serial}.tmp"));
         if let Err(io_err) = std::fs::write(&temp_path, &bytes) {
             let _ = std::fs::remove_file(&temp_path);
@@ -2023,9 +2025,8 @@ async fn write_binary_file(
         if let Err(io_err) = std::fs::rename(&temp_path, &target) {
             let write_fallback = std::fs::write(&target, &bytes);
             let _ = std::fs::remove_file(&temp_path);
-            write_fallback.map_err(|fallback_err| {
-                format!("保存文件失败：{io_err} / {fallback_err}")
-            })?;
+            write_fallback
+                .map_err(|fallback_err| format!("保存文件失败：{io_err} / {fallback_err}"))?;
         }
         Ok(target.to_string_lossy().into_owned())
     })
@@ -2105,13 +2106,8 @@ async fn export_qr_sheet_pdf(
             .parent()
             .filter(|dir| dir.is_dir())
             .map(Path::to_path_buf);
-        let spawned = tasks.start_with_input(
-            &task_id,
-            &args,
-            work_dir.as_deref(),
-            Arc::new(|_| {}),
-            None,
-        )?;
+        let spawned =
+            tasks.start_with_input(&task_id, &args, work_dir.as_deref(), Arc::new(|_| {}), None)?;
         let reply = spawned.wait();
         if reply.exit_code != 0 {
             return Err(reply
@@ -2543,7 +2539,11 @@ fn windows_reveal_path(target: &Path, open_as_folder: bool) -> Result<(), String
         .spawn()
         .map_err(|spawn_err| format!("启动资源管理器失败：{spawn_err}"))?;
     dev_log(
-        if open_as_folder { "open_folder" } else { "reveal_path" },
+        if open_as_folder {
+            "open_folder"
+        } else {
+            "reveal_path"
+        },
         format!("spawned explorer.exe pid={} arg={raw_argument}", child.id()),
     );
     Ok(())
@@ -2583,6 +2583,33 @@ fn reveal_path(app: AppHandle, path: String) -> Result<(), String> {
             msg
         })
     }
+}
+
+/// 展开用户拖入或选中的路径列表（文件原样保留、文件夹递归展开内部普通文件并过滤系统垃圾）
+#[tauri::command]
+async fn collect_files_from_paths(
+    paths: Vec<String>,
+    recursive: bool,
+) -> Result<CollectedFiles, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths::collect_files_from_paths(&paths, recursive, DEFAULT_COLLECT_MAX_FILES)
+    })
+    .await
+    .map_err(|join_err| format!("展开文件夹失败：{join_err}"))
+}
+
+/// 解析并确保排障日志 `Debug/` 目录存在（与 CLI `debuglog.rs` 完全同源）
+#[tauri::command]
+async fn resolve_debug_dir(state: State<'_, EngineState>) -> Result<String, String> {
+    let tasks = state.tasks.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let located = tasks.engine_path();
+        resolve_debug_dir_for_engine(located.as_deref())
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .ok_or_else(|| "无法定位或创建 Debug 日志目录".to_owned())
+    })
+    .await
+    .map_err(|join_err| format!("定位 Debug 目录失败：{join_err}"))?
 }
 
 /// 在系统文件管理器中打开目录（自动解析 `smb://`，若误传文件路径则打开其父目录）
@@ -2658,8 +2685,7 @@ fn compute_output_path(
     }
     let cleaned_dir = out_dir_override.replace(['\n', '\r'], "");
     let parent = if !cleaned_dir.trim().is_empty() {
-        normalize_input_path(cleaned_dir.trim())
-            .unwrap_or_else(|_| cleaned_dir.trim().to_owned())
+        normalize_input_path(cleaned_dir.trim()).unwrap_or_else(|_| cleaned_dir.trim().to_owned())
     } else if is_volume_root(cleaned_first) {
         desktop_dir().to_string_lossy().into_owned()
     } else {
@@ -2685,8 +2711,7 @@ fn compute_named_output_path(
     }
     let cleaned_dir = out_dir_override.replace(['\n', '\r'], "");
     let parent = if !cleaned_dir.trim().is_empty() {
-        normalize_input_path(cleaned_dir.trim())
-            .unwrap_or_else(|_| cleaned_dir.trim().to_owned())
+        normalize_input_path(cleaned_dir.trim()).unwrap_or_else(|_| cleaned_dir.trim().to_owned())
     } else {
         parent_dir(cleaned_anchor)
     };
@@ -2968,8 +2993,9 @@ pub fn run() {
                 let file_size = metadata.len();
                 let content_type = infer_media_content_type(&target_path);
 
-                if let Some(parsed_range) =
-                    range_header.as_deref().and_then(|hdr| parse_http_byte_range(hdr, file_size))
+                if let Some(parsed_range) = range_header
+                    .as_deref()
+                    .and_then(|hdr| parse_http_byte_range(hdr, file_size))
                 {
                     let Ok((start, end)) = parsed_range else {
                         responder.respond(build_media_http_response(
@@ -3111,6 +3137,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             engine_info,
             measure_paths,
+            collect_files_from_paths,
+            resolve_debug_dir,
             inspect_file_meta,
             apply_file_meta,
             restore_file_meta,
@@ -3225,46 +3253,46 @@ pub fn run() {
                     _ => {}
                 }
                 if matches!(
-                event,
-                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
-            ) && let Some(state) = app_handle.try_state::<EngineState>()
-            {
-                let gif_slots: Vec<Arc<Mutex<Option<GifEncodeSession>>>> = {
-                    let mut gif_table = state
-                        .gif_sessions
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    gif_table.drain().map(|(_, slot)| slot).collect()
-                };
-                let clip_files: Vec<PathBuf> = {
-                    let mut clip_table = state
-                        .clipboard_temp_files
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    std::mem::take(&mut *clip_table)
-                };
-                for clip_path in clip_files {
-                    let _ = std::fs::remove_file(clip_path);
-                }
-                for slot in gif_slots {
-                    if let Some(session) = slot
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .take()
-                    {
-                        session.abort();
+                    event,
+                    tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+                ) && let Some(state) = app_handle.try_state::<EngineState>()
+                {
+                    let gif_slots: Vec<Arc<Mutex<Option<GifEncodeSession>>>> = {
+                        let mut gif_table = state
+                            .gif_sessions
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        gif_table.drain().map(|(_, slot)| slot).collect()
+                    };
+                    let clip_files: Vec<PathBuf> = {
+                        let mut clip_table = state
+                            .clipboard_temp_files
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        std::mem::take(&mut *clip_table)
+                    };
+                    for clip_path in clip_files {
+                        let _ = std::fs::remove_file(clip_path);
                     }
+                    for slot in gif_slots {
+                        if let Some(session) = slot
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .take()
+                        {
+                            session.abort();
+                        }
+                    }
+                    let table = state
+                        .pipeline_cancels
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for flag in table.values() {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    drop(table);
+                    state.tasks.cancel_all();
                 }
-                let table = state
-                    .pipeline_cancels
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                for flag in table.values() {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                drop(table);
-                state.tasks.cancel_all();
-            }
             }
         });
 }
@@ -3310,7 +3338,10 @@ mod tests {
         let free = |_: &Path| false;
         let unc_sub = vec![r"\\nas\share\quarter.xlsx".to_owned()];
         let out_unc_sub = compute_output_path(&unc_sub, ".zip", "", "", free).expect("UNC 子文件");
-        assert_eq!(out_unc_sub, PathBuf::from(r"\\nas\share").join("quarter.zip"));
+        assert_eq!(
+            out_unc_sub,
+            PathBuf::from(r"\\nas\share").join("quarter.zip")
+        );
 
         let unc_root = vec![r"\\nas\share\".to_owned()];
         let out_unc_root =
@@ -3373,10 +3404,8 @@ mod tests {
 
     #[test]
     fn read_file_range_reads_middle_and_clamps_eof() {
-        let scratch_dir = std::env::temp_dir().join(format!(
-            "zpack-tauri-range-test-{}",
-            std::process::id()
-        ));
+        let scratch_dir =
+            std::env::temp_dir().join(format!("zpack-tauri-range-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&scratch_dir);
         let sample = scratch_dir.join("sample.bin");
         std::fs::write(&sample, b"0123456789abcdef").expect("写测试样本");
@@ -3413,10 +3442,7 @@ mod tests {
             parse_http_byte_range(&format!("bytes={total}-"), total),
             Some(Err(()))
         );
-        assert_eq!(
-            parse_http_byte_range("bytes=500-200", total),
-            Some(Err(()))
-        );
+        assert_eq!(parse_http_byte_range("bytes=500-200", total), Some(Err(())));
         assert_eq!(parse_http_byte_range("items=0-10", total), None);
     }
 
@@ -3436,7 +3462,12 @@ mod tests {
         assert_eq!(plan.prefix, desktop.join("keypair").to_string_lossy());
         assert_eq!(
             plan.conflict_path.as_deref(),
-            Some(desktop.join("keypair_private.pem").to_string_lossy().as_ref())
+            Some(
+                desktop
+                    .join("keypair_private.pem")
+                    .to_string_lossy()
+                    .as_ref()
+            )
         );
 
         let encrypted = compute_cipher_output_path(
@@ -3483,10 +3514,8 @@ mod tests {
 
     #[test]
     fn reveal_target_working_dir_and_log_redaction() {
-        let scratch = std::env::temp_dir().join(format!(
-            "zpack-tauri-reveal-test-{}",
-            std::process::id()
-        ));
+        let scratch =
+            std::env::temp_dir().join(format!("zpack-tauri-reveal-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).expect("建测试目录");
 
@@ -3558,18 +3587,14 @@ mod tests {
         assert_eq!(manifest_launch.hash_mode.as_deref(), Some("manifest"));
         assert_eq!(manifest_launch.paths, vec!["SHA256SUMS".to_owned()]);
 
-        let bare_files = parse_launch_intent_from_args(&[
-            "-psn_0_98765".to_owned(),
-            "demo.zip".to_owned(),
-        ])
-        .expect("裸路径应进万能入口");
+        let bare_files =
+            parse_launch_intent_from_args(&["-psn_0_98765".to_owned(), "demo.zip".to_owned()])
+                .expect("裸路径应进万能入口");
         assert_eq!(bare_files.page_id, None);
         assert_eq!(bare_files.paths, vec!["demo.zip".to_owned()]);
 
-        let scratch = std::env::temp_dir().join(format!(
-            "zpack-tauri-inbox-test-{}",
-            std::process::id()
-        ));
+        let scratch =
+            std::env::temp_dir().join(format!("zpack-tauri-inbox-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         std::fs::create_dir_all(&scratch).expect("建收件箱测试目录");
         let inbox = scratch.join(LAUNCH_INTENT_INBOX_FILE);
@@ -3582,7 +3607,11 @@ mod tests {
         assert_eq!(consumed.page_id.as_deref(), Some("pdf-edit"));
         assert_eq!(consumed.paths, vec!["/Users/test/a.pdf".to_owned()]);
         assert!(!inbox.exists(), "消费后收件箱文件应立即清理");
-        assert_eq!(consume_inbox_launch_intent(&scratch), None, "二次消费必须为空");
+        assert_eq!(
+            consume_inbox_launch_intent(&scratch),
+            None,
+            "二次消费必须为空"
+        );
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -5,6 +5,7 @@ import {
   Copy,
   Cpu,
   ExternalLink,
+  FolderOpen,
   Heart,
   RefreshCw,
   XCircle,
@@ -15,7 +16,12 @@ import { FieldRow, SurfaceCard } from "@/components/ui/Card";
 import { PageContainer } from "@/components/ui/PageContainer";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useApp } from "@/context/AppContext";
-import { openExternalUrl, runBriefCommand } from "@/lib/bridge";
+import {
+  openExternalUrl,
+  openFolderInExplorer,
+  resolveDebugDir,
+  runBriefCommand,
+} from "@/lib/bridge";
 import { cn } from "@/lib/cn";
 import { formatHwAccelFamilyLabel } from "@/lib/mediaSpec";
 import {
@@ -108,17 +114,48 @@ export function SettingsPage() {
     });
   };
 
+  const [debugDir, setDebugDir] = useState("");
+  const [openingDebugDir, setOpeningDebugDir] = useState(false);
+
+  const loadDebugDir = async () => {
+    try {
+      const dir = await resolveDebugDir();
+      setDebugDir(dir);
+    } catch {
+      setDebugDir("");
+    }
+  };
+
   useEffect(() => {
     void probeMediaBackend();
+    void loadDebugDir();
   }, [engineInfo?.path]);
 
-  const handleCopyPath = async () => {
-    if (!engineInfo?.path) {
+  const handleOpenDebugDir = async () => {
+    setOpeningDebugDir(true);
+    try {
+      const dir = debugDir || (await resolveDebugDir());
+      if (!dir) {
+        pushToast("warning", "未能定位到 Debug 排障日志目录");
+        return;
+      }
+      setDebugDir(dir);
+      await openFolderInExplorer(dir);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      pushToast("error", `打开 Debug 文件夹失败：${detail}`);
+    } finally {
+      setOpeningDebugDir(false);
+    }
+  };
+
+  const handleCopyText = async (text: string, label: string) => {
+    if (!text) {
       return;
     }
     try {
-      await navigator.clipboard.writeText(engineInfo.path);
-      pushToast("success", "已复制引擎路径");
+      await navigator.clipboard.writeText(text);
+      pushToast("success", `已复制${label}`);
     } catch {
       pushToast("warning", "复制失败，请手动选中复制");
     }
@@ -271,18 +308,30 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={engineLoading}
-            onClick={() => {
-              void refreshEngineInfo();
-              void probeMediaBackend();
-            }}
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5", engineLoading && "animate-spin")} />
-            重新检测
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={openingDebugDir}
+              onClick={() => void handleOpenDebugDir()}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+              打开 Debug 文件夹
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={engineLoading}
+              onClick={() => {
+                void refreshEngineInfo();
+                void probeMediaBackend();
+                void loadDebugDir();
+              }}
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", engineLoading && "animate-spin")} />
+              重新检测
+            </Button>
+          </div>
         </div>
 
         <dl className="mt-4 grid gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-3.5 text-[12.5px]">
@@ -307,7 +356,7 @@ export function SettingsPage() {
               {engineInfo?.path && (
                 <button
                   type="button"
-                  onClick={() => void handleCopyPath()}
+                  onClick={() => void handleCopyText(defaultTo(engineInfo.path, ""), "引擎路径")}
                   title="复制路径"
                   className="shrink-0 rounded-md p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
                 >
@@ -346,6 +395,24 @@ export function SettingsPage() {
                 <span className="text-[var(--muted-foreground)]">
                   未就绪（需内置或配置 <code className="font-mono">ZPACK_FFMPEG_DIR</code>）
                 </span>
+              )}
+            </dd>
+          </div>
+          <div className="flex flex-col gap-1 sm:flex-row sm:items-start sm:gap-4">
+            <dt className="w-24 shrink-0 pt-0.5 text-[var(--muted-foreground)]">排障日志</dt>
+            <dd className="flex min-w-0 flex-1 items-start justify-between gap-2">
+              <span className="select-text break-all font-mono text-[12px] text-[var(--foreground)]">
+                {debugDir || "点击右上角「打开 Debug 文件夹」创建并查看"}
+              </span>
+              {debugDir && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyText(debugDir, "Debug 目录路径")}
+                  title="复制 Debug 目录路径"
+                  className="shrink-0 rounded-md p-1 text-[var(--muted-foreground)] hover:bg-[var(--surface-hover)] hover:text-[var(--foreground)]"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
               )}
             </dd>
           </div>

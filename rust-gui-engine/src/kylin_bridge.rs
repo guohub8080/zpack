@@ -538,7 +538,11 @@ fn generate_session_token() -> String {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let pid = u128::from(std::process::id());
-    format!("{:032x}{:016x}", nanos ^ (pid << 64), pid.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+    format!(
+        "{:032x}{:016x}",
+        nanos ^ (pid << 64),
+        pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    )
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -681,9 +685,8 @@ fn spawn_monitored_browser_command(
             && !exit_status.success()
         {
             let stderr_text = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
-            let status_desc = format!(
-                "浏览器进程 `{program_name}`（{mode_text}）异常退出：{exit_status}"
-            );
+            let status_desc =
+                format!("浏览器进程 `{program_name}`（{mode_text}）异常退出：{exit_status}");
             monitor_state.record_session_bug(
                 "browser",
                 &status_desc,
@@ -767,7 +770,8 @@ fn install_kylin_panic_hook(exe_dir: PathBuf) {
             .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
             .unwrap_or_else(|| "<unknown location>".to_owned());
         let backtrace = Backtrace::force_capture();
-        let detail = format!("panic at {location_text}: {message}\n\nstack backtrace:\n{backtrace}");
+        let detail =
+            format!("panic at {location_text}: {message}\n\nstack backtrace:\n{backtrace}");
         let _ = write_kylin_debug_report(
             &exe_dir,
             true,
@@ -828,7 +832,10 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let actual_port = listener.local_addr().map(|addr| addr.port()).unwrap_or(config.port);
+    let actual_port = listener
+        .local_addr()
+        .map(|addr| addr.port())
+        .unwrap_or(config.port);
     let url = format!("http://127.0.0.1:{actual_port}/?token={token}");
 
     let state = Arc::new(BridgeState::new(
@@ -930,7 +937,9 @@ fn main() {
                     .last_sse_disconnect
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .is_some_and(|when| when.elapsed() >= Duration::from_secs(AUTO_EXIT_GRACE_SECS));
+                    .is_some_and(|when| {
+                        when.elapsed() >= Duration::from_secs(AUTO_EXIT_GRACE_SECS)
+                    });
                 if expired {
                     monitor_state.shutdown.store(true, Ordering::SeqCst);
                     monitor_state.cleanup_all();
@@ -981,7 +990,9 @@ fn read_http_head(reader: &mut BufReader<&TcpStream>) -> Result<HttpRequestHead,
     if line_bytes == 0 {
         return Err("连接已关闭".to_owned());
     }
-    let mut parts = request_line.trim_end_matches(['\r', '\n']).split_whitespace();
+    let mut parts = request_line
+        .trim_end_matches(['\r', '\n'])
+        .split_whitespace();
     let method = parts.next().unwrap_or("GET").to_ascii_uppercase();
     let raw_target = parts.next().unwrap_or("/");
     let (raw_path, raw_query) = match raw_target.split_once('?') {
@@ -1023,7 +1034,10 @@ fn read_http_head(reader: &mut BufReader<&TcpStream>) -> Result<HttpRequestHead,
     })
 }
 
-fn read_http_body(head: HttpRequestHead, reader: &mut BufReader<&TcpStream>) -> Result<HttpRequest, String> {
+fn read_http_body(
+    head: HttpRequestHead,
+    reader: &mut BufReader<&TcpStream>,
+) -> Result<HttpRequest, String> {
     if head.content_length > MAX_REQUEST_BODY_BYTES as u64 {
         return Err("请求体超过 64 MiB 上限".to_owned());
     }
@@ -1067,7 +1081,8 @@ fn percent_decode(input: &str) -> String {
     let mut idx = 0;
     while idx < bytes.len() {
         if bytes[idx] == b'%' && idx + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+            if let (Some(high), Some(low)) =
+                (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
             {
                 out.push((high << 4) | low);
                 idx += 3;
@@ -1136,14 +1151,30 @@ fn write_http_response(
 
 fn write_json_ok(stream: &mut TcpStream, value: &impl Serialize) {
     match serde_json::to_vec(value) {
-        Ok(bytes) => write_http_response(stream, "200 OK", "application/json; charset=utf-8", &[], &bytes),
-        Err(err) => write_json_error(stream, "500 Internal Server Error", &format!("JSON 序列化失败：{err}")),
+        Ok(bytes) => write_http_response(
+            stream,
+            "200 OK",
+            "application/json; charset=utf-8",
+            &[],
+            &bytes,
+        ),
+        Err(err) => write_json_error(
+            stream,
+            "500 Internal Server Error",
+            &format!("JSON 序列化失败：{err}"),
+        ),
     }
 }
 
 fn write_json_error(stream: &mut TcpStream, status: &str, message: &str) {
     let body = serde_json::to_vec(&json!({ "error": message })).unwrap_or_default();
-    write_http_response(stream, status, "application/json; charset=utf-8", &[], &body);
+    write_http_response(
+        stream,
+        status,
+        "application/json; charset=utf-8",
+        &[],
+        &body,
+    );
 }
 
 fn handle_connection(mut stream: TcpStream, state: &Arc<BridgeState>) {
@@ -1160,12 +1191,13 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<BridgeState>) {
                 &parsed_head.path,
                 parsed_head.headers.get("user-agent").map(String::as_str),
             );
-            let outcome = if !is_head_authorized(&parsed_head.headers, &parsed_head.query, &state.token) {
-                Err(("403 Forbidden", "会话令牌无效".to_owned()))
-            } else {
-                stream_drop_stage_to_disk(&parsed_head, &mut reader, state)
-                    .map_err(|msg| ("400 Bad Request", msg))
-            };
+            let outcome =
+                if !is_head_authorized(&parsed_head.headers, &parsed_head.query, &state.token) {
+                    Err(("403 Forbidden", "会话令牌无效".to_owned()))
+                } else {
+                    stream_drop_stage_to_disk(&parsed_head, &mut reader, state)
+                        .map_err(|msg| ("400 Bad Request", msg))
+                };
             drop(reader);
             match outcome {
                 Ok(staged_top_path) => {
@@ -1308,18 +1340,15 @@ fn load_dist_asset(state: &BridgeState, web_path: &str) -> Option<Vec<u8>> {
 }
 
 fn handle_client_error(stream: &mut TcpStream, req: &HttpRequest, state: &BridgeState) {
-    let parsed: ClientErrorPayload = serde_json::from_slice(&req.body).unwrap_or(ClientErrorPayload {
-        kind: "client-raw".to_owned(),
-        message: String::from_utf8_lossy(&req.body).into_owned(),
-        detail: String::new(),
-        url: String::new(),
-        user_agent: String::new(),
-    });
-    let ua_header = req
-        .headers
-        .get("user-agent")
-        .cloned()
-        .unwrap_or_default();
+    let parsed: ClientErrorPayload =
+        serde_json::from_slice(&req.body).unwrap_or(ClientErrorPayload {
+            kind: "client-raw".to_owned(),
+            message: String::from_utf8_lossy(&req.body).into_owned(),
+            detail: String::new(),
+            url: String::new(),
+            user_agent: String::new(),
+        });
+    let ua_header = req.headers.get("user-agent").cloned().unwrap_or_default();
     let effective_ua = if !parsed.user_agent.trim().is_empty() {
         parsed.user_agent.trim().to_owned()
     } else {
@@ -1498,7 +1527,13 @@ fn serve_index_html(stream: &mut TcpStream, state: &BridgeState) {
     } else {
         format!("{inject}{html}")
     };
-    write_http_response(stream, "200 OK", "text/html; charset=utf-8", &[], patched.as_bytes());
+    write_http_response(
+        stream,
+        "200 OK",
+        "text/html; charset=utf-8",
+        &[],
+        patched.as_bytes(),
+    );
 }
 
 fn serve_static_asset(stream: &mut TcpStream, state: &BridgeState, req_path: &str) {
@@ -1573,7 +1608,10 @@ fn handle_sse_stream(mut stream: TcpStream, state: Arc<BridgeState>) {
         }
     }
 
-    let remaining = state.sse_client_count.fetch_sub(1, Ordering::SeqCst).saturating_sub(1);
+    let remaining = state
+        .sse_client_count
+        .fetch_sub(1, Ordering::SeqCst)
+        .saturating_sub(1);
     if remaining == 0 {
         *state
             .last_sse_disconnect
@@ -1598,11 +1636,23 @@ fn handle_media_range(
         table.get(handle).map(|(_, path)| path.clone())
     };
     let Some(target_path) = target_path else {
-        write_http_response(stream, "404 Not Found", "text/plain", &[], b"Media handle not found");
+        write_http_response(
+            stream,
+            "404 Not Found",
+            "text/plain",
+            &[],
+            b"Media handle not found",
+        );
         return;
     };
     let Ok(meta) = fs::metadata(&target_path) else {
-        write_http_response(stream, "404 Not Found", "text/plain", &[], b"Media file missing");
+        write_http_response(
+            stream,
+            "404 Not Found",
+            "text/plain",
+            &[],
+            b"Media file missing",
+        );
         return;
     };
     let file_size = meta.len();
@@ -1629,12 +1679,17 @@ fn handle_media_range(
                     content_type,
                     &[
                         ("Accept-Ranges", "bytes".to_owned()),
-                        ("Content-Range", format!("bytes {start}-{actual_end}/{file_size}")),
+                        (
+                            "Content-Range",
+                            format!("bytes {start}-{actual_end}/{file_size}"),
+                        ),
                     ],
                     &bytes,
                 );
             }
-            Err(_) => write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[]),
+            Err(_) => {
+                write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[])
+            }
         }
         return;
     }
@@ -1648,7 +1703,9 @@ fn handle_media_range(
                 &[("Accept-Ranges", "bytes".to_owned())],
                 &bytes,
             ),
-            Err(_) => write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[]),
+            Err(_) => {
+                write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[])
+            }
         }
     } else {
         let chunk_len = MEDIA_OPEN_CHUNK_BYTES.min(file_size as usize);
@@ -1666,7 +1723,9 @@ fn handle_media_range(
                     &bytes,
                 );
             }
-            Err(_) => write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[]),
+            Err(_) => {
+                write_http_response(stream, "500 Internal Server Error", "text/plain", &[], &[])
+            }
         }
     }
 }
@@ -1675,14 +1734,21 @@ fn parse_http_byte_range(header: &str, file_size: u64) -> Option<(u64, u64)> {
     if file_size == 0 {
         return None;
     }
-    let spec = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let spec = header
+        .trim()
+        .strip_prefix("bytes=")?
+        .split(',')
+        .next()?
+        .trim();
     let (start_str, end_str) = spec.split_once('-')?;
     if start_str.is_empty() {
         let suffix: u64 = end_str.trim().parse().ok()?;
         if suffix == 0 {
             return None;
         }
-        let clamped = suffix.min(file_size).min(MEDIA_MAX_EXPLICIT_RANGE_BYTES as u64);
+        let clamped = suffix
+            .min(file_size)
+            .min(MEDIA_MAX_EXPLICIT_RANGE_BYTES as u64);
         return Some((file_size.saturating_sub(clamped), file_size - 1));
     }
     let start: u64 = start_str.trim().parse().ok()?;
@@ -1795,7 +1861,11 @@ fn handle_native_dialog(stream: &mut TcpStream, req: &HttpRequest, state: &Bridg
         } else {
             &stderr_text
         };
-        state.record_session_bug("dialog", "kylin_dialog.py 返回非零退出码", &[("stderr", err_msg)]);
+        state.record_session_bug(
+            "dialog",
+            "kylin_dialog.py 返回非零退出码",
+            &[("stderr", err_msg)],
+        );
         write_json_error(stream, "500 Internal Server Error", err_msg);
         return;
     }
@@ -2181,8 +2251,7 @@ fn stream_drop_stage_to_disk(
         .is_some_and(|val| val == "1" || val.eq_ignore_ascii_case("true"));
 
     if is_dir_only {
-        fs::create_dir_all(&target_path)
-            .map_err(|err| format!("创建拖放目录失败：{err}"))?;
+        fs::create_dir_all(&target_path).map_err(|err| format!("创建拖放目录失败：{err}"))?;
         if head.content_length > 0 {
             let _ = std::io::copy(&mut reader.take(head.content_length), &mut std::io::sink());
         }
@@ -2190,8 +2259,7 @@ fn stream_drop_stage_to_disk(
     }
 
     if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("创建拖放父目录失败：{err}"))?;
+        fs::create_dir_all(parent).map_err(|err| format!("创建拖放父目录失败：{err}"))?;
     }
 
     let mut out_file = OpenOptions::new()
@@ -2232,7 +2300,8 @@ fn percent_decode_raw(input: &str) -> String {
     while idx < bytes.len() {
         if bytes[idx] == b'%'
             && idx + 2 < bytes.len()
-            && let (Some(high), Some(low)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+            && let (Some(high), Some(low)) =
+                (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
         {
             out.push((high << 4) | low);
             idx += 3;
@@ -2283,9 +2352,7 @@ fn handle_invoke(
             write_json_error(stream, "404 Not Found", "GIF 编码会话不存在或已结束");
             return;
         };
-        let mut guard = slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(session) = guard.as_mut() else {
             write_json_error(stream, "404 Not Found", "GIF 编码会话已结束");
             return;
@@ -2313,7 +2380,9 @@ fn handle_invoke(
     if command_name == "read_image_preview_bytes" {
         let path_str = args.get("path").and_then(Value::as_str).unwrap_or("");
         match read_image_preview_bytes_impl(path_str) {
-            Ok(bytes) => write_http_response(stream, "200 OK", "application/octet-stream", &[], &bytes),
+            Ok(bytes) => {
+                write_http_response(stream, "200 OK", "application/octet-stream", &[], &bytes)
+            }
             Err(err) => write_json_error(stream, "500 Internal Server Error", &err),
         }
         return;
@@ -2323,7 +2392,9 @@ fn handle_invoke(
         let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
         let length = args.get("length").and_then(Value::as_u64).unwrap_or(0) as usize;
         match read_pdf_range_impl(state, handle, offset, length) {
-            Ok(bytes) => write_http_response(stream, "200 OK", "application/octet-stream", &[], &bytes),
+            Ok(bytes) => {
+                write_http_response(stream, "200 OK", "application/octet-stream", &[], &bytes)
+            }
             Err(err) => write_json_error(stream, "500 Internal Server Error", &err),
         }
         return;
@@ -2378,8 +2449,9 @@ fn dispatch_json_command(
     args: &Value,
 ) -> Result<Value, String> {
     match command_name {
-        "engine_info" => serde_json::to_value(compute_or_get_engine_info(state))
-            .map_err(|err| err.to_string()),
+        "engine_info" => {
+            serde_json::to_value(compute_or_get_engine_info(state)).map_err(|err| err.to_string())
+        }
         "cleanup_drop_cache_paths" => {
             let paths = str_vec_arg(args, "paths");
             cleanup_drop_cache_paths_impl(&state.exe_dir, &paths);
@@ -2395,24 +2467,39 @@ fn dispatch_json_command(
             let measured: Vec<PathInfo> = paths::measure(&paths, deep);
             serde_json::to_value(measured).map_err(|err| err.to_string())
         }
+        "collect_files_from_paths" => {
+            let raw_paths = str_vec_arg(args, "paths");
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let collected = paths::collect_files_from_paths(
+                &raw_paths,
+                recursive,
+                paths::DEFAULT_COLLECT_MAX_FILES,
+            );
+            serde_json::to_value(collected).map_err(|err| err.to_string())
+        }
+        "resolve_debug_dir" => {
+            let debug_dir = resolve_kylin_debug_dir(&state.exe_dir)
+                .ok_or_else(|| "无法定位或创建 Debug 日志目录".to_owned())?;
+            Ok(Value::String(debug_dir.to_string_lossy().into_owned()))
+        }
         "inspect_file_meta" => {
             let paths = str_vec_arg(args, "paths");
-            serde_json::to_value(filemeta::inspect_file_meta(&paths))
-                .map_err(|err| err.to_string())
+            serde_json::to_value(filemeta::inspect_file_meta(&paths)).map_err(|err| err.to_string())
         }
         "apply_file_meta" => {
-            let plan: FileMetaApplyPlan = serde_json::from_value(
-                args.get("plan").cloned().unwrap_or(Value::Null),
-            )
-            .map_err(|err| format!("解析文件属性计划失败：{err}"))?;
+            let plan: FileMetaApplyPlan =
+                serde_json::from_value(args.get("plan").cloned().unwrap_or(Value::Null))
+                    .map_err(|err| format!("解析文件属性计划失败：{err}"))?;
             let report = filemeta::apply_file_meta(&plan)?;
             serde_json::to_value(report).map_err(|err| err.to_string())
         }
         "restore_file_meta" => {
-            let snapshots: Vec<FileMetaUndoSnapshot> = serde_json::from_value(
-                args.get("snapshots").cloned().unwrap_or(Value::Null),
-            )
-            .map_err(|err| format!("解析撤销快照失败：{err}"))?;
+            let snapshots: Vec<FileMetaUndoSnapshot> =
+                serde_json::from_value(args.get("snapshots").cloned().unwrap_or(Value::Null))
+                    .map_err(|err| format!("解析撤销快照失败：{err}"))?;
             serde_json::to_value(filemeta::restore_file_meta_snapshots(&snapshots))
                 .map_err(|err| err.to_string())
         }
@@ -2433,12 +2520,8 @@ fn dispatch_json_command(
             let suffix = str_arg(args, "suffix");
             let name_override = str_arg(args, "nameOverride");
             let out_dir_override = str_arg(args, "outDirOverride");
-            let result = compute_compress_output_impl(
-                &inputs,
-                suffix,
-                name_override,
-                out_dir_override,
-            );
+            let result =
+                compute_compress_output_impl(&inputs, suffix, name_override, out_dir_override);
             serde_json::to_value(result).map_err(|err| err.to_string())
         }
         "compute_named_output" => {
@@ -2518,7 +2601,10 @@ fn dispatch_json_command(
         }
         "validate_pages_spec" => {
             let raw = str_arg(args, "raw");
-            let required = args.get("required").and_then(Value::as_bool).unwrap_or(false);
+            let required = args
+                .get("required")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Ok(Value::String(validate::validate_pages_spec(raw, required)))
         }
         "validate_page_dimension" => {
@@ -2561,8 +2647,8 @@ fn dispatch_json_command(
         }
         "resolve_parent_dir" => {
             let raw = str_arg(args, "path");
-            let normalized =
-                normalize_input_path(raw).unwrap_or_else(|_| trim_trailing_separator(raw).to_owned());
+            let normalized = normalize_input_path(raw)
+                .unwrap_or_else(|_| trim_trailing_separator(raw).to_owned());
             Ok(Value::String(parent_dir(&normalized)))
         }
         "resolve_desktop_dir" => Ok(Value::String(desktop_dir().to_string_lossy().into_owned())),
@@ -2583,18 +2669,16 @@ fn dispatch_json_command(
             serde_json::to_value(reply).map_err(|err| err.to_string())
         }
         "start_task" => {
-            let request: StartTaskRequest = serde_json::from_value(
-                args.get("request").cloned().unwrap_or(Value::Null),
-            )
-            .map_err(|err| format!("解析任务请求失败：{err}"))?;
+            let request: StartTaskRequest =
+                serde_json::from_value(args.get("request").cloned().unwrap_or(Value::Null))
+                    .map_err(|err| format!("解析任务请求失败：{err}"))?;
             let task_id = start_task_impl(state, request)?;
             Ok(Value::String(task_id))
         }
         "start_task_pipeline" => {
-            let request: StartTaskPipelineRequest = serde_json::from_value(
-                args.get("request").cloned().unwrap_or(Value::Null),
-            )
-            .map_err(|err| format!("解析流水线任务请求失败：{err}"))?;
+            let request: StartTaskPipelineRequest =
+                serde_json::from_value(args.get("request").cloned().unwrap_or(Value::Null))
+                    .map_err(|err| format!("解析流水线任务请求失败：{err}"))?;
             let task_id = start_task_pipeline_impl(state, request)?;
             Ok(Value::String(task_id))
         }
@@ -2723,9 +2807,7 @@ fn dispatch_json_command(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(session_id)
                 .ok_or_else(|| "GIF 编码会话不存在".to_owned())?;
-            let mut guard = slot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let session = guard
                 .take()
                 .ok_or_else(|| "GIF 编码会话已结束".to_owned())?;
@@ -2795,8 +2877,10 @@ fn dispatch_json_command(
             let ext = str_arg(args, "ext");
             let safe_ext = if ext.is_empty() { "png" } else { ext };
             let serial = state.next_id.fetch_add(1, Ordering::Relaxed);
-            let target = env::temp_dir()
-                .join(format!("zpack-clip-{}-{serial}.{safe_ext}", std::process::id()));
+            let target = env::temp_dir().join(format!(
+                "zpack-clip-{}-{serial}.{safe_ext}",
+                std::process::id()
+            ));
             atomic_write_bytes(&target, &image_bytes)?;
             let size = image_bytes.len() as u64;
             state
@@ -2851,14 +2935,21 @@ fn dispatch_json_command(
             let output_pdf = str_arg(args, "outputPdf");
             let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(2);
             let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(3);
-            let cut_lines = args.get("cutLines").and_then(Value::as_bool).unwrap_or(false);
-            let fit_page = args.get("fitPage").and_then(Value::as_bool).unwrap_or(false);
+            let cut_lines = args
+                .get("cutLines")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let fit_page = args
+                .get("fitPage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let pages_val = args
                 .get("pngPages")
                 .and_then(Value::as_array)
                 .ok_or_else(|| "缺少 pngPages 数据".to_owned())?;
             let serial = state.next_id.fetch_add(1, Ordering::Relaxed);
-            let scratch = env::temp_dir().join(format!("zpack-qrsheet-{}-{serial}", std::process::id()));
+            let scratch =
+                env::temp_dir().join(format!("zpack-qrsheet-{}-{serial}", std::process::id()));
             fs::create_dir_all(&scratch).map_err(|err| format!("创建拼版暂存目录失败：{err}"))?;
             let mut png_paths = Vec::with_capacity(pages_val.len());
             for (idx, page_val) in pages_val.iter().enumerate() {
@@ -2892,7 +2983,9 @@ fn dispatch_json_command(
             let reply = state.tasks.run(&task_id, &cli_args, None)?;
             let _ = fs::remove_dir_all(&scratch);
             if reply.exit_code != 0 {
-                return Err(reply.error_info.unwrap_or_else(|| "导出二维码 PDF 失败".to_owned()));
+                return Err(reply
+                    .error_info
+                    .unwrap_or_else(|| "导出二维码 PDF 失败".to_owned()));
             }
             Ok(Value::String(output_pdf.to_owned()))
         }
@@ -2903,8 +2996,8 @@ fn dispatch_json_command(
         }
         "open_folder" => {
             let raw = str_arg(args, "path");
-            let normalized =
-                normalize_input_path(raw).unwrap_or_else(|_| trim_trailing_separator(raw).to_owned());
+            let normalized = normalize_input_path(raw)
+                .unwrap_or_else(|_| trim_trailing_separator(raw).to_owned());
             let candidate = PathBuf::from(&normalized);
             let dir = if candidate.is_dir() {
                 candidate
@@ -3021,13 +3114,10 @@ fn start_task_impl(state: &Arc<BridgeState>, request: StartTaskRequest) -> Resul
     });
 
     let stdin_bytes = request.stdin_text.map(String::into_bytes);
-    match state.tasks.start_with_input(
-        &task_id,
-        &request.args,
-        cwd.as_deref(),
-        sink,
-        stdin_bytes,
-    ) {
+    match state
+        .tasks
+        .start_with_input(&task_id, &request.args, cwd.as_deref(), sink, stdin_bytes)
+    {
         Ok(running_task) => {
             *engine_pid_slot
                 .lock()
@@ -3111,7 +3201,11 @@ fn start_task_pipeline_impl(
                         time: None,
                         message: None,
                         percent: Some(overall),
-                        detail: Some(format!("步骤 {}/{total_steps} · {}", step_idx + 1, progress.detail)),
+                        detail: Some(format!(
+                            "步骤 {}/{total_steps} · {}",
+                            step_idx + 1,
+                            progress.detail
+                        )),
                         reply: None,
                     });
                 }
@@ -3147,9 +3241,7 @@ fn start_task_pipeline_impl(
             }
         }
 
-        if failed_or_cancelled
-            && let Some(partial) = partial_output.as_deref()
-        {
+        if failed_or_cancelled && let Some(partial) = partial_output.as_deref() {
             remove_partial_task_outputs(Path::new(partial), last_pid);
         }
         for temp_file in &cleanup_files {
@@ -3281,7 +3373,9 @@ fn compute_suffixed_output_impl(
     }
     let base_dir = default_dir_beside(source_path, out_dir_override);
     let stem = file_stem(source_path);
-    let chosen = numbered_path(&base_dir.join(format!("{stem}{suffix}")), |path| path.exists());
+    let chosen = numbered_path(&base_dir.join(format!("{stem}{suffix}")), |path| {
+        path.exists()
+    });
     Some(chosen.to_string_lossy().into_owned())
 }
 
@@ -3437,7 +3531,8 @@ fn read_image_preview_bytes_impl(path_str: &str) -> Result<Vec<u8>, String> {
         return Ok(Vec::new());
     }
     let bytes = fs::read(&target).map_err(|err| format!("读取图片字节失败：{err}"))?;
-    let is_renderable = (bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+    let is_renderable = (bytes.len() >= 8
+        && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         || (bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
         || (bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a"))
         || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
@@ -3470,8 +3565,8 @@ fn resolve_existing_working_dir(raw: Option<&str>) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
-    let normalized =
-        normalize_input_path(trimmed).unwrap_or_else(|_| trim_trailing_separator(trimmed).to_owned());
+    let normalized = normalize_input_path(trimmed)
+        .unwrap_or_else(|_| trim_trailing_separator(trimmed).to_owned());
     let candidate = PathBuf::from(&normalized);
     for ancestor in candidate.ancestors() {
         if !ancestor.as_os_str().is_empty() && ancestor.is_dir() {
@@ -3734,7 +3829,11 @@ fn utc_timestamp_compact() -> String {
     let minute = (rem % 3_600) / 60;
     let second = rem % 60;
     let shifted = days + 719_468;
-    let era = if shifted >= 0 { shifted } else { shifted - 146_096 } / 146_097;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
     let day_of_era = (shifted - era * 146_097) as u64;
     let year_of_era =
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
@@ -3793,9 +3892,7 @@ fn write_kylin_debug_report_to_dir(
         env::consts::OS,
         env::consts::ARCH
     ));
-    markdown.push_str(&format!(
-        "- **组件**: `zpack-kylin ({effective_slug})`\n"
-    ));
+    markdown.push_str(&format!("- **组件**: `zpack-kylin ({effective_slug})`\n"));
     markdown.push_str(&format!("- **可执行文件**: `{exe_text}`\n"));
     markdown.push_str(&format!("- **摘要**: {}\n", summary.trim()));
 
@@ -3803,7 +3900,10 @@ fn write_kylin_debug_report_to_dir(
         if content.trim().is_empty() {
             continue;
         }
-        markdown.push_str(&format!("\n## {heading}\n\n```text\n{}\n```\n", content.trim()));
+        markdown.push_str(&format!(
+            "\n## {heading}\n\n```text\n{}\n```\n",
+            content.trim()
+        ));
     }
 
     let mut file = File::create(&report_path).ok()?;
@@ -3833,7 +3933,8 @@ mod tests {
 
     #[test]
     fn query_and_range_parsers_work_correctly() {
-        let parsed = parse_query_string("token=abc123&path=%2Fhome%2Fkylin%2F%E6%B5%8B%E8%AF%95.pdf");
+        let parsed =
+            parse_query_string("token=abc123&path=%2Fhome%2Fkylin%2F%E6%B5%8B%E8%AF%95.pdf");
         assert_eq!(parsed.get("token").map(String::as_str), Some("abc123"));
         assert_eq!(
             parsed.get("path").map(String::as_str),
@@ -3920,13 +4021,17 @@ mod tests {
         assert!(!redacted.contains(token));
         assert!(redacted.contains("token=***"));
 
-        let scratch = env::temp_dir().join(format!("zpack-kylin-debug-test-{}", std::process::id()));
+        let scratch =
+            env::temp_dir().join(format!("zpack-kylin-debug-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&scratch);
         fs::create_dir_all(&scratch).expect("创建临时测试目录");
 
         save_persisted_kylin_prefs(&scratch, &init_prefs);
         let reloaded = load_persisted_kylin_prefs(&scratch);
-        assert_eq!(reloaded.get("zpack.pref.scale").map(String::as_str), Some("\"125\""));
+        assert_eq!(
+            reloaded.get("zpack.pref.scale").map(String::as_str),
+            Some("\"125\"")
+        );
 
         let drop_batch = scratch
             .join(DROP_CACHE_DIR_NAME)
@@ -3934,10 +4039,7 @@ mod tests {
         fs::create_dir_all(&drop_batch).expect("创建拖放暂存目录");
         let staged_file = drop_batch.join("demo.docx");
         fs::write(&staged_file, b"hello").expect("写暂存文件");
-        cleanup_drop_cache_paths_impl(
-            &scratch,
-            &[staged_file.to_string_lossy().into_owned()],
-        );
+        cleanup_drop_cache_paths_impl(&scratch, &[staged_file.to_string_lossy().into_owned()]);
         assert!(!staged_file.exists());
         assert!(!drop_batch.exists());
 

@@ -250,6 +250,31 @@ export async function measurePaths(paths: string[], deep: boolean): Promise<Path
   return invoke<PathInfo[]>("measure_paths", { paths, deep });
 }
 
+export interface CollectedFilesResult {
+  files: string[];
+  expandedDirCount: number;
+  truncated: boolean;
+}
+
+/** 展开路径列表：普通文件原样保留，文件夹递归展开内部全部普通文件（跳过系统垃圾文件与符号链接） */
+export async function collectFilesFromPaths(
+  paths: string[],
+  recursive = true,
+): Promise<CollectedFilesResult> {
+  if (!isTauriRuntime() || paths.length === 0) {
+    return { files: [], expandedDirCount: 0, truncated: false };
+  }
+  return invoke<CollectedFilesResult>("collect_files_from_paths", { paths, recursive });
+}
+
+/** 获取并确保排障日志 Debug 目录存在（与 CLI debuglog 落点完全一致） */
+export async function resolveDebugDir(): Promise<string> {
+  if (!isTauriRuntime()) {
+    return "";
+  }
+  return invoke<string>("resolve_debug_dir");
+}
+
 export interface FileMetaEntry {
   path: string;
   exists: boolean;
