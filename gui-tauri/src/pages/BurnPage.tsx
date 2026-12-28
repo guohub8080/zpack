@@ -1152,31 +1152,31 @@ export function BurnPage() {
                   </div>
                 );
               })()}
-
-            {exceedsDiscCapacity && !isNull(effectiveAvailableBytes) && (
-              <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--danger)_35%,var(--border))] bg-[var(--danger-hover)] px-3 py-2 text-[12px] text-[var(--danger)]">
-                <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
-                <span>
-                  待刻 {humanSize(totalBytes)} 超出可用空间 {humanSize(effectiveAvailableBytes)}
-                </span>
-              </div>
-            )}
-
-            {burnState.probeFailed && burnState.probeError && (
-              <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--danger)_35%,var(--border))] bg-[var(--danger-hover)] px-3 py-2 text-[12px] text-[var(--danger)]">
-                <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
-                <span>{burnState.probeError}</span>
-              </div>
-            )}
-
-            {caution && (
-              <div className="flex items-center gap-2 rounded-lg border border-[color-mix(in_srgb,var(--warning)_40%,var(--border))] bg-[color-mix(in_srgb,var(--warning)_8%,var(--surface))] px-3 py-2 text-[12px] text-[var(--warning)]">
-                <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
-                <span>{caution}</span>
-              </div>
-            )}
           </div>
         </FieldRow>
+
+        {exceedsDiscCapacity && !isNull(effectiveAvailableBytes) && (
+          <div className="flex w-full items-center gap-2 bg-[var(--danger-hover)] px-5 py-2.5 text-[12px] leading-relaxed text-[var(--danger)]">
+            <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1">
+              待刻 {humanSize(totalBytes)} 超出可用空间 {humanSize(effectiveAvailableBytes)}
+            </span>
+          </div>
+        )}
+
+        {burnState.probeFailed && burnState.probeError && (
+          <div className="flex w-full items-center gap-2 bg-[var(--danger-hover)] px-5 py-2.5 text-[12px] leading-relaxed text-[var(--danger)]">
+            <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1">{burnState.probeError}</span>
+          </div>
+        )}
+
+        {caution && (
+          <div className="flex w-full items-center gap-2 bg-[color-mix(in_srgb,var(--warning)_9%,var(--surface))] px-5 py-2.5 text-[12px] leading-relaxed text-[var(--warning)]">
+            <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+            <span className="min-w-0 flex-1">{caution}</span>
+          </div>
+        )}
 
         <FieldRow
           label={appendingExistingDisc ? "追加模式" : "刻录模式"}
@@ -1327,9 +1327,9 @@ export function BurnPage() {
           </FieldRow>
         )}
 
-        <div className="flex items-start gap-2 bg-[var(--bg)]/55 px-4 py-2.5 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+        <div className="flex w-full items-start gap-2 bg-[var(--bg)]/55 px-5 py-2.5 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
           <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--primary)]/80" />
-          <span>
+          <span className="min-w-0 flex-1">
             {burnState.writeMode === "multi"
               ? "与 Windows 的「类似于 U 盘」模式不同，zpack 采用兼容性最好、最标准的跨平台追加格式。使用本模式时，请勿先用 Windows 自带的模式格式化光盘。"
               : "刻完后立即封盘定稿，此后不能再追加或修改文件，在各类系统与老式光驱上读取最稳妥。"}
