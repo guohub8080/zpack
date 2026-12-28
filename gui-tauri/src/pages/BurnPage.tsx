@@ -9,6 +9,7 @@ import { Checkbox } from "@/components/ui/Checkbox";
 import { FileListCard } from "@/components/ui/FileListCard";
 import { FilePickActions } from "@/components/ui/FilePickActions";
 import { PageContainer } from "@/components/ui/PageContainer";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/Popover";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { Select, type SelectOption } from "@/components/ui/Select";
 import { Slider } from "@/components/ui/Slider";
@@ -1182,30 +1183,62 @@ export function BurnPage() {
           hint={
             burnState.writeMode === "multi"
               ? appendingExistingDisc
-                ? "标准多区段兼容模式，本次追加后仍可在 Windows 与麒麟的 zpack 中继续追加"
-                : isWindowsHost
-                  ? "标准跨系统兼容模式，并非 Windows 私有的类似于 U 盘格式，刻后可在 Windows 与麒麟的 zpack 中反复追加"
-                  : "刻后可在各系统的 zpack 中多次追加，跨系统传盘请勿使用 Windows 类似于 U 盘模式"
+                ? "追加后仍可继续写入"
+                : "刻后可继续追加"
               : appendingExistingDisc
-                ? "本次追加后立即封盘定稿，此后不可再追加或修改"
-                : "标准通用格式并立即封盘，刻完不可再追加或修改，老光驱兼容性最好"
+                ? "追加后封盘，不可再改"
+                : "刻完即定稿，不可再改"
           }
         >
-          <SegmentedControl<BurnWriteMode>
-            value={burnState.writeMode}
-            onChange={(writeMode) => setBurnState((prev) => ({ ...prev, writeMode }))}
-            options={
-              appendingExistingDisc
-                ? [
-                    { value: "multi", label: "通用可追加，不封盘" },
-                    { value: "mastered", label: "追加后封盘" },
-                  ]
-                : [
-                    { value: "multi", label: "通用可追加，不封盘" },
-                    { value: "mastered", label: "刻完即封盘" },
-                  ]
-            }
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedControl<BurnWriteMode>
+              value={burnState.writeMode}
+              onChange={(writeMode) => setBurnState((prev) => ({ ...prev, writeMode }))}
+              options={
+                appendingExistingDisc
+                  ? [
+                      { value: "multi", label: "继续可追加" },
+                      { value: "mastered", label: "追加后封盘" },
+                    ]
+                  : [
+                      { value: "multi", label: "可追加，不封盘" },
+                      { value: "mastered", label: "刻完即封盘" },
+                    ]
+              }
+            />
+
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button variant="ghost" size="sm" aria-label="查看刻录模式与兼容性说明">
+                  <Info className="h-3.5 w-3.5" />
+                  说明
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent
+                align="start"
+                className="w-[340px] space-y-2.5 p-3.5 text-[12px] leading-relaxed"
+              >
+                <div>
+                  <div className="font-semibold text-[var(--foreground)]">跨平台标准可追加格式</div>
+                  <p className="mt-0.5 text-[var(--muted-foreground)]">
+                    与 Windows 的「类似于 U 盘」模式不同，zpack 采用兼容性最好、最标准的跨平台多区段格式，刻后可在各系统的 zpack 中反复追加。
+                  </p>
+                </div>
+                <div>
+                  <div className="font-semibold text-[var(--foreground)]">避免格式化冲突</div>
+                  <p className="mt-0.5 text-[var(--muted-foreground)]">
+                    使用本模式时，请勿先用 Windows 自带的模式格式化光盘，否则其他系统无法继续追加写入。
+                  </p>
+                </div>
+                <div>
+                  <div className="font-semibold text-[var(--foreground)]">删除与空间释放</div>
+                  <p className="mt-0.5 text-[var(--muted-foreground)]">
+                    普通光盘隐藏或替换旧文件不会腾出已占空间；只有可擦写光盘勾选「先擦空再烧」才会整盘清空并释放全部容量。
+                  </p>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
         </FieldRow>
 
         {appendingExistingDisc && (
@@ -1293,6 +1326,15 @@ export function BurnPage() {
             />
           </FieldRow>
         )}
+
+        <div className="flex items-start gap-2 bg-[var(--bg)]/55 px-4 py-2.5 text-[12px] leading-relaxed text-[var(--muted-foreground)]">
+          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--primary)]/80" />
+          <span>
+            {burnState.writeMode === "multi"
+              ? "与 Windows 的「类似于 U 盘」模式不同，zpack 采用兼容性最好、最标准的跨平台追加格式。使用本模式时，请勿先用 Windows 自带的模式格式化光盘。"
+              : "刻完后立即封盘定稿，此后不能再追加或修改文件，在各类系统与老式光驱上读取最稳妥。"}
+          </span>
+        </div>
       </SurfaceCard>
 
       {/* 底部操作条（与全站左侧成对主行动行统一） */}
