@@ -11,9 +11,6 @@ pub const MENU_DIR_NAME: &str = "explorer-menu";
 /// 任务文件目录名（相对组件目录）
 pub const JOB_DIR_NAME: &str = "jobs";
 
-/// 进度窗两个勾选框的记忆文件名
-pub const JOB_WINDOW_PREFS_FILE: &str = "job-window-prefs.json";
-
 /// 任务宿主的可执行文件名
 pub const HOST_EXE_FILE: &str = "zpack-explorer-host.exe";
 
@@ -35,13 +32,19 @@ pub const ENV_ENGINE: &str = "ZPACK_BIN";
 /// 环境变量：设了它宿主只把将要做的事写到标准输出，不启动进程、不弹窗（测试与门禁用）
 pub const ENV_DRY_RUN: &str = "ZPACK_EXPLORER_HOST_DRY_RUN";
 
+/// 环境变量：静默直跑的输入总量上限（字节数），不设就是 100 MB；门禁脚本拿它验证分流
+pub const ENV_SILENT_LIMIT: &str = "ZPACK_EXPLORER_SILENT_LIMIT";
+
+/// 环境变量：设了它宿主不弹窗，错误只打到 stderr（门禁脚本跑真路径时用）
+pub const ENV_QUIET: &str = "ZPACK_EXPLORER_HOST_QUIET";
+
 /// 进程查找：Windows 上这两个环境变量总是存在
 const ENV_LOCAL_APP_DATA: &str = "LOCALAPPDATA";
 
 /// 进程查找：漫游应用数据目录的环境变量
 const ENV_ROAMING_APP_DATA: &str = "APPDATA";
 
-/// 两个已知目录：本地（任务文件、偏好）与漫游（桌面壳的收件箱）
+/// 两个已知目录：本地（任务文件）与漫游（桌面壳的收件箱）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownDirs {
     pub local_app_data: PathBuf,
@@ -56,7 +59,7 @@ pub fn known_dirs() -> Option<KnownDirs> {
     })
 }
 
-/// 右键菜单组件目录 `%LOCALAPPDATA%\zpack\explorer-menu`：DLL、宿主与偏好文件都放这里
+/// 右键菜单组件目录 `%LOCALAPPDATA%\zpack\explorer-menu`：DLL 与宿主放这里
 pub fn menu_dir(known: &KnownDirs) -> PathBuf {
     known.local_app_data.join(LOCAL_APP_DIR_NAME).join(MENU_DIR_NAME)
 }
@@ -72,11 +75,6 @@ pub fn inbox_path(known: &KnownDirs) -> PathBuf {
         .roaming_app_data
         .join(crate::intent::DESKTOP_APP_IDENTIFIER)
         .join(crate::intent::LAUNCH_INTENT_INBOX_FILE)
-}
-
-/// 进度窗勾选框的记忆文件
-pub fn prefs_path(known: &KnownDirs) -> PathBuf {
-    menu_dir(known).join(JOB_WINDOW_PREFS_FILE)
 }
 
 /// 安装目录里的引擎 `<安装目录>\resources\zpack.exe`
@@ -143,7 +141,6 @@ mod tests {
             inbox_path(&known),
             known.roaming_app_data.join("top.guohub.zpack").join("pending-launch-intent.json")
         );
-        assert_eq!(prefs_path(&known), menu_dir(&known).join("job-window-prefs.json"));
         assert_eq!(host_path(Path::new(r"E:\out")), Path::new(r"E:\out").join("zpack-explorer-host.exe"));
     }
 }

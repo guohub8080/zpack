@@ -133,6 +133,8 @@ pub fn unregister(options: &UnregisterOptions) -> Result<(), String> {
     }
     println!("✓ 已注销右键菜单");
     for file in deployed_files(&scopes) {
+        // 注册时给被占用旧版改的名（`.old-<时间戳>`）也一并清掉；还在被用的删不掉就算了
+        clean_stale_copies(&file);
         if file.is_file() && std::fs::remove_file(&file).is_err() {
             println!("  没能删除 {}（文件还在被使用，重启资源管理器后可手动删）", file.display());
         }
@@ -150,13 +152,26 @@ pub fn status() -> i32 {
     let state = read_registration_state();
     if !state.is_registered() {
         println!("未登记右键菜单");
-        if let Some(handler) = &state.handler_clsid {
-            println!("  处理器键指向别的 CLSID：{handler}");
+        for (label, handler, ours) in [
+            ("文件", &state.handler_clsid, state.file_handler_is_ours()),
+            ("文件夹", &state.directory_handler_clsid, state.directory_handler_is_ours()),
+        ] {
+            if let Some(handler) = handler
+                && !ours
+            {
+                println!("  {label}处理器键指向别的 CLSID：{handler}");
+            }
+        }
+        if state.file_handler_is_ours() && !state.directory_handler_is_ours() {
+            println!("  只登记了文件处理器，文件夹上右键不会出菜单：重新跑 --register 可补齐");
+        } else if !state.file_handler_is_ours() && state.directory_handler_is_ours() {
+            println!("  只登记了文件夹处理器，文件上右键不会出菜单：重新跑 --register 可补齐");
         }
         return EXIT_NOT_REGISTERED;
     }
     println!("已登记右键菜单");
     println!("  CLSID：{}", state.handler_clsid.as_deref().unwrap_or("-"));
+    println!("  处理器键：文件 ✓  文件夹 ✓");
     if let Some(dll) = &state.dll_path {
         println!("  DLL：{dll} {}", if Path::new(dll).is_file() { "" } else { "（文件不存在！）" });
     }
@@ -332,6 +347,21 @@ mod tests {
     fn stale_names_keep_the_file_name_prefix() {
         let stale = stale_name(Path::new(r"C:\out\zpack-explorer-menu.dll"));
         assert!(stale.to_string_lossy().starts_with(r"C:\out\zpack-explorer-menu.dll.old-"), "{stale:?}");
+    }
+
+    #[test]
+    fn stale_copies_left_by_a_previous_register_are_cleaned_but_not_the_live_file() {
+        let scratch = tempfile::tempdir().expect("临时目录");
+        let live = scratch.path().join("zpack-explorer-menu.dll");
+        std::fs::write(&live, b"live").expect("写现行文件");
+        let stale = live.with_file_name(format!("zpack-explorer-menu.dll{STALE_SUFFIX}1700000000"));
+        std::fs::write(&stale, b"old").expect("写让路的旧文件");
+        let unrelated = scratch.path().join("zpack-explorer-menu-notes.txt");
+        std::fs::write(&unrelated, b"x").expect("写无关文件");
+        clean_stale_copies(&live);
+        assert!(live.is_file(), "现行文件不能动");
+        assert!(!stale.exists(), "让路的旧文件应被清掉");
+        assert!(unrelated.is_file(), "别的文件不能误删");
     }
 
     #[test]

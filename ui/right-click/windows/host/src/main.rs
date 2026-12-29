@@ -1,4 +1,5 @@
-//! zpack 资源管理器右键菜单的任务宿主：读任务文件、移交桌面壳或直跑进度窗；兼管注册与注销。
+//! zpack 资源管理器右键菜单的任务宿主：读任务文件，gui 类移交桌面壳，direct 类小的后台静默直跑、
+//! 大的与失败的交给桌面壳（人类 2026-12-29 定案：不自绘进度窗）；兼管注册与注销。
 //!
 //! 两条通道见 [`cli`]：外壳扩展经 `--zpack-job-file` 调用；人用 `--register` / `--unregister` / `--status`。
 //! 从资源管理器里被拉起时没有控制台，所以给用户看的错误一律弹窗；在终端里跑时另往 stderr 打一份。
@@ -16,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
 use zpack_explorer_core::job;
 use zpack_explorer_core::menu::JobMode;
-use zpack_explorer_core::paths::{InstallLayout, ENV_DRY_RUN, ENV_ENGINE, ENV_INSTALL_DIR};
+use zpack_explorer_core::paths::{InstallLayout, ENV_DRY_RUN, ENV_ENGINE, ENV_INSTALL_DIR, ENV_QUIET};
 
 fn main() {
     let arguments: Vec<String> = std::env::args_os()
@@ -89,6 +90,7 @@ fn run_job_file(job_file: &Path) -> i32 {
                             "hash_mode": job.hash_mode,
                             "paths": job.paths,
                             "handoff": report.mode,
+                            "handoff_inbox": report.route.writes_inbox(),
                             "arguments": report.arguments,
                         }))
                         .unwrap_or_default()
@@ -127,10 +129,10 @@ fn resolve_layout() -> InstallLayout {
     }
 }
 
-/// 给用户看的错误：弹窗 + stderr；演练模式（门禁脚本）只打 stderr，不弹窗
-fn report(message: &str) {
+/// 给用户看的错误：弹窗 + stderr；演练模式与安静模式（门禁脚本）只打 stderr，不弹窗
+pub(crate) fn report(message: &str) {
     eprintln!("✗ {message}");
-    if std::env::var_os(ENV_DRY_RUN).is_some() {
+    if std::env::var_os(ENV_DRY_RUN).is_some() || std::env::var_os(ENV_QUIET).is_some() {
         return;
     }
     let units: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
