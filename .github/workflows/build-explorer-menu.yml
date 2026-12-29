@@ -1,5 +1,5 @@
 # Windows 资源管理器右键菜单云端产线：编译 zpack-explorer-menu.dll（COM 外壳扩展）+ zpack-explorer-host.exe（任务宿主），
-# 跑单元 / 集成测试、clippy、门禁脚本（含 PE 导入表审计），产物上传供桌面版安装器/用户手动注册使用。
+# 跑 clippy、单元 / 集成测试（含加载刚构建 DLL 的用例）、门禁脚本（含 PE 导入表审计），产物上传供桌面版安装器/用户手动注册使用。
 # 不依赖 zpack 引擎：菜单在引擎缺失时退回降级四项，测试里「真引擎 suggest」用例在 CI 上自动跳过。
 name: build-explorer-menu
 
@@ -30,7 +30,6 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/bin
             ~/.cargo/registry
             ~/.cargo/git
             ui/right-click/windows/target
@@ -49,6 +48,11 @@ jobs:
             mingw-w64-ucrt-x86_64-binutils
             mingw-w64-ucrt-x86_64-gcc
 
+      # 加进后续步骤的 PATH。不能用步骤级 `env: PATH: ...;${{ env.PATH }}`——Actions 的 env 上下文里
+      # 没有 Runner 的 PATH（展开为空），那样写会把 PATH 整个清掉（Run 52434315746 的 cargo: command not found）
+      - name: 把 UCRT64 binutils 加进 PATH
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> "$GITHUB_PATH"
+
       - name: 安装 Rust（stable，GNU 工具链）
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu
@@ -56,32 +60,23 @@ jobs:
           rustup component add clippy
           rustc --version
           cargo --version
-
-      - name: 单元 / 集成测试
-        working-directory: ui/right-click/windows
-        env:
-          PATH: >-
-            ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;${{ env.PATH }}
-        run: cargo test --workspace --quiet
+          dlltool --version | sed -n 1p
+          as --version | sed -n 1p
 
       - name: clippy（-D warnings）
         working-directory: ui/right-click/windows
-        env:
-          PATH: >-
-            ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;${{ env.PATH }}
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # release 构建排在测试之前：shellext/tests/deployed_dll.rs 要加载 target/release 里刚构建的 DLL
       - name: 构建（release）
         working-directory: ui/right-click/windows
-        env:
-          PATH: >-
-            ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;${{ env.PATH }}
         run: cargo build --release --workspace
 
+      - name: 单元 / 集成测试
+        working-directory: ui/right-click/windows
+        run: cargo test --workspace --quiet
+
       - name: 门禁脚本（命令行 / 登记计划 / 任务文件通道 / 导入表审计）
-        env:
-          PATH: >-
-            ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;${{ env.PATH }}
         run: bash verify/verify-explorer-menu.sh ui/right-click/windows/target/release
 
       - name: 整理产物

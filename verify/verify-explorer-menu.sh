@@ -2,9 +2,10 @@
 # zpack 资源管理器右键菜单（Windows）验收门禁：只测预期行为，全绿才算通过。
 #
 # 覆盖：--help 退出 0；--status 退出码与登记状态一致；--register/--unregister 的计划（--dry-run）与
-# 幂等性；任务文件通道（gui 演练输出、direct 演练输出、文件缺失 / JSON 损坏 / 空路径的退出码与不弹窗）；
+# 幂等性；任务文件通道（gui 演练输出、direct 演练输出与分流、文件缺失 / JSON 损坏 / 空路径的退出码与不弹窗；
+# direct 真路径的失败转桌面版与真引擎静默直跑）；
 # PE 导入表审计（DLL 与 exe 只依赖系统出厂 DLL，白名单沿用 build_cli/windows/build.sh）。
-# 真资源管理器里的菜单画面、进度窗、桌面版移交要人手点，见工单 rightclick-002 的「本机实测」。
+# 真资源管理器里的菜单画面、桌面版移交要人手点，见工单 rightclick-002 的「本机实测」。
 #
 # 用法：bash verify/verify-explorer-menu.sh [产物目录]
 #   产物目录缺省 ui/right-click/windows/dist（先跑 ui/right-click/windows/build.sh）；也可指到 target/release
@@ -134,6 +135,12 @@ out="$(run_host --zpack-job-file "$SCRATCH/direct.json")"
 assert_equal "direct 任务演练退出 0" "0" "$(code_of "$out")"
 assert_contains "direct 演练输出是 JSON 且带参数" '"arguments":["compress"' "$(text_of "$out")"
 assert_contains "direct 演练补了防覆盖 --output" '"--output"' "$(text_of "$out")"
+# 人类 2026-12-29 定案：direct 类不自绘进度窗——输入总量 ≤ 100 MB 静默直跑，超过交给桌面版
+assert_contains "小输入的 direct 任务走静默直跑（不弹窗）" '"route":"silent"' "$(text_of "$out")"
+write_job direct.json '{"mode":"direct","title":"压缩为 ZIP","page_id":"compress","paths":["C:\\Windows\\notepad.exe","C:\\Windows\\win.ini"],"cli_args":["compress","C:\\Windows\\notepad.exe","C:\\Windows\\win.ini"]}'
+out="$(ZPACK_EXPLORER_SILENT_LIMIT=1 run_host --zpack-job-file "$SCRATCH/direct.json")"
+assert_equal "超限的 direct 演练退出 0" "0" "$(code_of "$out")"
+assert_contains "输入超过上限的 direct 任务交给桌面版" '"route":"gui"' "$(text_of "$out")"
 
 out="$(run_host --zpack-job-file "$SCRATCH/nope.json")"
 assert_equal "任务文件缺失退出 2" "2" "$(code_of "$out")"
@@ -153,6 +160,40 @@ write_job gui2.json '{"mode":"gui","title":"万能入口","page_id":"home","path
 out="$(ZPACK_EXPLORER_INSTALL_DIR='Z:\definitely\missing\zpack' run_host --zpack-job-file "$SCRATCH/gui2.json")"
 assert_equal "安装目录不存在时 gui 演练仍给出计划（退出 0，cold）" "0" "$(code_of "$out")"
 assert_contains "移交方式是 cold（桌面版没在跑）" '"handoff":"cold"' "$(text_of "$out")"
+assert_contains "冷启动带参数不写收件箱（免得回焦二次触发）" '"handoff_inbox":false' "$(text_of "$out")"
+# 命令行放不下的大选区：冷启动也只能走收件箱
+long_body="$(for idx in $(seq 1 1300); do printf '"C:/Windows/notepad.exe",'; done | sed 's/,$//')"
+write_job gui3.json "{\"mode\":\"gui\",\"title\":\"万能入口\",\"page_id\":\"home\",\"paths\":[$long_body]}"
+out="$(ZPACK_EXPLORER_INSTALL_DIR='Z:\definitely\missing\zpack' run_host --zpack-job-file "$SCRATCH/gui3.json")"
+assert_equal "大选区 gui 演练退出 0" "0" "$(code_of "$out")"
+assert_contains "大选区命令行放不下，改走收件箱" '"handoff_inbox":true' "$(text_of "$out")"
+assert_contains "走收件箱时不带启动参数" '"arguments":[]' "$(text_of "$out")"
+
+echo "── direct 任务真路径（安静模式：不弹窗）──"
+# 引擎与桌面版都不在：直跑失败 → 转桌面版 → 桌面版也找不到 → 退出 2 并说明原因
+write_job direct-fail.json '{"mode":"direct","title":"解压归档","page_id":"extract","paths":["C:\\Windows\\notepad.exe"],"cli_args":["extract","C:\\Windows\\notepad.exe"]}'
+out="$(ZPACK_BIN='Z:\definitely\missing\zpack.exe' ZPACK_EXPLORER_INSTALL_DIR='Z:\definitely\missing\zpack' ZPACK_EXPLORER_HOST_QUIET=1 timeout 60 "$HOST" --zpack-job-file "$SCRATCH/direct-fail.json" 2>&1)"
+assert_equal "引擎起不来时退出 2" "2" "$?"
+assert_contains "失败后转桌面版；桌面版也没有时说明原因" "未找到桌面版" "$out"
+# 真引擎在时：小输入静默直跑——退出 0、产物落地、不输出任何东西
+ENGINE_BIN=""
+if [ -n "${ZPACK_ENGINE:-}" ] && [ -f "$ZPACK_ENGINE" ]; then
+  ENGINE_BIN="$ZPACK_ENGINE"
+else
+  # 已登记时 --status 会打印引擎路径（可能带空格，行尾可能有「（文件不存在！）」标记）
+  engine_line="$(timeout 30 "$HOST" --status 2>&1 | grep -E '^  引擎：' | sed -e 's/^  引擎：//' -e 's/（文件不存在！）//' -e 's/[[:space:]]*$//')"
+  if [ -n "$engine_line" ] && [ -f "$(cygpath -u "$engine_line")" ]; then ENGINE_BIN="$(cygpath -u "$engine_line")"; fi
+fi
+if [ -z "$ENGINE_BIN" ]; then
+  echo "  ⚠ 没有引擎，跳过静默直跑"
+else
+  silent_zip="$(cygpath -m "$SCRATCH")/silent.zip"
+  write_job silent.json "{\"mode\":\"direct\",\"title\":\"压缩为 ZIP\",\"page_id\":\"compress\",\"paths\":[\"C:/Windows/notepad.exe\",\"C:/Windows/win.ini\"],\"cli_args\":[\"compress\",\"C:/Windows/notepad.exe\",\"C:/Windows/win.ini\",\"--output\",\"$silent_zip\"]}"
+  out="$(ZPACK_BIN="$(cygpath -w "$ENGINE_BIN")" ZPACK_EXPLORER_HOST_QUIET=1 timeout 120 "$HOST" --zpack-job-file "$SCRATCH/silent.json" 2>&1)"
+  assert_equal "小输入静默直跑退出 0" "0" "$?"
+  if [ -s "$SCRATCH/silent.zip" ]; then report_pass "静默直跑产物落地"; else report_fail "静默直跑产物落地" "非空文件" "缺失"; fi
+  assert_equal "静默直跑不输出任何东西" "" "$out"
+fi
 
 echo
 if [ "$FAIL_COUNT" -eq 0 ]; then
