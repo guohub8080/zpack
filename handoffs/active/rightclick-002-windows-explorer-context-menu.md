@@ -1,8 +1,8 @@
 ---
 id: rightclick-002-windows-explorer-context-menu
-status: IN_PROGRESS
+status: READY_FOR_REVIEW
 owner: rightclick-worker
-base_commit: fd0910f
+base_commit: 9c726c2
 platforms_required:
   - windows
 writable_paths:
@@ -92,16 +92,28 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：`1a1c1d8`
-- **提交链**：217c634（核心逻辑层）→ 2b14129（COM 外壳扩展、宿主、进度窗）→ f1f8f5f（图标、进度窗 ShowWindow 修复、推荐菜单提前到 QueryContextMenu、诊断日志）→ 1a1c1d8（门禁脚本、CI 工作流、文档）
+- **交付提交**：`419734c`
+- **提交链**：55417d7（外壳扩展返工：`QueryContextMenu` 返回值、PIDL 步进、悬停不重调 suggest、大选区两段式调用、注销状态读文件夹处理器键、含点目录名）→ 848f410（宿主：**撤除自绘进度窗**，小输入静默直跑、大输入与失败转桌面版；冷启动带参不写收件箱；移交认主窗口；注销清旧副本）→ f2f9569（build.sh / CI 工作流 / 门禁脚本：PATH 与构建顺序、direct 分流与真路径用例）→ 419734c（roadmap 文档）
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
 |---|---|---|---|---|
-| windows | `windows/x86_64`（Windows 10 19045 + rustup stable GNU + MSYS2 UCRT64 binutils） | `1a1c1d8` | `cargo clippy --all-targets -D warnings` `rc=0`；`cargo test` 88 例 `rc=0`（含 COM 流程 16 例、已构建 DLL LoadLibrary 冒烟 3 例、真引擎 suggest）；`bash verify/verify-explorer-menu.sh` 32 项 `rc=0`（含 PE 导入表审计：DLL 21 项 / 宿主 18 项全为系统 DLL）；`bash ui/right-click/windows/build.sh` `rc=0`；`exdevai check` 6/6 | PASS |
+| windows | `windows/x86_64`（Windows 10 19045 + rustup stable GNU + MSYS2 UCRT64 binutils） | `419734c` | `cargo clippy --all-targets -D warnings` `rc=0`；`cargo test` 100 例 `rc=0`（core 46 / shellext 单元 15 / host 14 / 已构建 DLL 冒烟 3 / COM 菜单流程 22）；`bash verify/verify-explorer-menu.sh` 44 项 `rc=0`（PE 导入表审计：DLL 21 项 / 宿主 17 项全为系统 DLL；direct 分流 silent/gui；冷启动带参不写收件箱；真引擎静默直跑）；`bash ui/right-click/windows/build.sh` `rc=0`；`exdevai check` 6/6 ；云端 `build-explorer-menu` 结论待人类推送后补（本机无法触发，推送后贴到此处） | PASS |
 
-- **本机实装验收（真资源管理器，2026-12-28）**：已做——单个 zip 的 `zpack ▸` 菜单（图标 + 识别类型灰头 + 解压归档/测试归档/归档浏览…/文件哈希/加密归档… + 更多工具 ▸ + 万能入口，截图留档）；`direct` 进度窗跑通解压归档、压缩为 ZIP、测试归档（结果页、两个偏好勾选、确定按钮）；`gui` 动作桌面版开着（热：切页）与关着（冷：启动直达归档浏览页）两态；DLL 被 explorer 载入（`tasklist /M` 实证）。**待人手点验**——文件夹 / 多张图片 / 混合 / 100+ 项 / 引擎无效五种选区的菜单、进度窗中途取消、`--unregister` 后菜单消失。
+- **本机实装验收（真资源管理器，2026-12-29 复验；不重启资源管理器——用 `explorer.exe /separate,<目录>` 让文件夹窗口跑在新 explorer.exe 进程里换新一代 DLL，只关自己开的测试窗口）**。脚本点真菜单 + 截图留档：
+  - 小文件 `direct`（hello.txt → 压缩为 ZIP）：后台静默直跑，产物落地，**无窗口**，无残留进程 / 任务文件；
+  - 大输入热移交（`big/` 80 MB + `huge.zip` 80 MB → 压缩打包，160 MB > 100 MB）：原本最小化的桌面版被还原并提到前台，直达「压缩台」，两条路径都在，**没有起第二个实例**，收件箱已消费；
+  - 冷移交（桌面版未运行，demo.zip → 刻录光盘…）：带参启动、单实例、直达「刻录光盘」页，**收件箱文件不存在**（不会回焦二次触发）；
+  - 静默直跑失败（坏包 broken.zip → 解压归档）：桌面版从别的页切到「解压台」并载入该包，页面上给出原因「无法识别的归档格式」；
+  - 引擎无效（登记指向用 whoami.exe 冒充 `zpack.exe` 的安装目录）：新进程里退回降级四项（压缩为 ZIP / 压缩为 TAR.GZ / — / 在 zpack 万能入口打开…）；
+  - 注销 → 新进程右键菜单 36 项、无 `zpack`（对照项「右键菜单管理」在）→ 再登记 → 动态菜单回来；
+  - 大选区 400 项点「压缩打包」：出的包是 400 项（两段式调用，见下）；含点目录 `my.project` → `my.project.tar.gz`；
+  - 多右键插件共存（本机 360压缩 / 火绒 / WPS / WinRAR / vivo / 右键菜单管理全开）：`zpack` 与它们并列、点击不串号——命令编号真机核过：根项 31058，zpack 动作 31059–31069，下一扩展「右键菜单管理」31070。
+  - **待人手点验**：Win11「显示更多选项」里的表现（本机只有 Win10）；随安装包装卸（范围外，见「建议上游同步」）。
+- **人类指示的需求变更（ORDER 第 2 条与验收门禁里「浮动进度窗」一句需 Planner 同步修订）**：2026-12-29 人类复验时明确「**小文件直接不弹，大文件只启动GUI就行了，不用你自己画界面**」。追问两项定案：① 大小按**输入总大小**判（≤ 100 MB 静默，`ZPACK_EXPLORER_SILENT_LIMIT` 字节数可调）；② 静默跑失败时**自动打开桌面版对应页面**。据此自绘进度窗整件撤除（审阅意见第 5、8、9、10 条所涉窗口代码不复存在，四条随之消解），`direct` 类改为：输入 ≤ 100 MB 后台静默直跑（无窗口、无输出）；超过交给桌面版同一页（它自带进度界面）；失败删掉半成品后转桌面版对应页面，桌面版也没有才弹窗说明（退出 2）。ORDER 为 Worker 只读，请 Planner 据此修订第 2 条与验收门禁；「进度窗中途取消」「确定 (5) 倒计时」等验收项随窗口撤除一并作废（取消在桌面版里做）。
+- **审阅意见逐条回执**：必改 1 CI `PATH` → `$GITHUB_PATH` 一步、删 4 处 `env: PATH`；2 构建顺序 → clippy → release build → test → verify，`deployed_dll` 找不到 DLL 时跳过而不是挂；3 返回值 → 返回最大偏移 + 1，`id_capacity` 记上界、刷新不得越界，单测断言 + 真机核过；4 PIDL → 按 `cb` 迈步，测试改用真 `GetUIObjectOf` 的 40 项真选区；5 → 窗口已撤除；6 → 冷启动带参不写收件箱，单测 + 门禁 `handoff_inbox:false`；7 → `ensure_binutils` 实际调用、去掉 `| head -20`。建议 8 / 9 / 10 → 窗口已撤除；11 → `populated` 标记，悬停不再重调（单测）；12 → 含点目录名取整名（单测 + 真机 `my.project.tar.gz`），`input_bytes` 只在分流前跑一次（2000 文件上限）、不再卡任何窗口。顺手：`RPC_E_CHANGED_MODE` 放行 ✅；注销清 `.old-*` ✅；文件夹处理器键状态 ✅；`[workspace.lints]` **没开**——路径依赖 `rust-gui-engine` 不在本单写锁内，开了会触发 cargo `missing_lints_inheritance` 警告，27 处 `unsafe` 逐处 `// SAFETY:` 注释；CI 结论 → 待人类推送。
+- **复验中新发现并修掉的两个真 bug**：① **大选区只压了 16 项**——Win7+ 资源管理器两段式调用，右键时数据对象所有格式都截到 16 项，点击时才重新 `Initialize(全量)` → `QueryContextMenu` → `InvokeCommand`；现在 `InvokeCommand` 发现路径数变了就按全量重建动作表再按偏移取（`handler.rs` 的 `MENU_MEMORY`），真机 400 项出的包是 400 项。② **热移交认错窗口**——Tauri 还有一个可见的 16×16 辅助窗口「Tao Thread Event Target」Z 序最前，且最小化的主窗口当前矩形只有 160×28；原先提到前台的是辅助窗口、主窗口不还原、收件箱没人消费；现在按 `GetWindowPlacement().rcNormalPosition` 认主窗口。
 - **与 ORDER 的一处偏离（需知悉）**：ORDER 第 1 条写的是懒加载（子菜单展开时才调 `zpack suggest`）。实测资源管理器只对**鼠标悬停**展开转发 `WM_INITMENUPOPUP`，**键盘**（右箭头）展开不转发——纯懒加载下键盘用户永远看到降级四项。改为 `QueryContextMenu` 时就同步调 `suggest`（explorer 进程内 130–150 ms），失败 / 超时仍退回降级四项；`HandleMenuMsg2` 保留为刷新通道。代价：普通右键多约 130 ms。
-- **写锁自检**：`exdevai scope handoffs/active/rightclick-002-windows-explorer-context-menu.md` → `rc=0`
-- **待裁决 / 阻塞项**：无
-- **建议上游同步的规则或 Spec 变更**：① NSIS 安装器集成（三张工单结单后另开）：`build_cli/windows/build.sh` 产线多编一份 `ui/right-click/windows/dist/zpack-explorer-{menu.dll,host.exe}` 并随安装包释放到 `<安装目录>\resources\`；NSIS 钩子在安装完成后以管理员跑 `zpack-explorer-host.exe --register --install-dir "$INSTDIR" --scope machine`、卸载前跑 `--unregister --scope machine --restart-explorer`；`.github/workflows/build-windows.yml` 的 paths 加 `ui/right-click/windows/**`。② `AGENTS.md` 第 50 行与 `README.md` 第 58 行对 `ui/right-click/` 的描述仍只写 macOS，需 Planner 补 Windows 轨（README 被 release-001 锁着，本单未动）。③ `verify/verify-explorer-menu.sh` 建议纳入 Windows 门禁目标。④ 排查手段可复用：`ZPACK_EXPLORER_MENU_LOG=<文件>` 环境变量开关的诊断时间线日志。
+- **写锁自检**：`exdevai scope handoffs/active/rightclick-002-windows-explorer-context-menu.md` → `rc=0`（本轮返工基于 `9c726c2`，`base_commit` 已从开单时的 `fd0910f` 更新到它——其间 main 经 origin 合并进别的工作，不更新则 scope 把那些路径也算成本单改动）
+- **待裁决 / 阻塞项**：无（ORDER 第 2 条的文字修订请 Planner 处理，不阻塞验收）
+- **建议上游同步的规则或 Spec 变更**：① NSIS 安装器集成（三张工单结单后另开）：`build_cli/windows/build.sh` 产线多编一份 `ui/right-click/windows/dist/zpack-explorer-{menu.dll,host.exe}` 并随安装包释放到 `<安装目录>\resources\`；NSIS 钩子在安装完成后以管理员跑 `zpack-explorer-host.exe --register --install-dir "$INSTDIR" --scope machine`、卸载前跑 `--unregister --scope machine --restart-explorer`；`.github/workflows/build-windows.yml` 的 paths 加 `ui/right-click/windows/**`。② `AGENTS.md` 第 50 行与 `README.md` 第 58 行对 `ui/right-click/` 的描述仍只写 macOS，需 Planner 补 Windows 轨（README 被 release-001 锁着，本单未动）。③ `verify/verify-explorer-menu.sh` 建议纳入 Windows 门禁目标。④ 排查手段可复用：`ZPACK_EXPLORER_MENU_LOG=<文件>` 环境变量开关的诊断时间线日志。⑤ 重启资源管理器有坑：从命令行 `taskkill` 后带文件夹参数拉起只起文件夹窗口进程、不起外壳（任务栏和桌面全没，2026-12-29 实测），要 `explorer.exe` 不带参数；开发复验不必重启，`explorer.exe /separate,<目录>` 即可（已写进 roadmap 陷阱清单）——NSIS 集成时安装 / 卸载各重启一次即可，不要让用户在别处重启。
