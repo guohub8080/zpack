@@ -50,7 +50,8 @@ readonly_specs:
 
 ## 2. RECEIPT（仅 Worker 填报）
 
-- **交付提交**：`217c634`（核心逻辑层）→ `2b14129`（COM 外壳扩展、宿主、进度窗）→ `f1f8f5f`（图标、进度窗 ShowWindow 修复、推荐菜单提前到 QueryContextMenu、诊断日志）→ `1a1c1d8`（门禁脚本、CI 工作流、文档）
+- **交付提交**：`1a1c1d8`
+- **提交链**：217c634（核心逻辑层）→ 2b14129（COM 外壳扩展、宿主、进度窗）→ f1f8f5f（图标、进度窗 ShowWindow 修复、推荐菜单提前到 QueryContextMenu、诊断日志）→ 1a1c1d8（门禁脚本、CI 工作流、文档）
 - **跨平台验收矩阵**：
 
 | 平台 | 运行环境 | 验收 commit | 门禁结果 | 结论 |
