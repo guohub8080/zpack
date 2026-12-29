@@ -12,7 +12,6 @@ writable_paths:
   - rust-core/build.rs
   - build_cli/ocr/**
   - rust-core/src/lib.rs
-  - rust-core/src/contract/catalog.rs
   - rust-core/src/contract/mod.rs
   - rust-core/src/media/**
   - rust-core/src/image/**
