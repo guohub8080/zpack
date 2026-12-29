@@ -354,10 +354,7 @@ export function ExtractPage() {
 
       {/* 解压选项卡片（贯穿式细线分隔） */}
       <SurfaceCard className="overflow-hidden divide-y divide-[var(--border)]">
-        <FieldRow
-          label="解压位置"
-          hint="留空走智能解压：单根目录直接落在归档旁，散装文件自动新建同名目录"
-        >
+        <FieldRow label="解压位置" hint="留空则智能解压到归档旁">
           <div className="space-y-1.5">
             <OutputDirField
               value={extractState.outDir}
