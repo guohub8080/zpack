@@ -1,0 +1,100 @@
+# Windows 资源管理器右键菜单云端产线：编译 zpack-explorer-menu.dll（COM 外壳扩展）+ zpack-explorer-host.exe（任务宿主），
+# 跑单元 / 集成测试、clippy、门禁脚本（含 PE 导入表审计），产物上传供桌面版安装器/用户手动注册使用。
+# 不依赖 zpack 引擎：菜单在引擎缺失时退回降级四项，测试里「真引擎 suggest」用例在 CI 上自动跳过。
+name: build-explorer-menu
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ui/right-click/windows/**'
+      - 'rust-gui-engine/**'
+      - 'verify/verify-explorer-menu.sh'
+      - '.github/workflows/build-explorer-menu.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: build-explorer-menu
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+            ui/right-click/windows/target
+          key: explorer-menu-${{ runner.os }}-${{ hashFiles('ui/right-click/windows/Cargo.lock') }}
+          restore-keys: |
+            explorer-menu-${{ runner.os }}-
+
+      # MSYS2 UCRT64 binutils：rustup 的 GNU 工具链链 raw-dylib 时要 dlltool + as，自带的 dlltool 缺 as
+      - name: MSYS2 UCRT64 binutils
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          release: false
+          install: >-
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-gcc
+
+      - name: 安装 Rust（stable，GNU 工具链）
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu
+          rustup default stable-x86_64-pc-windows-gnu
+          rustup component add clippy
+          rustc --version
+          cargo --version
+
+      - name: 单元 / 集成测试
+        working-directory: ui/right-click/windows
+        env:
+          PATH: >-
+            ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;${{ env.PATH }}
+        run: cargo test --workspace --quiet
+
+      - name: clippy（-D warnings）
+        working-directory: ui/right-click/windows
+        env:
+          PATH: >-
+            ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;${{ env.PATH }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: 构建（release）
+        working-directory: ui/right-click/windows
+        env:
+          PATH: >-
+            ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;${{ env.PATH }}
+        run: cargo build --release --workspace
+
+      - name: 门禁脚本（命令行 / 登记计划 / 任务文件通道 / 导入表审计）
+        env:
+          PATH: >-
+            ${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin;${{ env.PATH }}
+        run: bash verify/verify-explorer-menu.sh ui/right-click/windows/target/release
+
+      - name: 整理产物
+        run: |
+          mkdir -p explorer-menu-dist
+          cp ui/right-click/windows/target/release/zpack_explorer_menu.dll explorer-menu-dist/zpack-explorer-menu.dll
+          cp ui/right-click/windows/target/release/zpack_explorer_host.exe explorer-menu-dist/zpack-explorer-host.exe
+          ls -l explorer-menu-dist
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: zpack-explorer-menu-windows-x64
+          path: explorer-menu-dist/
+          if-no-files-found: error
+          retention-days: 30
