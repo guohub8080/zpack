@@ -8,10 +8,6 @@ platforms_required:
 writable_paths:
   - gui-tauri/**
   - rust-gui-engine/**
-  - rust-core/src/pdf/**
-  - rust-core/src/tools/pdfcmd.rs
-  - rust-core/src/tools/skill.md
-  - verify/verify.sh
   - handoffs/active/gui-001-immersive-shell-and-pdf-studio.md
 readonly_specs:
   - AGENTS.md
