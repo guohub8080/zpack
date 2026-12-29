@@ -1,0 +1,21 @@
+[package]
+name = "zpack-explorer-host"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "zpack 资源管理器右键菜单的任务宿主与注册器（读任务文件、移交桌面壳或弹进度窗直跑；--register/--unregister）"
+
+[[bin]]
+# cargo 产物名是 zpack_explorer_host.exe，安装时由 --register 复制成 zpack-explorer-host.exe
+name = "zpack_explorer_host"
+path = "src/main.rs"
+
+[dependencies]
+zpack-explorer-core = { path = "../core" }
+zpack-gui-engine = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+windows = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

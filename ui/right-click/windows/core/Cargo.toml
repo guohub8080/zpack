@@ -1,0 +1,22 @@
+[package]
+name = "zpack-explorer-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "zpack 资源管理器右键菜单的纯逻辑层：菜单模型、suggest 调用、任务与收件箱协议、防覆盖、注册表键表"
+authors = ["guohub8080"]
+repository = "https://github.com/guohub8080/zpack"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }
+
+[dev-dependencies]
+tempfile = "3"
