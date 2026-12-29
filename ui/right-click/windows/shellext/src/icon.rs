@@ -10,7 +10,7 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
 
 use windows::core::Result;
-use windows::Win32::Foundation::{E_FAIL, HGLOBAL, HWND};
+use windows::Win32::Foundation::{E_FAIL, HGLOBAL, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DeleteObject, GetDC, HBITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC, ReleaseDC,
 };
@@ -142,8 +142,13 @@ fn decode_scaled(side: u32) -> Result<RgbaImage> {
     // SAFETY: 全是按 COM 约定调系统组件，参数都是有效值
     unsafe {
         // 资源管理器早已初始化过 COM（这时返回 S_FALSE）；测试进程里没有，这里补一次。
+        // 线程若已按别的模式（MTA）初始化过，会返回 RPC_E_CHANGED_MODE——那也算就绪（WIC 两种单元模式都能用），
+        // 不放行的话 MTA 线程上会白白丢掉图标。
         // 不配对 CoUninitialize：解掉宿主进程自己的那一次初始化不是我们该做的事。
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if initialized.is_err() && initialized != RPC_E_CHANGED_MODE {
+            return Err(initialized.into());
+        }
         let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let stream: IStream = CreateStreamOnHGlobal(HGLOBAL(std::ptr::null_mut()), true)?;
         let written = stream.Write(ICON_PNG.as_ptr().cast(), ICON_PNG.len() as u32, None);

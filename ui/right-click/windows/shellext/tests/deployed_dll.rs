@@ -3,6 +3,8 @@
 //! 本身能载入、导出齐全、能干活，不必重启资源管理器就能验证换版。
 //!
 //! DLL 位置：环境变量 `ZPACK_EXPLORER_MENU_DLL` 点名，否则取工作区 `target/release/zpack_explorer_menu.dll`。
+//! 还没跑过 `cargo build --release`（干净环境直接 `cargo test`）时这些用例跳过并打印提示，不算失败；
+//! 产线（`build.sh`、CI）都是先 release 构建再测试，所以它们在产线上一定真跑。
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -15,7 +17,7 @@ use windows::Win32::UI::Shell::{IContextMenu, IContextMenu3, IShellExtInit};
 use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, HMENU, WM_INITMENUPOPUP};
 
 use zpack_explorer_shellext::data_object::SingleFormatDataObject;
-use zpack_explorer_shellext::menu_builder::{read_item_texts, sub_menu_at};
+use zpack_explorer_shellext::menu_builder::{all_command_ids, read_item_texts, sub_menu_at};
 
 #[path = "zip_bytes.rs"]
 mod zip_bytes;
@@ -52,6 +54,16 @@ fn dll_path() -> PathBuf {
             .join("release")
             .join("zpack_explorer_menu.dll"),
     }
+}
+
+/// 已构建的 DLL；还没构建就打印提示返回 `None`（用例跳过）
+fn built_dll() -> Option<PathBuf> {
+    let path = dll_path();
+    if path.is_file() {
+        return Some(path);
+    }
+    eprintln!("跳过：还没有 {}（先跑 cargo build --release）", path.display());
+    None
 }
 
 /// `LoadLibrary` 并取两个导出函数
@@ -112,8 +124,12 @@ fn open_menu(dll: &LoadedDll, paths: &[String]) -> Fixture {
     unsafe { init.Initialize(None, &data, None) }.expect("Initialize");
     let parent = unsafe { CreatePopupMenu() }.expect("建父菜单");
     let added = unsafe { menu.QueryContextMenu(parent, 0, ID_CMD_FIRST, ID_CMD_LAST, 0) };
-    assert_eq!(added, HRESULT(1), "应加进一项 zpack");
     assert_eq!(read_item_texts(parent), vec!["zpack"]);
+    // 返回值必须是「最大命令偏移 + 1」：少报了别的外壳扩展会拿到重叠的编号
+    let popup = sub_menu_at(parent, 0);
+    let declared = all_command_ids(popup, ID_CMD_FIRST);
+    assert!(!declared.is_empty(), "子菜单里应有可点动作");
+    assert_eq!(added, HRESULT(declared.len() as i32 + 1), "QueryContextMenu 应返回最大偏移 + 1");
     Fixture { unknown, parent }
 }
 
@@ -131,8 +147,9 @@ fn expand(fixture: &Fixture) -> HMENU {
 
 #[test]
 fn the_built_dll_loads_exports_and_never_unloads() {
-    let path = dll_path();
-    assert!(path.is_file(), "先跑 cargo build --release：{}", path.display());
+    let Some(path) = built_dll() else {
+        return;
+    };
     let dll = load_dll(&path);
     // SAFETY: 导出函数无前置条件
     assert_eq!(unsafe { (dll.can_unload_now)() }, S_FALSE, "DLL 永不主动卸载（Rust TLS 卸载风险）");
@@ -140,10 +157,9 @@ fn the_built_dll_loads_exports_and_never_unloads() {
 
 #[test]
 fn the_built_dll_rejects_foreign_clsid() {
-    let path = dll_path();
-    if !path.is_file() {
+    let Some(path) = built_dll() else {
         return;
-    }
+    };
     let dll = load_dll(&path);
     let foreign = GUID::from_u128(1);
     let mut ptr: *mut c_void = std::ptr::null_mut();
@@ -153,10 +169,9 @@ fn the_built_dll_rejects_foreign_clsid() {
 
 #[test]
 fn the_built_dll_serves_live_suggestions_and_survives_expand() {
-    let path = dll_path();
-    if !path.is_file() {
+    let Some(path) = built_dll() else {
         return;
-    }
+    };
     let scratch = tempfile::tempdir().expect("临时目录");
     let archive = scratch.path().join("demo.zip");
     std::fs::write(&archive, zip_bytes::zip_bytes()).expect("写 zip");

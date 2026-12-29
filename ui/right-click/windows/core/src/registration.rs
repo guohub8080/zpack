@@ -183,17 +183,29 @@ impl UnregistrationPlan {
 /// `--status` 读回来的登记状态
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RegistrationState {
-    /// 两个处理器键里登记的 CLSID（有则说明资源管理器会来找）
+    /// 「文件」处理器键（`*\shellex\ContextMenuHandlers\zpack`）里登记的 CLSID
     pub handler_clsid: Option<String>,
+    /// 「文件夹」处理器键（`Directory\shellex\ContextMenuHandlers\zpack`）里登记的 CLSID
+    pub directory_handler_clsid: Option<String>,
     pub dll_path: Option<String>,
     pub install_dir: Option<String>,
     pub host_path: Option<String>,
 }
 
 impl RegistrationState {
-    /// COM 服务器与处理器键都在才算已注册
+    /// 「文件」处理器键指向我们
+    pub fn file_handler_is_ours(&self) -> bool {
+        self.handler_clsid.as_deref() == Some(SHELL_EXTENSION_CLSID)
+    }
+
+    /// 「文件夹」处理器键指向我们
+    pub fn directory_handler_is_ours(&self) -> bool {
+        self.directory_handler_clsid.as_deref() == Some(SHELL_EXTENSION_CLSID)
+    }
+
+    /// COM 服务器与两个处理器键都在才算已注册（只登记了一半的，菜单只在文件或只在文件夹上出现）
     pub fn is_registered(&self) -> bool {
-        self.handler_clsid.as_deref() == Some(SHELL_EXTENSION_CLSID) && self.dll_path.is_some()
+        self.file_handler_is_ours() && self.directory_handler_is_ours() && self.dll_path.is_some()
     }
 }
 
@@ -315,15 +327,30 @@ mod tests {
         assert!(!RegistrationState::default().is_registered());
         let partial = RegistrationState {
             handler_clsid: Some("{00000000-0000-0000-0000-000000000000}".to_owned()),
+            directory_handler_clsid: Some(SHELL_EXTENSION_CLSID.to_owned()),
             dll_path: Some("x.dll".to_owned()),
             ..Default::default()
         };
         assert!(!partial.is_registered());
         let full = RegistrationState {
             handler_clsid: Some(SHELL_EXTENSION_CLSID.to_owned()),
+            directory_handler_clsid: Some(SHELL_EXTENSION_CLSID.to_owned()),
             dll_path: Some("x.dll".to_owned()),
             ..Default::default()
         };
         assert!(full.is_registered());
+    }
+
+    #[test]
+    fn a_missing_directory_handler_key_is_not_fully_registered() {
+        // 只剩「文件」处理器键（文件夹那条被别的东西顶掉或没写成）：文件上右键有菜单、文件夹上没有
+        let files_only = RegistrationState {
+            handler_clsid: Some(SHELL_EXTENSION_CLSID.to_owned()),
+            dll_path: Some("x.dll".to_owned()),
+            ..Default::default()
+        };
+        assert!(files_only.file_handler_is_ours());
+        assert!(!files_only.directory_handler_is_ours());
+        assert!(!files_only.is_registered(), "两个处理器键都指向我们才算登记完整");
     }
 }

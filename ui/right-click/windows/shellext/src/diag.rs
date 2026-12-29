@@ -6,6 +6,11 @@ use std::io::Write;
 /// 开关：环境变量名。值为日志文件路径；没设就不写
 const ENV_LOG_FILE: &str = "ZPACK_EXPLORER_MENU_LOG";
 
+/// 诊断日志是否开着（开着才值得做昂贵的诊断采集）
+pub fn is_enabled() -> bool {
+    std::env::var_os(ENV_LOG_FILE).is_some()
+}
+
 /// 追加一行（带进程号与时间）；写失败静默
 pub fn log(message: &str) {
     let Some(path) = std::env::var_os(ENV_LOG_FILE) else {

@@ -135,15 +135,11 @@ pub fn prepare_arguments_with(
     } else if first_cmd == COMMAND_COMPRESS {
         if let Some(first_path) = paths.first() {
             let first = Path::new(first_path);
-            let stem = first
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
             // 这里拼的是文件名不是路径：主干可能自带点（`a.b.jpg` → `a.b`），不能用 `with_extension`
             let candidate = first
                 .parent()
                 .unwrap_or_else(|| Path::new(""))
-                .join(format!("{stem}.{ZIP_EXTENSION}"));
+                .join(format!("{}.{ZIP_EXTENSION}", archive_stem(first)));
             let safe_output = unique_path_with(&candidate.to_string_lossy(), exists);
             arguments.push(FLAG_OUTPUT.to_owned());
             arguments.push(safe_output.clone());
@@ -169,6 +165,13 @@ pub fn prepare_arguments_with(
 /// 补 `--output` 并防覆盖（真实文件系统）
 pub fn prepare_arguments(cli_args: &[String], paths: &[String]) -> PreparedInvocation {
     prepare_arguments_with(cli_args, paths, &|candidate: &Path| candidate.exists())
+}
+
+/// 归档输出名的主干：文件去掉最后一个扩展名（`a.b.jpg` → `a.b`）；目录用整个目录名
+/// （`my.project` → `my.project`，目录名里的点不是扩展名，吃掉就变成了 `my.zip`）
+pub fn archive_stem(path: &Path) -> String {
+    let name = if path.is_dir() { path.file_name() } else { path.file_stem() };
+    name.map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -230,6 +233,20 @@ mod tests {
             &|_: &Path| false,
         );
         assert_eq!(dotted.arguments.last().unwrap(), r"C:\photos\a.b.zip");
+    }
+
+    #[test]
+    fn a_dotted_directory_keeps_its_whole_name_as_the_archive_stem() {
+        let scratch = tempfile::tempdir().expect("临时目录");
+        let folder = scratch.path().join("my.project");
+        std::fs::create_dir(&folder).expect("建带点的目录");
+        let folder = folder.to_string_lossy().into_owned();
+        let arguments = vec![COMMAND_COMPRESS.to_owned(), folder.clone()];
+        let prepared = prepare_arguments_with(&arguments, std::slice::from_ref(&folder), &|_: &Path| false);
+        let output = Path::new(prepared.partial_output.as_deref().expect("应有输出"));
+        assert_eq!(output.file_name().unwrap().to_string_lossy(), "my.project.zip");
+        assert_eq!(archive_stem(Path::new(&folder)), "my.project");
+        assert_eq!(archive_stem(Path::new(r"C:\photos\a.b.jpg")), "a.b");
     }
 
     #[test]

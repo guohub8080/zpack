@@ -182,19 +182,16 @@ pub fn tar_gz_action(paths: &[String]) -> MenuAction {
     )
 }
 
-/// `<首个输入的同级>/<去扩展名>.tar.gz`：`照片.jpg` → `照片.tar.gz`（只去掉最后一个扩展名，与 macOS 一致）
+/// `<首个输入的同级>/<主干>.tar.gz`：`照片.jpg` → `照片.tar.gz`（只去掉最后一个扩展名，与 macOS 一致）；
+/// 目录用整个目录名（含点的 `my.project` 不能被吃成 `my`）
 fn tar_gz_output_path(first_path: &str) -> std::path::PathBuf {
     let first = Path::new(first_path);
-    let stem = first
-        .file_stem()
-        .map(|stem| stem.to_os_string())
-        .or_else(|| first.file_name().map(|name| name.to_os_string()))
-        .unwrap_or_default();
+    let stem = crate::outputs::archive_stem(first);
     // 拼的是文件名不是路径：主干可能自带点（`a.b.jpg` → `a.b`），不能用 `with_extension`
     first
         .parent()
         .unwrap_or_else(|| Path::new(""))
-        .join(format!("{}.{TAR_GZ_EXTENSION}", stem.to_string_lossy()))
+        .join(format!("{}.{TAR_GZ_EXTENSION}", stem))
 }
 
 /// 固定收尾项「在 zpack 万能入口打开…」
@@ -463,6 +460,19 @@ mod tests {
         assert_eq!(tar_gz_output_path("/work/照片.jpg"), Path::new("/work/照片.tar.gz").to_path_buf());
         assert_eq!(tar_gz_output_path("/work/release.tar.gz"), Path::new("/work/release.tar.tar.gz").to_path_buf());
         assert_eq!(tar_gz_output_path("noext"), Path::new("noext.tar.gz").to_path_buf());
+    }
+
+    #[test]
+    fn tar_gz_output_keeps_a_dotted_directory_name_whole() {
+        let scratch = tempfile::tempdir().expect("临时目录");
+        let folder = scratch.path().join("my.project");
+        std::fs::create_dir(&folder).expect("建带点的目录");
+        let paths = vec![folder.to_string_lossy().into_owned()];
+        let entries = build_fallback_menu(&paths);
+        let actions = flatten_actions(&entries);
+        assert!(actions[1].cli_args.as_deref().unwrap().last().unwrap().ends_with("my.project.tar.gz"));
+        let nonexistent = folder.with_file_name("missing.project");
+        assert_eq!(tar_gz_output_path(&nonexistent.to_string_lossy()), nonexistent.with_file_name("missing.tar.gz"));
     }
 
     #[test]

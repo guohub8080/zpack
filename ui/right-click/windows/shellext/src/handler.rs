@@ -1,10 +1,17 @@
 //! `IShellExtInit` / `IContextMenu` / `IContextMenu2` / `IContextMenu3`：资源管理器调用的全部入口。
 //!
 //! 时序：`Initialize`（取选中路径）→ `QueryContextMenu`（放一级项 `zpack ▸`，此时就调 `zpack suggest` 灌好推荐，
-//! 失败退回降级四项）→ 用户鼠标展开时 `HandleMenuMsg2(WM_INITMENUPOPUP)` 再刷新一次 → 点了 `InvokeCommand`
+//! 失败退回降级四项；返回值 = 动作数 + 1，向资源管理器声明用掉的命令编号）→ 子菜单展开时
+//! `HandleMenuMsg2(WM_INITMENUPOPUP)` 只在仍是降级菜单时补拉一次 → 点了 `InvokeCommand`
 //! （写任务文件、拉起宿主）。每个方法都兜住 panic：这里一崩，资源管理器跟着崩。
+//!
+//! 大选区的两段式（Win7+ 系统行为，MSDN「Creating Shell Extension Handlers」）：**出菜单时资源管理器最多只给 16 项**
+//! （所有剪贴板格式都截到 16），用户点了某一项后才用**完整选区**重新 `Initialize` 再 `InvokeCommand`（中间不一定再走
+//! `QueryContextMenu`，对象也可能是新的）。所以出菜单时把「当时的路径 → 推荐计划」记进 [`MENU_MEMORY`]，点击时按完整
+//! 选区重建动作表，点到的仍是菜单上显示的那个动作。
 //! 排查菜单问题：设环境变量 `ZPACK_EXPLORER_MENU_LOG=<文件>` 后重启资源管理器，看 [`crate::diag`] 写的时间线。
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -22,13 +29,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, MessageBoxW, HMENU, MB_ICONERROR, MB_OK, WM_INITMENUPOPUP,
 };
 
-use zpack_explorer_core::menu::{build_fallback_menu, build_menu, MenuAction, MenuEntry, MENU_ROOT_TITLE};
-use zpack_explorer_core::suggest::{fetch_plan, SUGGEST_TIMEOUT};
+use zpack_explorer_core::menu::{build_fallback_menu, build_menu, flatten_actions, MenuAction, MENU_ROOT_TITLE};
+use zpack_explorer_core::suggest::{fetch_plan, SuggestPlan, SUGGEST_TIMEOUT};
 
 use crate::data_object::selected_paths;
 use crate::dispatch::{HostLauncher, JobDispatch};
 use crate::menu_builder::{fill_popup, insert_root_item_with_icon};
 use crate::{catch_panic, object_created, object_released};
+
+/// 推荐计划的替身（测试里换掉引擎）：返回 `None` 等同引擎失败
+pub type SuggestOverride = Arc<dyn Fn(&[String]) -> Option<SuggestPlan> + Send + Sync>;
+
+/// 菜单记忆最多留几份（只记最近几次右键）
+const MENU_MEMORY_CAPACITY: usize = 8;
 
 /// 右键菜单对象的构造参数
 pub struct ContextMenuConfig {
@@ -36,6 +49,8 @@ pub struct ContextMenuConfig {
     pub engine: Option<PathBuf>,
     /// 点击后的派发器（测试里换成记录器）
     pub dispatch: Arc<dyn JobDispatch>,
+    /// 推荐计划的替身；`None` 时真的去调引擎
+    pub suggest: Option<SuggestOverride>,
 }
 
 impl Default for ContextMenuConfig {
@@ -43,24 +58,82 @@ impl Default for ContextMenuConfig {
         ContextMenuConfig {
             engine: None,
             dispatch: Arc::new(HostLauncher),
+            suggest: None,
         }
     }
+}
+
+/// 一次出菜单的记录：当时给的路径（大选区时只是前 16 条）与据此拿到的推荐计划
+#[derive(Clone)]
+struct MenuRecord {
+    shown_paths: Vec<String>,
+    plan: Option<SuggestPlan>,
+}
+
+/// 最近几次出菜单的记录（进程级：点击时资源管理器可能拿的是新对象，状态不在这个对象里）
+static MENU_MEMORY: Mutex<VecDeque<MenuRecord>> = Mutex::new(VecDeque::new());
+
+/// 记一次菜单；只留最近 [`MENU_MEMORY_CAPACITY`] 份
+fn remember_menu(paths: &[String], plan: Option<SuggestPlan>) {
+    let Ok(mut memory) = MENU_MEMORY.lock() else {
+        return;
+    };
+    if memory.len() >= MENU_MEMORY_CAPACITY {
+        memory.pop_front();
+    }
+    memory.push_back(MenuRecord { shown_paths: paths.to_vec(), plan });
+}
+
+/// 找回出菜单时的计划：某次记录的路径正好是当前（完整）选区的前缀，就是它
+fn recall_plan(paths: &[String]) -> Option<SuggestPlan> {
+    let memory = MENU_MEMORY.lock().ok()?;
+    memory
+        .iter()
+        .rev()
+        .find(|record| !record.shown_paths.is_empty() && paths.starts_with(&record.shown_paths[..]))
+        .and_then(|record| record.plan.clone())
 }
 
 /// 一次右键的全部状态（资源管理器只在一个线程上调这个对象，加锁只为把可变性装起来）
 #[derive(Default)]
 struct HandlerState {
-    /// 选中路径（`Initialize` 时取）
+    /// 当前选区（`Initialize` 时取；点击时资源管理器会再调一次，给的是完整选区）
     paths: Vec<String>,
     /// `zpack ▸` 的子菜单句柄（只用来比对，不负责销毁：插入成功后归父菜单所有）
     popup: Option<HMENU>,
     /// 资源管理器给的命令编号区间
     id_cmd_first: u32,
     id_cmd_last: u32,
+    /// `QueryContextMenu` 已向资源管理器声明的动作数：之后刷新子菜单绝不能超过它
+    /// （返回值 = 这个数 + 1，多出的编号会分给别的外壳扩展，超了就串号）
+    id_capacity: usize,
     /// 命令偏移 `n + 1` 对应的动作
     actions: Vec<MenuAction>,
-    /// 子菜单是否已换成推荐菜单
+    /// `actions` 是按几条路径拼的：与当前 `paths.len()` 不一致说明选区变了（大选区点击时给全了），得重建
+    action_paths_len: usize,
+    /// 出菜单时拿到的推荐计划（`None` = 降级菜单）
+    plan: Option<SuggestPlan>,
+    /// 子菜单是否已是推荐菜单（是的话展开时不再调引擎）
     populated: bool,
+}
+
+impl HandlerState {
+    /// 命令偏移 `offset` 对应的动作；选区变了就先按当前选区重建动作表
+    fn action_at(&mut self, offset: usize) -> Option<MenuAction> {
+        if self.action_paths_len != self.paths.len() {
+            let plan = self.plan.clone().or_else(|| recall_plan(&self.paths));
+            self.rebuild(plan);
+        }
+        self.actions.get(offset.checked_sub(1)?).cloned()
+    }
+
+    /// 按 `plan` 与当前选区重拼动作表（`None` = 降级四项）
+    fn rebuild(&mut self, plan: Option<SuggestPlan>) {
+        let entries = build_menu(plan.as_ref(), &self.paths);
+        self.actions = flatten_actions(&entries).into_iter().cloned().collect();
+        self.action_paths_len = self.paths.len();
+        self.plan = plan;
+    }
 }
 
 /// 右键菜单对象
@@ -68,6 +141,8 @@ struct HandlerState {
 pub struct ContextMenuHandler {
     engine: Option<PathBuf>,
     dispatch: Arc<dyn JobDispatch>,
+    /// 推荐计划的替身；`None` 时真的去调引擎
+    suggest: Option<SuggestOverride>,
     state: Mutex<HandlerState>,
 }
 
@@ -78,6 +153,7 @@ impl ContextMenuHandler {
         ContextMenuHandler {
             engine: config.engine,
             dispatch: config.dispatch,
+            suggest: config.suggest,
             state: Mutex::new(HandlerState::default()),
         }
     }
@@ -90,17 +166,32 @@ impl ContextMenuHandler {
     /// 取选中路径；一个都取不到时菜单不出现
     pub fn initialize(&self, data_object: Option<&IDataObject>) -> Result<()> {
         let paths = data_object.map(selected_paths).unwrap_or_default();
-        crate::diag::log(&format!("initialize: data={} paths={:?}", data_object.is_some(), paths));
-        self.lock_state().paths = paths;
+        if crate::diag::is_enabled() {
+            let formats = data_object.map(crate::data_object::describe_formats).unwrap_or_default();
+            crate::diag::log(&format!(
+                "initialize: data={} paths={} formats={:?}",
+                data_object.is_some(),
+                paths.len(),
+                formats
+            ));
+        }
+        let mut state = self.lock_state();
+        state.paths = paths;
+        // 旧的动作表是按上一批路径拼的，不能留给下一次点击
+        state.actions.clear();
+        state.action_paths_len = usize::MAX;
+        state.populated = false;
         Ok(())
     }
 
-    /// 一级项 `zpack ▸`；返回值是加了几项（高字 0 = 成功）
+    /// 一级项 `zpack ▸`。返回值按 Win32 规范是「已分配的最大命令偏移 + 1」（高字 0 = 成功）：
+    /// 根项占偏移 0，`N` 个动作占 `1..=N`，所以返回 `N + 1`——多报会把编号浪费掉，少报则别的外壳扩展
+    /// （7-Zip / Git / VS Code…）会拿到与我们重叠的编号，点击串号。
     ///
     /// 子菜单在这里就灌好推荐。原设想是懒加载（展开时才调 `suggest`），2026-12-28 本机实测：
     /// **鼠标悬停**展开时资源管理器会把 `WM_INITMENUPOPUP` 转发到 `HandleMenuMsg2`，**键盘**（右箭头）展开时不转发——
     /// 只靠懒加载，键盘用户看到的永远是降级四项。所以 `suggest` 改在此时同步调（explorer 进程内实测 130–150 ms），
-    /// 失败或超时退回降级四项；`on_init_menu_popup` 保留为刷新通道，鼠标展开时再拉一次拿最新状态。
+    /// 失败或超时退回降级四项；`on_init_menu_popup` 只在降级时补拉一次，已是推荐菜单就不碰（免得悬停再卡一次）。
     pub fn query_context_menu(
         &self,
         hmenu: HMENU,
@@ -112,6 +203,7 @@ impl ContextMenuHandler {
         let mut state = self.lock_state();
         state.popup = None;
         state.actions.clear();
+        state.id_capacity = 0;
         state.populated = false;
         let skipped = flags & (CMF_DEFAULTONLY | CMF_NOVERBS | CMF_VERBSONLY) != 0;
         if skipped || state.paths.is_empty() || id_cmd_last <= id_cmd_first {
@@ -120,7 +212,8 @@ impl ContextMenuHandler {
         let Ok(popup) = (unsafe { CreatePopupMenu() }) else {
             return E_FAIL;
         };
-        let entries = self.suggested_entries(&state);
+        let (plan, live) = self.suggest_plan(&state.paths);
+        let entries = build_menu(plan.as_ref(), &state.paths);
         let filled = match fill_popup(popup, &entries, &state.paths, id_cmd_first, id_cmd_last) {
             Ok(filled) => filled,
             Err(_) => {
@@ -139,55 +232,93 @@ impl ContextMenuHandler {
             return error.into();
         }
         crate::diag::log(&format!(
-             "query: popup={:?} first={id_cmd_first} last={id_cmd_last} paths={} truncated_to_fallback={}",
-            popup.0, state.paths.len(), filled.truncated_to_fallback
+            "query: popup={:?} first={id_cmd_first} last={id_cmd_last} paths={} actions={} live={live} truncated_to_fallback={}",
+            popup.0, state.paths.len(), filled.actions.len(), filled.truncated_to_fallback
         ));
         state.popup = Some(popup);
         state.id_cmd_first = id_cmd_first;
         state.id_cmd_last = id_cmd_last;
+        state.id_capacity = filled.actions.len();
         state.actions = filled.actions;
-        success(1)
+        state.action_paths_len = state.paths.len();
+        state.plan = plan.clone();
+        // 编号不够被截成降级菜单时不算「已是推荐」：展开时还可以再试
+        state.populated = live && !filled.truncated_to_fallback;
+        remember_menu(&state.paths, plan);
+        success(state.id_capacity as u32 + 1)
     }
 
-    /// 引擎给的推荐菜单；引擎缺失 / 失败 / 超时一律退回降级四项
-    fn suggested_entries(&self, state: &MutexGuard<'_, HandlerState>) -> Vec<MenuEntry> {
+    /// 问推荐计划：`(计划, 是否拿到了真推荐)`；引擎缺失 / 失败 / 超时一律 `(None, false)` 即降级四项
+    fn suggest_plan(&self, paths: &[String]) -> (Option<SuggestPlan>, bool) {
+        if let Some(suggest) = &self.suggest {
+            return match suggest(paths) {
+                Some(plan) => (Some(plan), true),
+                None => (None, false),
+            };
+        }
         let Some(engine) = self.engine.clone().or_else(crate::locate::engine_path_cached) else {
-            crate::diag::log(&format!("suggest: 引擎缺失（{} 条路径）", state.paths.len()));
-            return build_fallback_menu(&state.paths);
+            crate::diag::log(&format!("suggest: 引擎缺失（{} 条路径）", paths.len()));
+            return (None, false);
         };
         let started = std::time::Instant::now();
-        match fetch_plan(&engine, &state.paths, SUGGEST_TIMEOUT) {
+        match fetch_plan(&engine, paths, SUGGEST_TIMEOUT) {
             Ok(plan) => {
                 crate::diag::log(&format!(
                     "suggest: 成功 primary={} more={} 耗时 {}ms",
-                    plan.primary.len(), plan.more.len(), started.elapsed().as_millis()
+                    plan.primary.len(),
+                    plan.more.len(),
+                    started.elapsed().as_millis()
                 ));
-                build_menu(Some(&plan), &state.paths)
+                (Some(plan), true)
             }
             Err(error) => {
-                crate::diag::log(&format!("suggest: 失败 {error} 耗时 {}ms engine={}", started.elapsed().as_millis(), engine.display()));
-                build_fallback_menu(&state.paths)
+                crate::diag::log(&format!(
+                    "suggest: 失败 {error} 耗时 {}ms engine={}",
+                    started.elapsed().as_millis(),
+                    engine.display()
+                ));
+                (None, false)
             }
         }
     }
 
-    /// 子菜单展开：系统若转发了 `WM_INITMENUPOPUP` 就再拉一次推荐（刷新）；没转发也无妨，`QueryContextMenu` 已灌好
+    /// 子菜单展开：系统若转发了 `WM_INITMENUPOPUP`——已是推荐菜单就不动；仍是降级菜单才再拉一次推荐补上。
+    /// 补拉出的动作数不得超出 `QueryContextMenu` 已声明的编号范围，超了宁可保留降级菜单。
     pub fn on_init_menu_popup(&self, popup: HMENU) {
         let mut state = self.lock_state();
         crate::diag::log(&format!(
-            "init_popup: popup={:?} expected={:?} paths={}",
-            popup.0, state.popup.map(|p| p.0), state.paths.len()
+            "init_popup: popup={:?} expected={:?} populated={} paths={}",
+            popup.0, state.popup.map(|p| p.0), state.populated, state.paths.len()
         ));
-        if state.popup != Some(popup) || state.paths.is_empty() {
+        if state.populated || state.popup != Some(popup) || state.paths.is_empty() {
             return;
         }
-        let entries = self.suggested_entries(&state);
+        let (plan, live) = self.suggest_plan(&state.paths);
+        if !live {
+            return;
+        }
+        let Some(plan) = plan else {
+            return;
+        };
+        let entries = build_menu(Some(&plan), &state.paths);
+        if flatten_actions(&entries).len() > state.id_capacity {
+            crate::diag::log(&format!(
+                "init_popup: 推荐有 {} 个动作，超出已声明的 {} 个编号，保留降级菜单",
+                flatten_actions(&entries).len(),
+                state.id_capacity
+            ));
+            return;
+        }
+        let fallback = build_fallback_menu(&state.paths);
         let filled = fill_popup(popup, &entries, &state.paths, state.id_cmd_first, state.id_cmd_last)
-            .or_else(|_| fill_popup(popup, &build_fallback_menu(&state.paths), &state.paths, state.id_cmd_first, state.id_cmd_last));
+            .or_else(|_| fill_popup(popup, &fallback, &state.paths, state.id_cmd_first, state.id_cmd_last));
         match filled {
             Ok(filled) => {
                 state.actions = filled.actions;
+                state.action_paths_len = state.paths.len();
+                state.plan = Some(plan);
                 state.populated = true;
+                remember_menu(&state.paths, state.plan.clone());
             }
             Err(_) => {
                 state.actions.clear();
@@ -201,12 +332,14 @@ impl ContextMenuHandler {
             return Ok(());
         }
         let (action, paths) = {
-            let state = self.lock_state();
-            let action = state
-                .actions
-                .get(verb_offset.checked_sub(1).ok_or(E_INVALIDARG)?)
-                .cloned()
-                .ok_or(E_INVALIDARG)?;
+            let mut state = self.lock_state();
+            let rebuilt = state.action_paths_len != state.paths.len();
+            let action = state.action_at(verb_offset).ok_or(E_INVALIDARG)?;
+            crate::diag::log(&format!(
+                "invoke: offset={verb_offset} title={} paths={} rebuilt={rebuilt}",
+                action.title,
+                state.paths.len()
+            ));
             (action, state.paths.clone())
         };
         if paths.is_empty() {
@@ -226,10 +359,9 @@ impl ContextMenuHandler {
         if buffer.is_null() || capacity == 0 {
             return Err(E_INVALIDARG.into());
         }
-        let state = self.lock_state();
+        let mut state = self.lock_state();
         let action = state
-            .actions
-            .get(verb_offset.checked_sub(1).ok_or(E_INVALIDARG)?)
+            .action_at(verb_offset)
             .ok_or(E_INVALIDARG)?;
         match utype {
             GCS_HELPTEXTW => write_utf16(buffer, capacity, &action.description),
@@ -323,9 +455,9 @@ impl IContextMenu3_Impl for ContextMenuHandler_Impl {
     }
 }
 
-/// `QueryContextMenu` 的成功返回值：低字是加了几项
-fn success(added: u32) -> HRESULT {
-    HRESULT(added as i32)
+/// `QueryContextMenu` 的成功返回值：按规范是「已分配的最大命令偏移 + 1」（高字 0 = 成功）
+fn success(largest_offset_plus_one: u32) -> HRESULT {
+    HRESULT(largest_offset_plus_one as i32)
 }
 
 fn report_failure(message: &str) {
@@ -345,4 +477,3 @@ fn write_utf16(buffer: PSTR, capacity: u32, text: &str) -> Result<()> {
     }
     Ok(())
 }
-

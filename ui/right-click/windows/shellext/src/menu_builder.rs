@@ -152,6 +152,24 @@ pub fn read_item_ids(menu: HMENU) -> Vec<u32> {
         .collect()
 }
 
+/// 读出菜单及其各级子菜单里所有命令的编号（跳过分隔线与沿用根项编号的灰头 / 「更多工具」标题），供测试与自检
+pub fn all_command_ids(menu: HMENU, root_id: u32) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let count = unsafe { GetMenuItemCount(Some(menu)) }.max(0);
+    for position in 0..count as u32 {
+        let sub_menu = sub_menu_at(menu, position);
+        if !sub_menu.is_invalid() {
+            ids.extend(all_command_ids(sub_menu, root_id));
+        }
+        let mut info = base_item(MIIM_ID);
+        let readable = unsafe { GetMenuItemInfoW(menu, position, true, &mut info) }.is_ok();
+        if readable && info.wID != root_id && info.wID != 0 {
+            ids.push(info.wID);
+        }
+    }
+    ids
+}
+
 /// 读出 `position` 处的子菜单句柄；没有则返回空句柄
 pub fn sub_menu_at(menu: HMENU, position: u32) -> HMENU {
     let mut info = base_item(MIIM_SUBMENU);

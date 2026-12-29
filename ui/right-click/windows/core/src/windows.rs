@@ -15,9 +15,9 @@ use windows::Win32::System::Registry::{
 
 use crate::paths::InstallLayout;
 use crate::registration::{
-    clean_install_location, file_handler_key, clsid_key, RegistrationPlan, RegistrationScope, RegistrationState,
-    RegistryWrite, UnregistrationPlan, UNINSTALL_KEY, UNINSTALL_VALUE_INSTALL_LOCATION, VALUE_DLL_PATH,
-    VALUE_HOST_PATH, VALUE_INSTALL_DIR,
+    clean_install_location, directory_handler_key, file_handler_key, clsid_key, RegistrationPlan, RegistrationScope,
+    RegistrationState, RegistryWrite, UnregistrationPlan, UNINSTALL_KEY, UNINSTALL_VALUE_INSTALL_LOCATION,
+    VALUE_DLL_PATH, VALUE_HOST_PATH, VALUE_INSTALL_DIR,
 };
 
 /// 注册表值的访问标志组合（读字符串与可展开字符串）
@@ -210,9 +210,13 @@ pub fn read_registration_state() -> RegistrationState {
     let mut state = RegistrationState::default();
     let clsid = clsid_key();
     let file_handler = file_handler_key();
+    let directory_handler = directory_handler_key();
     for scope in [RegistrationScope::CurrentUser, RegistrationScope::Machine] {
         if state.handler_clsid.is_none() {
             state.handler_clsid = read_registry_string(scope, &file_handler, None).ok().flatten();
+        }
+        if state.directory_handler_clsid.is_none() {
+            state.directory_handler_clsid = read_registry_string(scope, &directory_handler, None).ok().flatten();
         }
         if state.dll_path.is_none() {
             state.dll_path = read_registry_string(scope, &clsid, Some(VALUE_DLL_PATH)).ok().flatten();
