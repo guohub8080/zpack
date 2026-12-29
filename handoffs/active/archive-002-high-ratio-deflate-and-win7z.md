@@ -10,7 +10,9 @@ platforms_required:
 writable_paths:
   - rust-core/src/archive/**
   - rust-core/src/tools/compresscmd.rs
-  - rust-core/tests/**
+  - rust-core/tests/fixtures/**
+  - rust-core/tests/sevenz_write.rs
+  - rust-core/tests/golden/help/compress.txt
   - rust-cli/tests/**
   - build_cli/windows/**
   - handoffs/active/archive-002-high-ratio-deflate-and-win7z.md
